@@ -46,7 +46,8 @@ jobs:
             exit 1
           fi
           echo "${ANDROID_HOME}/platform-tools" >> "${GITHUB_PATH}"
-          yes | "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null
+          # yes exits 141 (SIGPIPE) under pipefail when sdkmanager stops reading; ignore that.
+          yes | "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" --licenses >/dev/null || true
           "$SDKMANAGER" --sdk_root="${ANDROID_HOME}" \
             "platform-tools" \
             "platforms;android-35" \
