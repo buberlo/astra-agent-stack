@@ -4,6 +4,26 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Stable signing key (see docs/apk-signing.md). When all ASTRA_* signing variables are
+// set, debug and release builds are signed with the same long-lived key so that
+// `adb install -r` works across CI builds. When they are absent (local development,
+// fork pull requests), the default debug signing is used.
+val astraSigningEnv = listOf(
+    "ASTRA_KEYSTORE_FILE",
+    "ASTRA_KEYSTORE_PASSWORD",
+    "ASTRA_KEY_ALIAS",
+    "ASTRA_KEY_PASSWORD",
+).associateWith { System.getenv(it)?.takeIf(String::isNotBlank) }
+val astraSigningEnabled = astraSigningEnv.values.all { it != null }
+if (!astraSigningEnabled && astraSigningEnv.values.any { it != null }) {
+    throw GradleException(
+        "Astra signing: only some ASTRA_* signing variables are set (" +
+            astraSigningEnv.filterValues { it != null }.keys.joinToString() +
+            "). Set all of ASTRA_KEYSTORE_FILE, ASTRA_KEYSTORE_PASSWORD, ASTRA_KEY_ALIAS and " +
+            "ASTRA_KEY_PASSWORD, or none of them to use the default debug signing.",
+    )
+}
+
 android {
     namespace = "com.buberlo.astraagent"
     compileSdk = 35
@@ -18,9 +38,31 @@ android {
         vectorDrawables { useSupportLibrary = true }
     }
 
+    signingConfigs {
+        if (astraSigningEnabled) {
+            create("astra") {
+                storeFile = file(astraSigningEnv.getValue("ASTRA_KEYSTORE_FILE")!!)
+                storePassword = astraSigningEnv.getValue("ASTRA_KEYSTORE_PASSWORD")
+                keyAlias = astraSigningEnv.getValue("ASTRA_KEY_ALIAS")
+                keyPassword = astraSigningEnv.getValue("ASTRA_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (astraSigningEnabled) {
+                signingConfig = signingConfigs.getByName("astra")
+            }
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = if (astraSigningEnabled) {
+                signingConfigs.getByName("astra")
+            } else {
+                // Keep local/fork release builds signed (with the debug key).
+                signingConfigs.getByName("debug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

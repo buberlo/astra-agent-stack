@@ -12,6 +12,12 @@ app/local.properties
 *.apk
 *.dex
 
+# Signing keys (never commit)
+*.p12
+*.jks
+*.keystore
+keystore.properties
+
 # IDE
 .idea/
 *.iml

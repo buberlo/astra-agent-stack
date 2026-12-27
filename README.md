@@ -54,6 +54,16 @@ Open **Astra Agent**, grant notifications, and use the dashboard to Start/Stop/R
 
 Daemon API: `http://127.0.0.1:8765/api/health` · `llama-server`: `http://127.0.0.1:8080`
 
+## APK signing and updates
+
+CI signs the debug and release APKs with a stable key, so `adb install -r` updates the app in place across versions. Check a downloaded APK with `apksigner verify --print-certs app-debug.apk`; the signer certificate SHA-256 must be:
+
+```
+6A:CA:79:60:49:D2:6E:7A:F8:92:C8:61:55:9A:12:DC:7C:1B:1E:40:71:B0:77:1B:A6:7D:A9:5C:BC:F4:E3:5B
+```
+
+**One-time step:** the v1.0 and v1.1 releases were signed with ephemeral CI debug keys. Uninstall the app once (`adb uninstall com.buberlo.astraagent`) before installing the first stably signed build. After that, `adb install -r` works for every update. See [docs/apk-signing.md](docs/apk-signing.md).
+
 ## Repository layout
 
 | Path | Description |
@@ -64,7 +74,7 @@ Daemon API: `http://127.0.0.1:8765/api/health` · `llama-server`: `http://127.0.
 | `scripts/` | ADB helpers for NP05J |
 | `docs/` | Architecture and RedMagicOS survival guide |
 
-See [docs/architecture.md](docs/architecture.md) and [docs/redmagic-os11-survival.md](docs/redmagic-os11-survival.md).
+See [docs/architecture.md](docs/architecture.md), [docs/redmagic-os11-survival.md](docs/redmagic-os11-survival.md) and [docs/apk-signing.md](docs/apk-signing.md).
 
 ## Develop & CI
 
@@ -73,4 +83,4 @@ pip install -e './daemon[dev]' && python -m pytest -q daemon/tests
 cd app && ./gradlew assembleDebug testDebugUnitTest
 ```
 
-GitHub Actions runs pytest, shellcheck, and Gradle builds on every push/PR; version tags `v*` publish the debug APK to GitHub Releases.
+GitHub Actions runs pytest, shellcheck, and Gradle builds on every push/PR; version tags `v*` publish the debug APK to GitHub Releases. CI builds are signed with the stable signing key (see [APK signing and updates](#apk-signing-and-updates)).
