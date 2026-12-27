@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'cursor/**']
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  daemon-and-shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install daemon
+        run: pip install -e './daemon[dev]'
+      - name: Pytest
+        run: python -m pytest -q daemon/tests
+      - name: Bash syntax
+        run: |
+          for f in termux/*.sh scripts/adb-setup-np05j.sh; do bash -n "$f"; done
+      - name: Shellcheck
+        run: |
+          sudo apt-get update && sudo apt-get install -y shellcheck
+          shellcheck termux/*.sh scripts/adb-setup-np05j.sh
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Gradle wrapper
+        working-directory: app
+        run: |
+          gradle wrapper --gradle-version 8.11.1
+      - name: Assemble debug APK
+        working-directory: app
+        run: ./gradlew assembleDebug --stacktrace
+      - name: Unit tests
+        working-directory: app
+        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astra-agent-debug-apk
+          path: app/app/build/outputs/apk/debug/*.apk
+
+  release-apk:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: android
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: astra-agent-debug-apk
+          path: apk
+      - name: Attach to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: apk/*.apk

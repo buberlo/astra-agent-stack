@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Astra Agent</string>
+    <string name="channel_name">Astra Agent Service</string>
+    <string name="channel_desc">Keeps the local agent daemon supervised while the screen is locked</string>
+    <string name="notification_title">Astra Agent Stack</string>
+</resources>
