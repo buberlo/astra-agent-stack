@@ -84,3 +84,11 @@ cd app && ./gradlew assembleDebug testDebugUnitTest
 ```
 
 GitHub Actions runs pytest, shellcheck, and Gradle builds on every push/PR; version tags `v*` publish the debug APK to GitHub Releases. CI builds are signed with the stable signing key (see [APK signing and updates](#apk-signing-and-updates)).
+
+## In-app updates
+
+The **Logs & Settings** tab has an **App update** card. It checks the latest GitHub release (`https://api.github.com/repos/buberlo/astra-agent-stack/releases/latest`), compares its tag (`vX.Y.Z`) with the installed `versionName`, and shows both versions plus a snippet of the release notes. When a newer release exists, **Download & install** downloads the release APK (`app-debug.apk`) into the app cache with a bytes/percent progress bar.
+
+Before the installer opens, the app checks that the downloaded file is an APK for `com.buberlo.astraagent` and that it is signed with the Astra stable signing key (SHA-256 `6A:CA:79:…:E3:5B`). It then opens the Android package installer through the existing `FileProvider`. If "Install unknown apps" is not allowed for Astra Agent, the card asks you to allow it in Settings and offers **Install update** to continue. Network errors, GitHub rate limits and missing releases are shown in the card instead of crashing the app.
+
+In-place updates only work between builds signed with the same key. Builds installed from the v1.0 or v1.1 releases must be uninstalled once first (see [APK signing and updates](#apk-signing-and-updates)).

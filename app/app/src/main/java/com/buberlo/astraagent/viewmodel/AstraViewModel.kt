@@ -4,6 +4,11 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.buberlo.astraagent.data.ApkInstallResult
+import com.buberlo.astraagent.BuildConfig
+import com.buberlo.astraagent.data.AppUpdateLogic
+import com.buberlo.astraagent.data.AppUpdater
+import com.buberlo.astraagent.data.UpdateCheckResult
+import com.buberlo.astraagent.data.UpdateDownloadResult
 import com.buberlo.astraagent.data.AstraApi
 import com.buberlo.astraagent.data.AstraJobEvent
 import com.buberlo.astraagent.data.AstraLogEvent
@@ -173,6 +178,26 @@ data class LogsUiState(
     val testingConnection: Boolean = false,
 )
 
+// --- In-App Update State ---
+
+data class AppUpdateUiState(
+    val currentVersion: String = "",
+    val checking: Boolean = false,
+    val checked: Boolean = false,
+    val latestVersion: String? = null,
+    val releaseNotes: String? = null,
+    val updateAvailable: Boolean = false,
+    val apkAvailable: Boolean = false,
+    val downloading: Boolean = false,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val downloadPercent: Int? = null,
+    val downloadedApk: File? = null,
+    val needsInstallPermission: Boolean = false,
+    val statusMessage: String? = null,
+    val error: String? = null,
+)
+
 class AstraViewModel(app: Application) : AndroidViewModel(app) {
     val prefs = AstraPreferences(app)
     val termuxBridge = TermuxBridge(app)
@@ -189,6 +214,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _logs = MutableStateFlow(LogsUiState())
     val logs: StateFlow<LogsUiState> = _logs.asStateFlow()
+
+    private val appUpdater = AppUpdater(app)
+    private val _appUpdate =
+        MutableStateFlow(AppUpdateUiState(currentVersion = BuildConfig.VERSION_NAME))
+    val appUpdate: StateFlow<AppUpdateUiState> = _appUpdate.asStateFlow()
+    private var latestRelease: AppUpdateLogic.LatestRelease? = null
+    private var updateDownloadJob: Job? = null
+    private var updateDownloadAttempt = 0
 
     private var benchmarkJob: Job? = null
     private var activeTaskStreamJob: Job? = null
@@ -924,6 +957,158 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         logStreamJob?.cancel()
         logStreamJob = null
         _logs.update { it.copy(connected = false) }
+    }
+
+    // --- In-App Update (GitHub Releases) ---
+
+    fun checkForAppUpdate() {
+        if (_appUpdate.value.checking || _appUpdate.value.downloading) return
+        viewModelScope.launch {
+            _appUpdate.update { it.copy(checking = true, error = null, statusMessage = null) }
+            when (val result = appUpdater.checkLatest()) {
+                is UpdateCheckResult.Ok -> {
+                    val release = result.release
+                    val previous = latestRelease
+                    val releaseChanged =
+                        previous == null ||
+                            previous.tagName != release.tagName ||
+                            previous.apk?.downloadUrl != release.apk?.downloadUrl
+                    latestRelease = release
+                    val current = BuildConfig.VERSION_NAME
+                    val newer = AppUpdateLogic.isUpdateAvailable(current, release.versionName)
+                    val notes = AppUpdateLogic.notesSnippet(release.notes).ifBlank { null }
+                    _appUpdate.update {
+                        it.copy(
+                            checking = false,
+                            checked = true,
+                            latestVersion = release.versionName.ifBlank { release.tagName },
+                            releaseNotes = notes,
+                            updateAvailable = newer,
+                            apkAvailable = release.apk != null,
+                            downloadedApk = if (releaseChanged) null else it.downloadedApk,
+                            needsInstallPermission = if (releaseChanged) false else it.needsInstallPermission,
+                            statusMessage =
+                                when {
+                                    newer && release.apk == null ->
+                                        "Version ${release.versionName} is available, but the release has no APK asset."
+                                    newer -> "Update available: ${release.versionName}"
+                                    AppUpdateLogic.compareVersions(release.versionName, current) == null ->
+                                        "Latest release tag '${release.tagName}' is not a version number."
+                                    else -> "You are on the latest version."
+                                },
+                        )
+                    }
+                }
+                is UpdateCheckResult.Failed -> {
+                    _appUpdate.update { it.copy(checking = false, checked = true, error = result.message) }
+                }
+            }
+        }
+    }
+
+    fun downloadAndInstallAppUpdate() {
+        val release = latestRelease ?: return
+        val asset = release.apk ?: return
+        if (_appUpdate.value.downloading || _appUpdate.value.checking) return
+        val attempt = ++updateDownloadAttempt
+        updateDownloadJob =
+            viewModelScope.launch {
+                _appUpdate.update {
+                    it.copy(
+                        downloading = true,
+                        downloadedBytes = 0L,
+                        totalBytes = asset.sizeBytes,
+                        downloadPercent = if (asset.sizeBytes > 0L) 0 else null,
+                        downloadedApk = null,
+                        needsInstallPermission = false,
+                        error = null,
+                        statusMessage = "Downloading ${asset.name}…",
+                    )
+                }
+                val result =
+                    appUpdater.download(asset, release.versionName) { done, total ->
+                        _appUpdate.update {
+                            if (!it.downloading || attempt != updateDownloadAttempt) return@update it
+                            it.copy(
+                                downloadedBytes = done,
+                                totalBytes = total,
+                                downloadPercent =
+                                    if (total > 0L) ((done * 100) / total).toInt().coerceIn(0, 100) else null,
+                            )
+                        }
+                    }
+                when (result) {
+                    is UpdateDownloadResult.Ready -> {
+                        _appUpdate.update {
+                            it.copy(
+                                downloading = false,
+                                downloadedApk = result.apkFile,
+                                statusMessage = "Download verified (stable signing key).",
+                            )
+                        }
+                        launchAppUpdateInstaller(result.apkFile)
+                    }
+                    is UpdateDownloadResult.Failed -> {
+                        _appUpdate.update {
+                            it.copy(downloading = false, error = result.message, statusMessage = null)
+                        }
+                    }
+                }
+            }
+    }
+
+    fun cancelAppUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
+        _appUpdate.update {
+            if (it.downloading) {
+                it.copy(downloading = false, statusMessage = "Download cancelled.", downloadPercent = null)
+            } else {
+                it
+            }
+        }
+    }
+
+    /** Re-opens the installer for an already downloaded update (e.g. after granting install permission). */
+    fun installDownloadedAppUpdate() {
+        val apk = _appUpdate.value.downloadedApk ?: return
+        launchAppUpdateInstaller(apk)
+    }
+
+    private fun launchAppUpdateInstaller(apk: File) {
+        if (!apk.isFile) {
+            _appUpdate.update {
+                it.copy(downloadedApk = null, needsInstallPermission = false, error = "Downloaded APK not found. Download it again.")
+            }
+            return
+        }
+        when (val result = termuxBridge.launchPackageInstaller(apk)) {
+            is ApkInstallResult.InstallerLaunched -> {
+                _appUpdate.update {
+                    it.copy(
+                        needsInstallPermission = false,
+                        statusMessage = "Installer opened. Confirm the update to install it.",
+                        error = null,
+                    )
+                }
+            }
+            is ApkInstallResult.NeedsInstallPermission -> {
+                _appUpdate.update {
+                    it.copy(
+                        needsInstallPermission = true,
+                        statusMessage =
+                            "Allow 'Install unknown apps' for Astra Agent in Settings, then tap 'Install update'.",
+                    )
+                }
+            }
+            is ApkInstallResult.Failed -> {
+                _appUpdate.update { it.copy(error = result.message) }
+            }
+        }
+    }
+
+    fun openInstallPermissionSettings() {
+        termuxBridge.openUnknownAppSourcesSettings()
     }
 
     fun testDaemonConnection() {

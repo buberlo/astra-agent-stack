@@ -514,5 +514,8 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 }
             }
         }
+
+        // In-app update from GitHub Releases
+        AppUpdateCard(vm)
     }
 }
