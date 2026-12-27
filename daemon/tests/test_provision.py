@@ -128,3 +128,89 @@ fi
     monkeypatch.setenv("FAIL_ALL", "1")
     assert subprocess.run([script], check=False, timeout=10).returncode != 0
     assert "echo CPU" in (commands / "bin/llama-server").read_text()
+
+
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("device", [None, "auto", "", "custom"])
+async def test_launch(commands, monkeypatch, cfg, direct, device):
+    from astra_daemon.llama import LlamaController
+
+    executable(commands / "getprop", '[[ "$1" == ro.soc.model ]] && echo SM8750')
+    executable(commands / "termux-wake-lock", "exit 0")
+    binary = commands / "llama-server"
+    executable(binary, r"""
+if [[ "$1" == --help ]]; then echo --reasoning-budget; exit 0; fi
+printf '%s\n' "$@" > "$HOME/args"
+""")
+    monkeypatch.setenv("LLAMA_SERVER_BIN", str(binary))
+    for key in ("PARALLEL", "THREADS", "THREADS_BATCH", "LLAMA_DEVICE", "LLAMA_REASONING_BUDGET"):
+        monkeypatch.delenv(key, raising=False)
+    if device is not None:
+        monkeypatch.setenv("LLAMA_DEVICE", device)
+        monkeypatch.setenv("THREADS", "4")
+        monkeypatch.setenv("PARALLEL", "2")
+        cfg.llama_threads_batch = 5
+        monkeypatch.setenv("LLAMA_REASONING_BUDGET", "off" if device == "auto" else "128")
+    controller = LlamaController(cfg)
+    if direct:
+        monkeypatch.setattr(controller, "_run_script", lambda: commands / "missing")
+    model = cfg.models_dir / "model.gguf"
+    model.touch()
+    state = await controller.start(str(model), backend="vulkan")
+    assert await controller._proc.wait() == 0
+    assert state.backend == "cpu"
+    args = (commands / "args").read_text().splitlines()
+    assert args[args.index("--n-gpu-layers") + 1] == "0"
+    if device in ("", "auto"):
+        assert "--device" not in args
+    else:
+        assert args[args.index("--device") + 1] == (device or "none")
+    flags = ["--parallel", "--threads", "--threads-batch"]
+    expected = ["1", "6", "6"] if device is None else ["2", "4", "5"]
+    assert [args[args.index(flag) + 1] for flag in flags] == expected
+    if device == "auto":
+        assert "--reasoning-budget" not in args
+    else:
+        assert args[args.index("--reasoning-budget") + 1] == ("0" if device is None else "128")
+
+
+def test_revert_freezer(commands):
+    executable(commands / "adb", """
+echo "$*" >>"$HOME/commands"
+if [[ "$1" == get-state ]]; then echo device; fi
+""")
+    subprocess.run([ROOT / "scripts/adb-setup-np05j.sh", "--revert-freezer"], check=True)
+    calls = (commands / "commands").read_text().splitlines()
+    assert calls[2:] == [
+        "shell settings put global cached_apps_freezer enabled",
+        "shell device_config delete activity_manager_native_boot use_freezer",
+        "shell settings get global cached_apps_freezer",
+        "shell device_config get activity_manager_native_boot use_freezer",
+    ]
+
+
+def test_standalone_launcher(commands, monkeypatch):
+    executable(commands / "termux-wake-lock", "exit 0")
+    binary = commands / "llama-server"
+    executable(binary, r"""
+if [[ "$1" == --help ]]; then echo --other-option; exit 0; fi
+printf '%s\n' "$@"
+""")
+    model = commands / "model.gguf"
+    model.touch()
+    monkeypatch.setenv("ASTRA_HOME", str(commands))
+    monkeypatch.setenv("ASTRA_LLAMA_FOREGROUND", "1")
+    monkeypatch.setenv("LLAMA_SERVER_BIN", str(binary))
+    for key in ("BACKEND", "LLAMA_DEVICE", "THREADS", "THREADS_BATCH", "PARALLEL"):
+        monkeypatch.delenv(key, raising=False)
+    cmd = ["bash", ROOT / "termux/run-llama-server.sh", "--model", model]
+    args = subprocess.check_output(cmd, text=True).splitlines()
+    assert "--reasoning-budget" not in args
+    flags = ["--device", "--n-gpu-layers", "--parallel", "--threads", "--threads-batch"]
+    assert [args[args.index(flag) + 1] for flag in flags] == ["none", "0", "1", "6", "6"]
+    monkeypatch.setenv("BACKEND", "vulkan")
+    monkeypatch.setenv("N_GPU_LAYERS", "17")
+    cmd.extend(["--parallel", "2", "--threads", "3", "--threads-batch", "4"])
+    args = subprocess.check_output(cmd, text=True).splitlines()
+    assert "--device" not in args
+    assert [args[args.index(flag) + 1] for flag in flags[1:]] == ["17", "2", "3", "4"]

@@ -20,8 +20,11 @@ The script:
 2. Adds **Termux**, **Termux:API**, and **Astra Agent** (`com.buberlo.astraagent`) to the Doze whitelist.
 3. Sets `RUN_IN_BACKGROUND` / `RUN_ANY_IN_BACKGROUND` app-ops to `allow`.
 4. Grants Termux `RUN_COMMAND` (for future in-app bootstrap intents).
+5. Disables the system-wide cached-apps freezer so RedMagicOS 11 on Android 16 can keep Termux running in the background.
 
-USB debugging must be enabled on the tablet.
+Enable USB debugging before setup. Check the printed values for `cached_apps_freezer=disabled` and `activity_manager_native_boot.use_freezer=false`. Both helpers can be rerun.
+
+To restore only the freezer settings, run `./scripts/adb-setup-np05j.sh --revert-freezer` or `./scripts/adb-setup-np05j.ps1 --revert-freezer` on Windows. This sets the global setting to `enabled` and deletes the native boot override (normally shown as `null`). The helpers print both values and exit before changing other settings.
 
 ## On-device (RedMagicOS 11)
 
@@ -43,7 +46,7 @@ bash termux/install-llama.sh
 bash termux/download-model.sh download qwen3-4b-instruct-q4
 
 # Start llama-server in tmux
-bash termux/run-llama-server.sh --model ~/.astra-agent-stack/models/qwen3-4b-instruct-q4__*.gguf --backend vulkan
+bash termux/run-llama-server.sh --model ~/.astra-agent-stack/models/qwen3-4b-instruct-q4__*.gguf
 ```
 
 Both `bootstrap.sh` and `run-llama-server.sh` call `termux-wake-lock` and use dedicated `tmux` sessions (`astra-daemon`, `astra-llama`).
@@ -52,8 +55,23 @@ Both `bootstrap.sh` and `run-llama-server.sh` call `termux-wake-lock` and use de
 
 | Backend | When to use | Notes |
 |---------|-------------|--------|
-| **Hexagon v79** | `HEXAGON_SDK_ROOT` set, DSP libs available | `ggml-hexagon` / dspqueue; best NPU path when SDK is on-device |
-| **Vulkan** | Default on Termux without Hexagon SDK | Adreno 830 via `GGML_VULKAN`; reliable fallback |
-| **CPU** | Debugging / thermal throttling | `GGML_NATIVE` Armv9 (`dotprod`, `i8mm`) |
+| **CPU** | Default | `--device none --n-gpu-layers 0` prevents Vulkan attachment even on a Vulkan build. |
+| **Hexagon v79** | Explicit request with a compatible build | Requires the Hexagon SDK and DSP libraries. |
+| **Vulkan** | Experimental on a fixed driver | The stock Adreno 830 driver aborts in `mul_mat_vec_q4_k_f32_f32`. |
 
-The Android app labels the active backend on the dashboard; the daemon reports it via `/api/status`.
+The daemon checks `getprop ro.soc.model` and maps Vulkan requests to CPU on SM8750, including requests from the Android app and older `daemon.json` files. The dashboard and `/api/status` show the selected backend. Set `force_cpu_on_sm8750` to `false` or export `ASTRA_FORCE_CPU=0` to allow Vulkan. Standalone launches use `BACKEND` or `--backend` directly.
+
+Set daemon keys in `~/.astra-agent-stack/config/daemon.json` or export environment variables before starting the daemon. Environment variables take precedence. Restart the daemon and inference server after changing settings.
+
+| Daemon key | Environment variable | Default | Effect |
+|---|---|---|---|
+| `llama_device` | `LLAMA_DEVICE` | `none` | CPU device selection. An empty string or `auto` omits `--device`. |
+| `llama_parallel` | `PARALLEL` | 1 | Concurrent slots (`--parallel`) |
+| `llama_threads` | `THREADS` | 6 | Generation threads (`--threads`) |
+| `llama_threads_batch` | `THREADS_BATCH` | 6 | Prompt threads (`--threads-batch`) |
+| `enable_thinking` | `ASTRA_ENABLE_THINKING` | false | Set to true or export `ASTRA_ENABLE_THINKING=1` for agent reasoning. |
+| `default_max_tokens` | `ASTRA_DEFAULT_MAX_TOKENS` | 1024 | Per-completion cap. Use 0 or JSON `null` to omit the cap. |
+
+Both launchers pass `--reasoning-budget 0` when supported. When the daemon starts the server with `enable_thinking` true, it omits that flag unless `LLAMA_REASONING_BUDGET` is set explicitly. For standalone launches, set `LLAMA_REASONING_BUDGET=off` to omit the flag or choose a positive token budget.
+
+The agent's `device_status` tool summarizes temperatures, battery, memory, load and server status. Pass `{"verbose": true}` for raw zones and memory counters. The HTTP status endpoint always includes the full system data.

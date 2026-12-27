@@ -17,7 +17,10 @@ async def test_status(astra_client):
     assert resp.status == 200
     data = await resp.json()
     assert "llama_server" in data
-    assert "system" in data
+    system = data["system"]
+    assert system["meminfo_kb"]["MemTotal"] > 0
+    assert "zones" in system["thermal"]
+    assert "battery" in system and "wake_lock" in system
 
 
 @pytest.mark.asyncio

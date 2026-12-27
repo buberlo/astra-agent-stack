@@ -5,14 +5,18 @@ set -euo pipefail
 ASTRA_HOME="${ASTRA_HOME:-$HOME/.astra-agent-stack}"
 BIN="${LLAMA_SERVER_BIN:-$ASTRA_HOME/bin/llama-server}"
 MODEL="${MODEL:-}"
-BACKEND="${BACKEND:-vulkan}"
+BACKEND="${BACKEND:-cpu}"
 CTX_SIZE="${CTX_SIZE:-8192}"
 KV_CACHE="${KV_CACHE:-q8_0}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 SESSION="${LLAMA_TMUX_SESSION:-astra-llama}"
 NGL="${N_GPU_LAYERS:-99}"
-THREADS="${THREADS:-}"
+PARALLEL="${PARALLEL:-1}"
+THREADS="${THREADS:-6}"
+THREADS_BATCH="${THREADS_BATCH:-6}"
+LLAMA_DEVICE="${LLAMA_DEVICE-none}"
+LLAMA_REASONING_BUDGET="${LLAMA_REASONING_BUDGET:-0}"
 mkdir -p "$ASTRA_HOME/logs"
 
 usage() {
@@ -21,6 +25,9 @@ Usage: $0 --model PATH [options]
   --backend hexagon|vulkan|cpu   Inference backend hint (default: $BACKEND)
   --ctx-size N                   Context size (default: $CTX_SIZE)
   --kv-cache TYPE                KV cache quant (default: $KV_CACHE)
+  --parallel N                   Server slots (default: $PARALLEL)
+  --threads N                    Generation threads (default: $THREADS)
+  --threads-batch N              Prompt threads (default: $THREADS_BATCH)
   --port N                       Listen port (default: $PORT)
 EOF
   exit 1
@@ -33,6 +40,8 @@ while [[ $# -gt 0 ]]; do
     --ctx-size) CTX_SIZE="$2"; shift 2 ;;
     --kv-cache) KV_CACHE="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
+    --parallel) PARALLEL="$2"; shift 2 ;;
+    --threads-batch) THREADS_BATCH="$2"; shift 2 ;;
     --threads) THREADS="$2"; shift 2 ;;
     --n-gpu-layers) NGL="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
@@ -64,7 +73,10 @@ case "$BACKEND" in
     GPU_ARGS=(--n-gpu-layers "$NGL")
     ;;
   cpu)
-    GPU_ARGS=(--n-gpu-layers 0)
+    if [[ -n "$LLAMA_DEVICE" && "$LLAMA_DEVICE" != auto ]]; then
+      GPU_ARGS+=(--device "$LLAMA_DEVICE")
+    fi
+    GPU_ARGS+=(--n-gpu-layers 0)
     ;;
   *) echo "Invalid backend: $BACKEND"; exit 1 ;;
 esac
@@ -81,10 +93,16 @@ CMD=(
   --cache-type-v "$KV_CACHE"
   --metrics
   --slots
+  --parallel "$PARALLEL"
+  --threads "$THREADS"
+  --threads-batch "$THREADS_BATCH"
   "${GPU_ARGS[@]}"
 )
 
-if [[ -n "$THREADS" ]]; then CMD+=(--threads "$THREADS"); fi
+if [[ "$LLAMA_REASONING_BUDGET" != off ]] &&
+   timeout 5 "$BIN" --help 2>&1 | grep -E '(^|[[:space:]])--reasoning-budget([[:space:]=]|$)' >/dev/null; then
+  CMD+=(--reasoning-budget "$LLAMA_REASONING_BUDGET")
+fi
 
 RUN_INLINE() {
   termux-wake-lock || true

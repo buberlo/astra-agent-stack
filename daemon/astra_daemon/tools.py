@@ -44,7 +44,7 @@ SPECS = {
     "list_dir": ("List workspace entries", "", "path recursive max_entries"),
     "search_files": ("Find matching lines in workspace files", "query", "path glob regex max_matches"),
     "http_get": ("Fetch public HTTP(S) text", "url", "max_bytes"),
-    "device_status": ("Read memory, thermal, battery and inference status", "", ""),
+    "device_status": ("Read memory, thermal, battery and inference status", "", "verbose"),
 }
 
 
@@ -53,7 +53,7 @@ def tool_specs():
         k: "integer"
         for k in ["start_line", "max_lines", "max_entries", "max_matches", "max_bytes", "timeout_s"]
     }
-    types.update({k: "boolean" for k in ["create_dirs", "recursive", "replace_all", "regex"]})
+    types.update({k: "boolean" for k in ["create_dirs", "recursive", "replace_all", "regex", "verbose"]})
     return [
         {
             "type": "function",
@@ -348,11 +348,35 @@ async def http_get(args, allow_private=False):
         raise ValueError("Too many redirects")
 
 
-async def device_status(cfg, llama):
+async def device_status(cfg, llama, verbose: bool = False):
+    if not isinstance(verbose, bool):
+        raise ValueError("verbose must be a boolean")
     mem, thermal, battery = await asyncio.gather(
         asyncio.to_thread(read_meminfo), asyncio.to_thread(read_thermal), battery_status()
     )
     server = await llama.status() if llama else {}
+    if not verbose:
+        cpu = [z["temp_c"] for z in thermal["zones"] if z["type"].lower().startswith("cpu")]
+        total = mem.get("MemTotal")
+        available = mem.get("MemAvailable", mem.get("MemFree"))
+        try:
+            load = [round(value, 2) for value in os.getloadavg()]
+        except (AttributeError, OSError):
+            load = None
+        return {
+            "cpu_max_c": max(cpu, default=thermal.get("cpu_c")),
+            "cpu_avg_c": round(sum(cpu) / len(cpu), 1) if cpu else thermal.get("cpu_c"),
+            "max_c": thermal.get("max_c"),
+            "battery": {
+                "percent": battery.get("percentage") if battery.get("percentage") is not None else battery.get("capacity"),
+                "temp_c": battery.get("temperature") if battery.get("temperature") is not None else thermal.get("battery_c"),
+                "status": battery.get("status"),
+            },
+            "ram_used_mb": round((total - available) / 1024) if None not in (total, available) else None,
+            "ram_total_mb": round(total / 1024) if total is not None else None,
+            "load_avg": load,
+            "llama_status": server.get("status"),
+        }
     return {
         "meminfo": mem,
         "meminfo_kb": mem,
@@ -371,7 +395,7 @@ async def run_tool(name, arguments, cfg=None, llama=None):
         if name == "http_get":
             return await http_get(arguments, cfg.allow_private_http)
         if name == "device_status":
-            return await device_status(cfg, llama)
+            return await device_status(cfg, llama, verbose=arguments.get("verbose", False))
         workspace = await asyncio.to_thread(Workspace, cfg)
         if name == "shell_exec":
             return await shell_exec(workspace, arguments)

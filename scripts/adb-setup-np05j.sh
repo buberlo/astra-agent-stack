@@ -16,8 +16,26 @@ progress() {
   printf 'ASTRA_ADB|%s\n' "$1"
 }
 
+if [[ $# -gt 1 || ( $# -eq 1 && "$1" != --revert-freezer ) ]]; then
+  echo "Usage: $0 [--revert-freezer]" >&2
+  exit 2
+fi
+
 require_adb
 progress "Connected: $(adb shell getprop ro.product.model 2>/dev/null | tr -d '\r')"
+
+if [[ "${1:-}" == --revert-freezer ]]; then
+  adb shell settings put global cached_apps_freezer enabled
+  adb shell device_config delete activity_manager_native_boot use_freezer
+else
+  adb shell settings put global cached_apps_freezer disabled
+  adb shell device_config put activity_manager_native_boot use_freezer false
+fi
+cached=$(adb shell settings get global cached_apps_freezer | tr -d '\r')
+freezer=$(adb shell device_config get activity_manager_native_boot use_freezer | tr -d '\r')
+progress "cached_apps_freezer=$cached"
+progress "activity_manager_native_boot.use_freezer=$freezer"
+if [[ "${1:-}" == --revert-freezer ]]; then exit 0; fi
 
 progress "Disabling Phantom Process Killer (Android 12+)"
 adb shell device_config set_sync_disabled_for_tests persistent || true
@@ -60,7 +78,7 @@ RedMagicOS 11 manual steps (on device):
   4. Disable "Clear background apps" on lock screen if present on your ROM build.
 
 Hexagon NPU (optional): export HEXAGON_SDK_ROOT on-device before running termux/install-llama.sh.
-Vulkan (default): ensure Vulkan driver is active; llama-server uses GGML_VULKAN on Adreno 830.
+CPU (default): --device none avoids the stock Adreno 830 Vulkan driver crash.
 
 MANUAL
 

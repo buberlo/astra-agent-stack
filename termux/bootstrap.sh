@@ -42,7 +42,7 @@ if [[ ! -f "$CONFIG_DIR/daemon.json" ]]; then
   "port": 8765,
   "bearer_token": "",
   "llama_server_url": "http://127.0.0.1:8080",
-  "default_backend": "vulkan",
+  "default_backend": "cpu",
   "default_ctx_size": 8192,
   "default_kv_cache_type": "q8_0"
 }

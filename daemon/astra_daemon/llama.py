@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import signal
+import subprocess
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -18,6 +20,26 @@ import aiohttp
 from .config import DaemonConfig
 from .system import read_meminfo, read_thermal
 from .tools import tool_specs
+
+logger = logging.getLogger(__name__)
+
+
+def _is_sm8750() -> bool:
+    try:
+        model = subprocess.check_output(
+            ["getprop", "ro.soc.model"], stderr=subprocess.DEVNULL, timeout=1
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return model.strip().upper().startswith(b"SM8750")
+
+
+def _supports_reasoning_budget(binary: Path) -> bool:
+    try:
+        help_text = subprocess.check_output([binary, "--help"], stderr=subprocess.STDOUT, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return b"--reasoning-budget" in help_text.split()
 
 
 @dataclass
@@ -38,7 +60,8 @@ class LlamaController:
     def __init__(self, cfg: DaemonConfig) -> None:
         self.cfg = cfg
         self.session = None
-        self.state = LlamaServerState(backend=cfg.default_backend)
+        self._force_cpu = cfg.force_cpu_on_sm8750 and _is_sm8750()
+        self.state = LlamaServerState(backend=self.backend(cfg.default_backend))
         self._proc: asyncio.subprocess.Process | None = None
         self._log_path = cfg.astra_home / "logs" / "llama-server.log"
 
@@ -62,7 +85,10 @@ class LlamaController:
         ctx_size: int | None = None,
         kv_cache: str | None = None,
     ) -> LlamaServerState:
-        backend = self.backend(backend or self.cfg.default_backend)
+        requested = backend or self.cfg.default_backend
+        backend = self.backend(requested)
+        if backend != requested:
+            logger.info("Requested %s, launching %s (SM8750 CPU override=%s)", requested, backend, self._force_cpu)
         ctx_size = ctx_size or self.cfg.default_ctx_size
         kv_cache = kv_cache or self.cfg.default_kv_cache_type
         model_path = Path(model)
@@ -73,6 +99,15 @@ class LlamaController:
         env = os.environ.copy()
         env["ASTRA_HOME"] = str(self.cfg.astra_home)
         env["ASTRA_LLAMA_FOREGROUND"] = "1"
+        env.setdefault("LLAMA_DEVICE", self.cfg.llama_device)
+        for key, value in (
+            ("PARALLEL", self.cfg.llama_parallel),
+            ("THREADS", self.cfg.llama_threads),
+            ("THREADS_BATCH", self.cfg.llama_threads_batch),
+        ):
+            env[key] = env.get(key) or str(value)
+        if self.cfg.enable_thinking and not env.get("LLAMA_REASONING_BUDGET"):
+            env["LLAMA_REASONING_BUDGET"] = "off"
         cmd: list[str]
         if script.is_file():
             cmd = [
@@ -113,7 +148,18 @@ class LlamaController:
                 "--slots",
                 "--n-gpu-layers",
                 gpu_layers,
+                "--parallel",
+                env["PARALLEL"],
+                "--threads",
+                env["THREADS"],
+                "--threads-batch",
+                env["THREADS_BATCH"],
             ]
+            if backend == "cpu" and env["LLAMA_DEVICE"] not in ("", "auto"):
+                cmd.extend(["--device", env["LLAMA_DEVICE"]])
+            budget = env.get("LLAMA_REASONING_BUDGET") or "0"
+            if budget != "off" and await asyncio.to_thread(_supports_reasoning_budget, bin_path):
+                cmd.extend(["--reasoning-budget", budget])
 
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         await self.stop()
@@ -158,9 +204,12 @@ class LlamaController:
         try:
             built = json.loads((self.cfg.astra_home / "state/backend.json").read_text())["backend"]
         except (OSError, ValueError, KeyError):
-            return requested
+            built = None
         tiers = ["cpu", "vulkan", "hexagon"]
-        return min(requested, built, key=tiers.index) if built in tiers else requested
+        backend = min(requested, built, key=tiers.index) if built in tiers else requested
+        if backend == "vulkan" and self._force_cpu:
+            return "cpu"
+        return backend
 
     @asynccontextmanager
     async def client(self):
@@ -263,6 +312,7 @@ class LlamaController:
                     messages=[{"role": "user", "content": prompt}],
                     temperature=temperature,
                     cache_prompt=False,
+                    chat_template_kwargs={"enable_thinking": self.cfg.enable_thinking},
                     **options,
                 )
                 start = time.monotonic()
