@@ -34,7 +34,7 @@ async def test_server_control(astra_client, cfg):
 @pytest.mark.asyncio
 async def test_task_echo(astra_client):
     resp = await astra_client.post("/api/tasks", json={"prompt": "hello agent"})
-    assert resp.status == 200
+    assert resp.status == 201
     task_id = (await resp.json())["task_id"]
 
     for _ in range(50):

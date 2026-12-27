@@ -22,6 +22,10 @@ class DaemonConfig:
     default_ctx_size: int = 8192
     default_kv_cache_type: str = "q8_0"
     db_path: Path | None = None
+    workspace_dir: Path = field(
+        default_factory=lambda: _expand(os.getenv("ASTRA_WORKSPACE", "~/astra-workspace"))
+    )
+    allow_private_http: bool = False
 
     @classmethod
     def load(cls) -> DaemonConfig:
@@ -37,6 +41,10 @@ class DaemonConfig:
             llama_server_url=data.get("llama_server_url", "http://127.0.0.1:8080"),
             models_dir=_expand(data.get("models_dir", str(home / "models"))),
             astra_home=home,
+            workspace_dir=_expand(
+                os.getenv("ASTRA_WORKSPACE", data.get("workspace_dir", "~/astra-workspace"))
+            ),
+            allow_private_http=data.get("allow_private_http") is True,
             default_backend=data.get("default_backend", "vulkan"),
             default_ctx_size=int(data.get("default_ctx_size", 8192)),
             default_kv_cache_type=data.get("default_kv_cache_type", "q8_0"),

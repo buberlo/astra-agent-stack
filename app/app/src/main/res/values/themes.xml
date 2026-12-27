@@ -1,8 +1,8 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
+<resources>
     <style name="Theme.AstraAgent" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#FF0A0A0B</item>
-        <item name="android:navigationBarColor">#FF0A0A0B</item>
-        <item name="android:windowBackground">#FF0A0A0B</item>
-        <item name="android:colorPrimary">#FFE5E5E5</item>
+        <item name="android:statusBarColor">#FF050506</item>
+        <item name="android:navigationBarColor">#FF050506</item>
+        <item name="android:windowBackground">#FF050506</item>
+        <item name="android:colorPrimary">#FFF4F4F6</item>
     </style>
 </resources>

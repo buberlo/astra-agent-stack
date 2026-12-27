@@ -1,81 +1,75 @@
-from __future__ import annotations
-
 import asyncio
-import re
-import subprocess
+import os
+import signal
+from contextlib import suppress
 from pathlib import Path
-from typing import AsyncIterator
 
-from .config import DaemonConfig
-from .db import TaskStore
-
-_PROGRESS_RE = re.compile(r"ASTRA_PROGRESS\|([^|]+)\|([^|]+)\|(.*)")
+from .events import Broker
 
 
 class JobRunner:
-    def __init__(self, cfg: DaemonConfig, store: TaskStore) -> None:
-        self.cfg = cfg
-        self.store = store
-        self._streams: dict[str, asyncio.Queue[str]] = {}
+    def __init__(self, cfg, store):
+        self.cfg, self.store = cfg, store
+        self.broker = Broker()
 
-    def queue(self, job_id: str) -> asyncio.Queue[str]:
-        if job_id not in self._streams:
-            self._streams[job_id] = asyncio.Queue()
-        return self._streams[job_id]
+    async def run_script(self, job_id, script, args=None):
+        proc = None
+        code = -1
+        seq = 0
 
-    async def stream_lines(self, job_id: str) -> AsyncIterator[str]:
-        q = self.queue(job_id)
-        while True:
-            line = await q.get()
-            if line == "__EOF__":
-                break
-            yield line
+        def emit(kind, **data):
+            nonlocal seq
+            seq += 1
+            self.broker.publish(job_id, seq, kind, data)
 
-    async def run_script(self, job_id: str, script: Path, args: list[str] | None = None) -> None:
-        q = self.queue(job_id)
-        args = args or []
-        proc = await asyncio.create_subprocess_exec(
-            "bash",
-            str(script),
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            cwd=str(script.parent),
-            env=None,
-        )
-        assert proc.stdout is not None
-        while True:
-            line_b = await proc.stdout.readline()
-            if not line_b:
-                break
-            line = line_b.decode("utf-8", errors="replace").rstrip()
-            await q.put(line)
-            m = _PROGRESS_RE.match(line)
-            if m:
-                phase, pct_s, msg = m.group(1), m.group(2), m.group(3)
-                try:
-                    pct = float(pct_s)
-                except ValueError:
-                    pct = 0.0
-                self.store.update_job(job_id, pct, f"{phase}: {msg}")
-        code = await proc.wait()
-        status = "completed" if code == 0 else "failed"
-        self.store.update_job(job_id, 100 if code == 0 else 0, f"exit {code}", status=status)
-        await q.put("__EOF__")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "bash",
+                str(script),
+                *(args or []),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                cwd=script.parent,
+                start_new_session=True,
+                env=dict(
+                    os.environ, ASTRA_HOME=str(self.cfg.astra_home), MODELS_DIR=str(self.cfg.models_dir)
+                ),
+            )
+            async for raw in proc.stdout:
+                line = raw.decode(errors="replace").rstrip()
+                if line.startswith("ASTRA_PROGRESS|"):
+                    try:
+                        _, phase, pct, message = line.split("|", 3)
+                        percent = float(pct)
+                    except ValueError:
+                        pass
+                    else:
+                        self.store.update_job(job_id, percent, message, phase=phase)
+                        emit("progress", phase=phase, percent=percent, message=message)
+                        continue
+                emit("log", line=line)
+            code = await proc.wait()
+        except (OSError, ValueError) as exc:
+            emit("log", line=str(exc))
+        finally:
+            if proc and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                await proc.communicate()
+            status = "completed" if code == 0 else "failed"
+            self.store.update_job(
+                job_id, 100 if code == 0 else 0, f"exit {code}", status=status, exit_code=code
+            )
+            emit("done", status=status, exit_code=code)
 
-    def script_for_kind(self, kind: str) -> Path | None:
-        repo_termux = Path(__file__).resolve().parents[2] / "termux"
-        mapping = {
-            "bootstrap": repo_termux / "bootstrap.sh",
-            "install-llama": repo_termux / "install-llama.sh",
-        }
-        p = mapping.get(kind)
-        if p and p.is_file():
-            return p
-        home_scripts = self.cfg.astra_home / "repo" / "termux"
-        p2 = home_scripts / f"{kind.replace('install-llama', 'install-llama')}.sh"
-        if kind == "bootstrap":
-            p2 = home_scripts / "bootstrap.sh"
-        if p2.is_file():
-            return p2
-        return mapping.get(kind)
+    def script_for_kind(self, kind):
+        if kind in ("bootstrap", "install-llama", "download-model"):
+            for root in (
+                Path(__file__).resolve().parents[2],
+                self.cfg.astra_home / "repo",
+                Path.home() / "astra-agent-stack",
+            ):
+                script = root / "termux" / f"{kind}.sh"
+                if script.is_file():
+                    return script
+        return None

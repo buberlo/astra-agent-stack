@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
-import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,11 +20,9 @@ def read_meminfo() -> dict[str, int]:
     return info
 
 
-def read_thermal() -> list[dict[str, Any]]:
+def read_thermal() -> dict[str, Any]:
     zones: list[dict[str, Any]] = []
     base = Path("/sys/class/thermal")
-    if not base.is_dir():
-        return zones
     for z in sorted(base.glob("thermal_zone*")):
         try:
             temp = int((z / "temp").read_text(encoding="utf-8").strip())
@@ -31,20 +30,62 @@ def read_thermal() -> list[dict[str, Any]]:
             zones.append({"zone": z.name, "type": typ, "temp_c": temp / 1000.0})
         except (OSError, ValueError):
             continue
-    return zones
+    result = {"zones": zones, "max_c": max((z["temp_c"] for z in zones), default=None)}
+    for key, prefixes in {
+        "cpu": ("cpu",),
+        "gpu": ("gpu",),
+        "skin": ("skin", "xo-therm"),
+        "battery": ("battery",),
+    }.items():
+        result[key + "_c"] = max(
+            (z["temp_c"] for z in zones if z["type"].lower().startswith(prefixes)), default=None
+        )
+    return result
 
 
-def battery_status() -> dict[str, Any]:
-    if shutil.which("termux-battery-status"):
+def _battery_files():
+    out = {"source": "sysfs"}
+    for key in ("status", "capacity", "temp"):
         try:
-            raw = subprocess.check_output(["termux-battery-status"], text=True, timeout=5)
-            return json.loads(raw)
-        except (subprocess.SubprocessError, json.JSONDecodeError, FileNotFoundError):
+            value = (Path("/sys/class/power_supply/battery") / key).read_text().strip()
+            if key == "capacity":
+                out["percentage"] = out["capacity"] = int(value)
+            elif key == "temp":
+                out["temperature"] = int(value) / 10
+            else:
+                out[key] = value
+        except (OSError, ValueError):
             pass
-    out: dict[str, Any] = {"source": "sysfs"}
-    ps = Path("/sys/class/power_supply/battery")
-    for key, fname in (("status", "status"), ("capacity", "capacity")):
-        p = ps / fname
-        if p.is_file():
-            out[key] = p.read_text(encoding="utf-8").strip()
     return out
+
+
+_cache = (0.0, {})
+
+
+async def battery_status():
+    global _cache
+    if time.monotonic() < _cache[0]:
+        return _cache[1]
+    result = None
+    if shutil.which("termux-battery-status"):
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "termux-battery-status", stdout=asyncio.subprocess.PIPE
+            )
+            raw, _ = await asyncio.wait_for(proc.communicate(), 2)
+            if not proc.returncode:
+                result = json.loads(raw)
+        except (TimeoutError, OSError, ValueError):
+            pass
+        finally:
+            if proc and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+    if not isinstance(result, dict):
+        result = await asyncio.to_thread(_battery_files)
+    _cache = time.monotonic() + 5, result
+    return result

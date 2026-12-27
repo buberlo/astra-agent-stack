@@ -12,6 +12,8 @@ HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 SESSION="${LLAMA_TMUX_SESSION:-astra-llama}"
 NGL="${N_GPU_LAYERS:-99}"
+THREADS="${THREADS:-}"
+mkdir -p "$ASTRA_HOME/logs"
 
 usage() {
   cat <<EOF
@@ -30,6 +32,9 @@ while [[ $# -gt 0 ]]; do
     --backend) BACKEND="$2"; shift 2 ;;
     --ctx-size) CTX_SIZE="$2"; shift 2 ;;
     --kv-cache) KV_CACHE="$2"; shift 2 ;;
+    --host) HOST="$2"; shift 2 ;;
+    --threads) THREADS="$2"; shift 2 ;;
+    --n-gpu-layers) NGL="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     -h|--help) usage ;;
     *) echo "Unknown arg: $1"; usage ;;
@@ -40,6 +45,14 @@ done
 [[ -x "$BIN" ]] || BIN="$(command -v llama-server || true)"
 [[ -n "$BIN" && -x "$BIN" ]] || { echo "llama-server not found. Run install-llama.sh first."; exit 1; }
 
+if [[ -f "$ASTRA_HOME/state/backend.json" ]]; then
+  built=$(jq -r .backend "$ASTRA_HOME/state/backend.json")
+  case "$BACKEND:$built" in
+    hexagon:vulkan|hexagon:cpu|vulkan:cpu)
+      echo "Using installed backend $built instead of $BACKEND" >&2
+      BACKEND="$built" ;;
+  esac
+fi
 GPU_ARGS=()
 case "$BACKEND" in
   hexagon)
@@ -71,20 +84,23 @@ CMD=(
   "${GPU_ARGS[@]}"
 )
 
+if [[ -n "$THREADS" ]]; then CMD+=(--threads "$THREADS"); fi
+
 RUN_INLINE() {
   termux-wake-lock || true
   exec "${CMD[@]}"
 }
 
 RUN_TMUX() {
-  termux-wake-lock || true
   if tmux has-session -t "$SESSION" 2>/dev/null; then
     echo "Stopping existing tmux session: $SESSION"
     tmux kill-session -t "$SESSION" || true
   fi
   local cmd_str
-  cmd_str=$(printf '%q ' termux-wake-lock "${CMD[@]}")
-  tmux new-session -d -s "$SESSION" bash -lc "${cmd_str} 2>&1 | tee -a '$ASTRA_HOME/logs/llama-server.log'"
+  cmd_str=$(printf '%q ' "${CMD[@]}")
+  local logfile
+  printf -v logfile %q "$ASTRA_HOME/logs/llama-server.log"
+  tmux new-session -d -s "$SESSION" bash -lc "termux-wake-lock || true; exec ${cmd_str} >>$logfile 2>&1"
   echo "llama-server started in tmux session $SESSION (backend=$BACKEND port=$PORT)"
 }
 

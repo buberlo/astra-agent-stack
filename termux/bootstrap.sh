@@ -23,16 +23,17 @@ progress "bootstrap" "2" "Updating Termux package index"
 pkg update -y
 
 PACKAGES=(
-  git cmake ninja clang python tmux curl jq termux-api
-  vulkan-headers vulkan-loader-android
+  git cmake ninja clang python python-pip tmux curl jq termux-api
+  pkg-config ripgrep
   openssl libandroid-spawn
 )
 
 progress "bootstrap" "5" "Installing packages: ${PACKAGES[*]}"
 pkg install -y "${PACKAGES[@]}"
+pkg install -y shaderc vulkan-headers vulkan-loader-android || progress bootstrap 10 "Vulkan unavailable, CPU build supported"
 
 progress "bootstrap" "15" "Creating Astra directories under $ASTRA_HOME"
-mkdir -p "$LOG_DIR" "$CONFIG_DIR" "$MODELS_DIR" "$STATE_DIR" "$ASTRA_HOME/bin"
+mkdir -p "$LOG_DIR" "$CONFIG_DIR" "$MODELS_DIR" "$STATE_DIR" "$ASTRA_HOME/bin" "$HOME/astra-workspace" "${ASTRA_WORKSPACE:-$HOME/astra-workspace}"
 
 if [[ ! -f "$CONFIG_DIR/daemon.json" ]]; then
   cat >"$CONFIG_DIR/daemon.json" <<'EOF'
@@ -41,7 +42,6 @@ if [[ ! -f "$CONFIG_DIR/daemon.json" ]]; then
   "port": 8765,
   "bearer_token": "",
   "llama_server_url": "http://127.0.0.1:8080",
-  "models_dir": "~/.astra-agent-stack/models",
   "default_backend": "vulkan",
   "default_ctx_size": 8192,
   "default_kv_cache_type": "q8_0"
@@ -52,34 +52,23 @@ fi
 
 export PATH="$ASTRA_HOME/bin:$PATH"
 
-# Install Python deps for daemon (wheels only, no native compile).
-progress "bootstrap" "22" "Installing daemon Python dependencies"
-pip install --upgrade pip wheel
-pip install 'aiohttp>=3.9' 'pytest>=8.0' 'pytest-asyncio>=0.23'
+# Termux manages pip through pkg. Use the pure-Python aiohttp implementation.
+progress bootstrap 22 "Installing daemon Python dependencies"
+export AIOHTTP_NO_EXTENSIONS=1 YARL_NO_EXTENSIONS=1 MULTIDICT_NO_EXTENSIONS=1 FROZENLIST_NO_EXTENSIONS=1 PROPCACHE_NO_EXTENSIONS=1
+python -m pip install -e "$ASTRA_REPO/daemon"
 
-if [[ -d "$ASTRA_REPO/daemon" ]]; then
-  progress "bootstrap" "35" "Daemon source found at $ASTRA_REPO/daemon"
+progress bootstrap 45 "Acquiring termux-wake-lock"
+if termux-wake-lock; then
+  touch "$STATE_DIR/wakelock.active"
 else
-  progress "bootstrap" "30" "Clone or copy astra-agent-stack into $ASTRA_REPO (optional for pip -e install)"
+  rm -f "$STATE_DIR/wakelock.active"
 fi
-
-if [[ -f "$ASTRA_REPO/daemon/pyproject.toml" ]] || [[ -f "$ASTRA_REPO/daemon/setup.cfg" ]]; then
-  pip install -e "$ASTRA_REPO/daemon" || pip install "$ASTRA_REPO/daemon"
-elif [[ -d "$ASTRA_REPO/daemon/astra_daemon" ]]; then
-  export PYTHONPATH="$ASTRA_REPO/daemon:${PYTHONPATH:-}"
-fi
-
-progress "bootstrap" "45" "Acquiring termux-wake-lock"
-termux-wake-lock || true
 
 if tmux has-session -t "$DAEMON_SESSION" 2>/dev/null; then
   progress "bootstrap" "90" "Daemon tmux session already running ($DAEMON_SESSION)"
 else
-  DAEMON_ENTRY="$ASTRA_REPO/daemon/astra_daemon/__main__.py"
-  if [[ ! -f "$DAEMON_ENTRY" ]]; then
-  DAEMON_ENTRY="$(python -c "import astra_daemon; import os; print(os.path.join(os.path.dirname(astra_daemon.__file__), '__main__.py'))" 2>/dev/null || true)"
-  fi
-  RUN_CMD="cd '${ASTRA_REPO:-$HOME}/daemon' 2>/dev/null || cd '$ASTRA_HOME'; export ASTRA_HOME='$ASTRA_HOME'; export PYTHONPATH='${ASTRA_REPO}/daemon:${PYTHONPATH:-}'; termux-wake-lock; python -m astra_daemon 2>&1 | tee -a '$LOG_DIR/daemon.log'"
+  printf -v RUN_CMD 'export ASTRA_HOME=%q PYTHONPATH=%q; exec python -m astra_daemon >>%q 2>&1' \
+    "$ASTRA_HOME" "$ASTRA_REPO/daemon" "$LOG_DIR/daemon.log"
   progress "bootstrap" "70" "Starting daemon in tmux session $DAEMON_SESSION"
   tmux new-session -d -s "$DAEMON_SESSION" bash -lc "$RUN_CMD"
   progress "bootstrap" "85" "Daemon started (logs: $LOG_DIR/daemon.log)"

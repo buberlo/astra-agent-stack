@@ -2,13 +2,14 @@
 # ADB one-shot helper: Phantom Process Killer off, Doze whitelist, background ops for Termux + Astra app.
 set -euo pipefail
 
+if [[ -n "${ADB_SERIAL:-}" ]]; then export ANDROID_SERIAL="$ADB_SERIAL"; fi
 TERMUX_PKG="com.termux"
 TERMUX_API_PKG="com.termux.api"
 ASTRA_PKG="com.buberlo.astraagent"
 
 require_adb() {
   command -v adb >/dev/null || { echo "adb not found in PATH"; exit 1; }
-  adb get-state >/dev/null 2>&1 || { echo "No device connected"; exit 1; }
+  [[ "$(adb get-state)" == device ]] || { echo "No device connected"; exit 1; }
 }
 
 progress() {
@@ -23,12 +24,20 @@ adb shell device_config set_sync_disabled_for_tests persistent || true
 adb shell device_config put activity_manager max_phantom_processes 2147483647 || true
 adb shell settings put global settings_enable_monitor_phantom_procs false || true
 
+if ! adb shell dumpsys activity settings | grep -E 'max_phantom_processes.*2147483647' >/dev/null; then
+  progress "Warning: OEM did not confirm the phantom process limit"
+fi
+
 whitelist_app() {
   local pkg="$1"
   progress "Doze whitelist: $pkg"
   adb shell dumpsys deviceidle whitelist "+$pkg" || true
   adb shell cmd appops set "$pkg" RUN_IN_BACKGROUND allow || true
   adb shell cmd appops set "$pkg" RUN_ANY_IN_BACKGROUND allow || true
+  adb shell cmd appops set "$pkg" WAKE_LOCK allow || true
+  adb shell cmd appops set "$pkg" START_FOREGROUND allow || true
+  adb shell am set-standby-bucket "$pkg" active || true
+  adb shell pm grant "$pkg" android.permission.POST_NOTIFICATIONS || true
 }
 
 whitelist_app "$TERMUX_PKG"
@@ -36,7 +45,11 @@ whitelist_app "$TERMUX_API_PKG"
 whitelist_app "$ASTRA_PKG"
 
 progress "Granting Termux RUN_COMMAND (for in-app bootstrap intents)"
-adb shell pm grant "$TERMUX_PKG" com.termux.permission.RUN_COMMAND 2>/dev/null || true
+adb shell cmd appops set com.termux SYSTEM_ALERT_WINDOW allow || true
+adb shell cmd appops set com.termux MANAGE_EXTERNAL_STORAGE allow || true
+adb shell pm grant com.termux android.permission.READ_EXTERNAL_STORAGE || true
+adb shell pm grant com.termux android.permission.WRITE_EXTERNAL_STORAGE || true
+adb shell pm grant com.buberlo.astraagent com.termux.permission.RUN_COMMAND
 
 cat <<'MANUAL'
 

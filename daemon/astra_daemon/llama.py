@@ -2,16 +2,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import signal
-import subprocess
-from dataclasses import dataclass, field
+import time
+import uuid
+from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from statistics import mean
 from typing import Any
 
 import aiohttp
 
 from .config import DaemonConfig
+from .system import read_meminfo, read_thermal
+from .tools import tool_specs
 
 
 @dataclass
@@ -23,14 +29,17 @@ class LlamaServerState:
     ctx_size: int = 8192
     kv_cache: str = "q8_0"
     tok_per_sec: float | None = None
+    prompt_tok_per_sec: float | None = None
+    status: str = "stopped"
     slots: list[dict[str, Any]] = field(default_factory=list)
 
 
 class LlamaController:
     def __init__(self, cfg: DaemonConfig) -> None:
         self.cfg = cfg
+        self.session = None
         self.state = LlamaServerState(backend=cfg.default_backend)
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: asyncio.subprocess.Process | None = None
         self._log_path = cfg.astra_home / "logs" / "llama-server.log"
 
     def _server_bin(self) -> Path:
@@ -53,8 +62,7 @@ class LlamaController:
         ctx_size: int | None = None,
         kv_cache: str | None = None,
     ) -> LlamaServerState:
-        await self.stop()
-        backend = backend or self.cfg.default_backend
+        backend = self.backend(backend or self.cfg.default_backend)
         ctx_size = ctx_size or self.cfg.default_ctx_size
         kv_cache = kv_cache or self.cfg.default_kv_cache_type
         model_path = Path(model)
@@ -108,17 +116,18 @@ class LlamaController:
             ]
 
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
-        logf = open(self._log_path, "a", encoding="utf-8")  # noqa: SIM115
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=logf,
-            stderr=subprocess.STDOUT,
-            env=env,
-            text=True,
-            start_new_session=True,
-        )
+        await self.stop()
+        with self._log_path.open("a", encoding="utf-8") as logf:
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=logf,
+                stderr=asyncio.subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
         self.state = LlamaServerState(
             running=True,
+            status="starting",
             pid=self._proc.pid,
             backend=backend,
             model=str(model_path),
@@ -128,51 +137,211 @@ class LlamaController:
         return self.state
 
     async def stop(self) -> None:
-        if self._proc and self._proc.poll() is None:
-            try:
+        if self._proc and self._proc.returncode is None:
+            with suppress(ProcessLookupError):
                 os.killpg(self._proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            for _ in range(20):
-                if self._proc.poll() is not None:
-                    break
-                await asyncio.sleep(0.1)
-            if self._proc.poll() is None:
-                try:
+            try:
+                await asyncio.wait_for(self._proc.wait(), 2)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
                     os.killpg(self._proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                await self._proc.wait()
+        self.state.tok_per_sec = None
+        self.state.prompt_tok_per_sec = None
+        self.state.slots = []
+        self.state.status = "stopped"
         self._proc = None
         self.state.running = False
         self.state.pid = None
 
-    async def health(self) -> bool:
+    def backend(self, requested):
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(f"{self.cfg.llama_server_url}/health", timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                    return resp.status == 200
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            if self._proc and self._proc.poll() is None:
-                return True
-            return False
+            built = json.loads((self.cfg.astra_home / "state/backend.json").read_text())["backend"]
+        except (OSError, ValueError, KeyError):
+            return requested
+        tiers = ["cpu", "vulkan", "hexagon"]
+        return min(requested, built, key=tiers.index) if built in tiers else requested
 
-    async def fetch_metrics(self) -> None:
-        try:
+    @asynccontextmanager
+    async def client(self):
+        if self.session:
+            yield self.session
+        else:
             async with aiohttp.ClientSession() as session:
-                async with session.get(f"{self.cfg.llama_server_url}/metrics", timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                    if resp.status != 200:
-                        return
-                    text = await resp.text()
-                    for line in text.splitlines():
-                        if "tokens_per_second" in line and not line.startswith("#"):
-                            try:
-                                self.state.tok_per_sec = float(line.split()[-1])
-                            except ValueError:
-                                pass
-                async with session.get(f"{self.cfg.llama_server_url}/slots", timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if isinstance(data, list):
-                            self.state.slots = data
-        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError):  # type: ignore[name-defined]
+                yield session
+
+    async def health(self):
+        alive = self._proc is not None and self._proc.returncode is None
+        if self._proc and not alive:
+            self.state.pid = None
+        status = "starting" if alive else "stopped"
+        try:
+            async with (
+                self.client() as client,
+                client.get(
+                    self.cfg.llama_server_url + "/health",
+                    timeout=aiohttp.ClientTimeout(total=2),
+                    allow_redirects=False,
+                ) as resp,
+            ):
+                if resp.status == 200:
+                    body = (await resp.text()).strip()
+                    status = (
+                        "ready"
+                        if body == "ok" or (body.startswith("{") and json.loads(body).get("status") == "ok")
+                        else "unhealthy"
+                    )
+                else:
+                    status = "loading" if resp.status == 503 else "unhealthy"
+        except (aiohttp.ClientError, TimeoutError, ValueError):
             pass
+        self.state.status = status
+        self.state.running = alive or status != "stopped"
+        return status == "ready"
+
+    async def fetch_metrics(self):
+        async with self.client() as client:
+            for endpoint in ("metrics", "slots"):
+                try:
+                    async with client.get(
+                        f"{self.cfg.llama_server_url}/{endpoint}", timeout=aiohttp.ClientTimeout(total=2)
+                    ) as resp:
+                        if resp.status != 200:
+                            continue
+                        if endpoint == "slots":
+                            slots = await resp.json()
+                            if isinstance(slots, list):
+                                self.state.slots = slots
+                            continue
+                        values = {}
+                        for line in (await resp.text()).splitlines():
+                            parts = line.split()
+                            if len(parts) < 2 or line.startswith("#"):
+                                continue
+                            try:
+                                value = float(parts[1])
+                            except ValueError:
+                                continue
+                            if math.isfinite(value):
+                                values[parts[0].split("{")[0].split(":")[-1]] = value
+                        state = self.state
+                        state.tok_per_sec = values.get(
+                            "predicted_tokens_seconds", values.get("tokens_per_second", state.tok_per_sec)
+                        )
+                        state.prompt_tok_per_sec = values.get(
+                            "prompt_tokens_seconds", state.prompt_tok_per_sec
+                        )
+                except (aiohttp.ClientError, TimeoutError, ValueError):
+                    continue
+
+    async def status(self):
+        healthy = await self.health()
+        if healthy:
+            await self.fetch_metrics()
+        if not self.state.running:
+            self.state.backend = self.backend(self.cfg.default_backend)
+        return dict(asdict(self.state), healthy=healthy)
+
+    async def benchmark(self, prompt_tokens=512, gen_tokens=128, runs=3, temperature=0.0):
+        url = self.cfg.llama_server_url + "/v1/chat/completions"
+        state = self.state
+        samples = []
+        temps = []
+
+        async def sample_temp():
+            value = (await asyncio.to_thread(read_thermal))["max_c"]
+            if value is not None:
+                temps.append(value)
+            return value
+
+        before = await sample_temp()
+        async with self.client() as client:
+
+            async def request(prompt, **options):
+                payload = dict(
+                    model="local",
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=temperature,
+                    cache_prompt=False,
+                    **options,
+                )
+                start = time.monotonic()
+                async with client.post(url, json=payload) as resp:
+                    resp.raise_for_status()
+                    if resp.content_type == "text/event-stream":
+                        data = {"timings": {}}
+                        async for line in resp.content:
+                            if not line.startswith(b"data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if raw == b"[DONE]":
+                                break
+                            chunk = json.loads(raw)
+                            data["timings"].update(chunk.get("timings") or {})
+                            for choice in chunk.get("choices") or []:
+                                delta = choice.get("delta") or {}
+                                if delta.get("content") or delta.get("reasoning_content"):
+                                    data.setdefault("ttft_ms", (time.monotonic() - start) * 1000)
+                    else:
+                        data = await resp.json()
+                return data, (time.monotonic() - start) * 1000
+
+            await request("Say hello", max_tokens=4)
+            for _ in range(runs):
+                data, elapsed = await request(
+                    "Repeat this text:" + " test" * prompt_tokens,
+                    max_tokens=gen_tokens,
+                    ignore_eos=True,
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
+                timing = data.get("timings") or {}
+                if not timing.get("predicted_per_second") or not timing.get("prompt_per_second"):
+                    raise RuntimeError("Missing completion timings")
+                samples.append(
+                    {
+                        "prompt_tok_s": timing["prompt_per_second"],
+                        "gen_tok_s": timing["predicted_per_second"],
+                        "ttft_ms": data.get(
+                            "ttft_ms", timing.get("prompt_ms", 0) + timing.get("predicted_per_token_ms", 0)
+                        ),
+                        "prompt_tokens": timing.get("prompt_n"),
+                        "gen_tokens": timing.get("predicted_n"),
+                        "elapsed_ms": elapsed,
+                    }
+                )
+                await sample_temp()
+            tool = next(t for t in tool_specs() if t["function"]["name"] == "device_status")
+            data, latency = await request(
+                "Call device_status now.", tools=[tool], tool_choice="required", max_tokens=128
+            )
+            calls = data["choices"][0]["message"].get("tool_calls")
+            if not calls or calls[0]["function"]["name"] != "device_status":
+                raise RuntimeError("Model did not return the requested tool call")
+        after = await sample_temp()
+        mem = read_meminfo()
+        ram = (mem.get("MemTotal", 0) - mem.get("MemAvailable", 0)) / 1024
+        summary = {
+            "avg_prompt_tok_s": mean(s["prompt_tok_s"] for s in samples),
+            "avg_gen_tok_s": mean(s["gen_tok_s"] for s in samples),
+            "avg_ttft_ms": mean(s["ttft_ms"] for s in samples),
+            "peak_temp_c": max(temps, default=None),
+            "ram_used_mb": ram,
+        }
+        return {
+            "id": str(uuid.uuid4()),
+            "created_at": time.time(),
+            "backend": state.backend,
+            "model": state.model or data.get("model", "local"),
+            "ctx_size": state.ctx_size,
+            "kv_cache": state.kv_cache,
+            "prompt_tokens": prompt_tokens,
+            "gen_tokens": gen_tokens,
+            "runs": samples,
+            "summary": summary,
+            "prompt_eval_tok_s": summary["avg_prompt_tok_s"],
+            "generation_tok_s": summary["avg_gen_tok_s"],
+            "tool_call_latency_ms": latency,
+            "ram_used_mb": ram,
+            "thermal_delta_c": after - before if None not in (before, after) else None,
+        }

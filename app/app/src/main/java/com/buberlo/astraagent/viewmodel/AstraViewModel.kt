@@ -3,125 +3,1228 @@ package com.buberlo.astraagent.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.buberlo.astraagent.data.ApkInstallResult
 import com.buberlo.astraagent.data.AstraApi
+import com.buberlo.astraagent.data.AstraJobEvent
+import com.buberlo.astraagent.data.AstraLogEvent
 import com.buberlo.astraagent.data.AstraPreferences
+import com.buberlo.astraagent.data.AstraTaskEvent
+import com.buberlo.astraagent.data.BenchmarkResult
+import com.buberlo.astraagent.data.InferencePreset
+import com.buberlo.astraagent.data.LlamaServerStatus
+import com.buberlo.astraagent.data.ModelInfo
+import com.buberlo.astraagent.data.SystemStatus
+import com.buberlo.astraagent.data.TaskDetail
+import com.buberlo.astraagent.data.TaskMetrics
+import com.buberlo.astraagent.data.TaskSummary
+import com.buberlo.astraagent.data.TermuxAction
+import com.buberlo.astraagent.data.TermuxAppTarget
+import com.buberlo.astraagent.data.TermuxBridge
+import com.buberlo.astraagent.data.TermuxCommandHelper
+import com.buberlo.astraagent.data.TermuxCommandResult
+import com.buberlo.astraagent.data.TermuxPackageStatus
+import com.buberlo.astraagent.data.WorkspaceFileContent
+import com.buberlo.astraagent.data.WorkspaceListing
+import com.buberlo.astraagent.service.AstraForegroundService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
+import java.io.File
+import java.util.UUID
 
-data class UiStatus(
-    val healthy: Boolean = false,
-    val backend: String = "—",
-    val tokPerSec: Double = 0.0,
-    val ramLine: String = "—",
-    val thermalLine: String = "—",
-    val batteryLine: String = "—",
+// --- Dashboard State ---
+
+data class DashboardUiState(
+    val daemonReachable: Boolean = false,
+    val daemonVersion: String = "",
+    val llama: LlamaServerStatus = LlamaServerStatus(),
+    val system: SystemStatus = SystemStatus(),
+    val appServiceRunning: Boolean = false,
+    val appWakeLockHeld: Boolean = false,
+    val benchmarkRunning: Boolean = false,
+    val lastBenchmark: BenchmarkResult? = null,
+    val busy: Boolean = false,
     val error: String? = null,
 )
 
-data class ChatLine(val role: String, val text: String)
+// --- Agent Timeline & Workspace State ---
+
+sealed interface TimelineItem {
+    val itemId: String
+
+    data class UserBubble(
+        override val itemId: String,
+        val text: String,
+    ) : TimelineItem
+
+    data class AssistantBubble(
+        override val itemId: String,
+        val text: String = "",
+        val reasoning: String = "",
+        val streaming: Boolean = false,
+        val metrics: TaskMetrics? = null,
+    ) : TimelineItem
+
+    data class ToolCallCard(
+        override val itemId: String,
+        val callId: String,
+        val name: String,
+        val argumentsJson: String,
+        val resultJson: String? = null,
+        val ok: Boolean? = null,
+        val durationMs: Long? = null,
+        val inProgress: Boolean = true,
+    ) : TimelineItem
+
+    data class StepChip(
+        override val itemId: String,
+        val phase: String,
+        val message: String,
+    ) : TimelineItem
+
+    data class ErrorCard(
+        override val itemId: String,
+        val code: String,
+        val message: String,
+    ) : TimelineItem
+}
+
+data class AgentUiState(
+    val tasks: List<TaskSummary> = emptyList(),
+    val activeTaskId: String? = null,
+    val activeTaskTitle: String = "New Task",
+    val activeTaskStatus: String = "idle",
+    val timeline: List<TimelineItem> = emptyList(),
+    val isStreaming: Boolean = false,
+    val lastSeq: Int = 0,
+    val error: String? = null,
+    val workspaceListing: WorkspaceListing? = null,
+    val workspaceLoading: Boolean = false,
+    val selectedWorkspaceFile: WorkspaceFileContent? = null,
+    val workspaceFileLoading: Boolean = false,
+    val workspaceError: String? = null,
+)
+
+// --- Setup & Models State ---
+
+data class ApkDownloadUiState(
+    val target: TermuxAppTarget,
+    val percent: Int = 0,
+    val message: String = "",
+    val inProgress: Boolean = true,
+)
+
+data class JobUiState(
+    val jobId: String,
+    val kind: String,
+    val title: String,
+    val phase: String = "starting",
+    val percent: Float = 0f,
+    val message: String = "Starting…",
+    val status: String = "running",
+    val exitCode: Int? = null,
+    val logTail: List<String> = emptyList(),
+)
+
+data class FallbackBanner(
+    val title: String,
+    val command: String,
+    val reason: String,
+)
+
+data class SetupUiState(
+    val termuxStatus: TermuxPackageStatus = TermuxPackageStatus(),
+    val apkDownload: ApkDownloadUiState? = null,
+    val pendingApkFile: File? = null,
+    val models: List<ModelInfo> = emptyList(),
+    val modelsLoading: Boolean = false,
+    val deletingModelId: String? = null,
+    val activeJobs: Map<String, JobUiState> = emptyMap(),
+    val downloadingModels: Map<String, String> = emptyMap(), // modelId -> jobId
+    val fallbackBanner: FallbackBanner? = null,
+    val statusMessage: String? = null,
+    val error: String? = null,
+)
+
+// --- Logs & Settings State ---
+
+enum class LogSource(val apiValue: String, val label: String) {
+    ALL("all", "All"),
+    DAEMON("daemon", "Daemon"),
+    LLAMA("llama", "llama-server"),
+}
+
+data class LogsUiState(
+    val source: LogSource = LogSource.ALL,
+    val lines: List<AstraLogEvent> = emptyList(),
+    val autoScroll: Boolean = true,
+    val filterText: String = "",
+    val connected: Boolean = false,
+    val error: String? = null,
+    val connectionTestResult: String? = null,
+    val testingConnection: Boolean = false,
+)
 
 class AstraViewModel(app: Application) : AndroidViewModel(app) {
-    private val prefs = AstraPreferences(app)
+    val prefs = AstraPreferences(app)
+    val termuxBridge = TermuxBridge(app)
     private val api = AstraApi(prefs)
 
-    private val _status = MutableStateFlow(UiStatus())
-    val status: StateFlow<UiStatus> = _status.asStateFlow()
+    private val _dashboard = MutableStateFlow(DashboardUiState())
+    val dashboard: StateFlow<DashboardUiState> = _dashboard.asStateFlow()
 
-    private val _chat = MutableStateFlow<List<ChatLine>>(emptyList())
-    val chat: StateFlow<List<ChatLine>> = _chat.asStateFlow()
+    private val _agent = MutableStateFlow(AgentUiState())
+    val agent: StateFlow<AgentUiState> = _agent.asStateFlow()
 
-    private val _busy = MutableStateFlow(false)
-    val busy: StateFlow<Boolean> = _busy.asStateFlow()
+    private val _setup = MutableStateFlow(SetupUiState())
+    val setup: StateFlow<SetupUiState> = _setup.asStateFlow()
 
-    val prefsState = prefs
+    private val _logs = MutableStateFlow(LogsUiState())
+    val logs: StateFlow<LogsUiState> = _logs.asStateFlow()
 
-    fun refreshStatus() {
+    private var benchmarkJob: Job? = null
+    private var activeTaskStreamJob: Job? = null
+    private var logStreamJob: Job? = null
+    private val jobStreamJobs = mutableMapOf<String, Job>()
+
+    init {
+        refreshTermuxStatus()
         viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    val json = api.statusJson()
-                    mapStatus(json)
-                }
-            }.onFailure { e ->
-                _status.update { it.copy(healthy = false, error = e.message) }
+            AstraForegroundService.isRunning.collect { running ->
+                _dashboard.update { it.copy(appServiceRunning = running) }
+            }
+        }
+        viewModelScope.launch {
+            AstraForegroundService.wakeLockHeld.collect { held ->
+                _dashboard.update { it.copy(appWakeLockHeld = held) }
             }
         }
     }
 
-    private fun mapStatus(json: JSONObject) {
-        val llama = json.getJSONObject("llama_server")
-        val mem = json.getJSONObject("system").getJSONObject("meminfo_kb")
-        val total = mem.optLong("MemTotal", 0)
-        val avail = mem.optLong("MemAvailable", 0)
-        val thermal = json.getJSONObject("system").getJSONArray("thermal")
-        val temp =
-            if (thermal.length() > 0) {
-                thermal.getJSONObject(0).optDouble("temp_c", 0.0)
-            } else {
-                0.0
+    // --- Dashboard & Server Controls ---
+
+    fun refreshStatus() {
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) { api.status() }
+            }.onSuccess { status ->
+                _dashboard.update { cur ->
+                    cur.copy(
+                        daemonReachable = true,
+                        daemonVersion = status.daemonVersion,
+                        llama = status.llamaServer,
+                        system = status.system,
+                        benchmarkRunning = benchmarkJob?.isActive == true || status.benchmarkRunning,
+                        lastBenchmark = status.lastBenchmark ?: cur.lastBenchmark,
+                        error = null,
+                    )
+                }
+                if (status.models.isNotEmpty()) {
+                    _setup.update { it.copy(models = status.models) }
+                    if (prefs.defaultModelPath.isBlank()) {
+                        status.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path?.let {
+                            prefs.defaultModelPath = it
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                _dashboard.update {
+                    it.copy(
+                        daemonReachable = false,
+                        llama = LlamaServerStatus(),
+                        error = err.message ?: "Daemon unreachable",
+                    )
+                }
             }
-        val battery = json.getJSONObject("system").getJSONObject("battery")
-        _status.update {
-            UiStatus(
-                healthy = llama.optBoolean("healthy", false),
-                backend = llama.optString("backend", "unknown"),
-                tokPerSec = llama.optDouble("tok_per_sec", 0.0),
-                ramLine = "${avail / 1024} MB free / ${total / 1024} MB",
-                thermalLine = if (temp > 0) "${"%.1f".format(temp)} °C" else "n/a",
-                batteryLine = battery.optString("percentage", battery.optString("capacity", "n/a")),
+        }
+    }
+
+    fun startServer() =
+        serverAction {
+            val targetModel =
+                prefs.defaultModelPath.ifBlank {
+                    _setup.value.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path.orEmpty()
+                }
+            if (targetModel.isBlank()) {
+                error("No installed GGUF model selected. Download or pick a model in Setup first.")
+            }
+            prefs.defaultModelPath = targetModel
+            api.startServer(
+                modelPath = targetModel,
+                backend = prefs.defaultBackend,
+                ctxSize = prefs.ctxSize,
+                kvCache = prefs.kvCache,
+            )
+        }
+
+    fun stopServer() = serverAction { api.stopServer() }
+
+    fun restartServer() =
+        serverAction {
+            val targetModel =
+                prefs.defaultModelPath.ifBlank {
+                    _dashboard.value.llama.model.orEmpty()
+                }.ifBlank {
+                    _setup.value.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path.orEmpty()
+                }
+            if (targetModel.isBlank()) {
+                error("No model selected to restart.")
+            }
+            prefs.defaultModelPath = targetModel
+            api.restartServer(
+                modelPath = targetModel,
+                backend = prefs.defaultBackend,
+                ctxSize = prefs.ctxSize,
+                kvCache = prefs.kvCache,
+            )
+        }
+
+    private fun serverAction(block: () -> Unit) {
+        viewModelScope.launch {
+            _dashboard.update { it.copy(busy = true, error = null) }
+            runCatching { withContext(Dispatchers.IO) { block() } }
+                .onFailure { err ->
+                    _dashboard.update { it.copy(error = err.message ?: "Server action failed") }
+                }
+            refreshStatus()
+            _dashboard.update { it.copy(busy = false) }
+        }
+    }
+
+    fun runBenchmark() {
+        if (_dashboard.value.benchmarkRunning) return
+        benchmarkJob = viewModelScope.launch {
+            _dashboard.update { it.copy(benchmarkRunning = true, error = null) }
+            runCatching {
+                withContext(Dispatchers.IO) { api.runBenchmark() }
+            }.onSuccess { result ->
+                _dashboard.update {
+                    it.copy(
+                        benchmarkRunning = false,
+                        lastBenchmark = result,
+                        error = null,
+                    )
+                }
+                refreshStatus()
+            }.onFailure { err ->
+                _dashboard.update {
+                    it.copy(
+                        benchmarkRunning = false,
+                        error = "Benchmark failed: ${err.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    // --- Agent & Real-Time SSE Streaming ---
+
+    fun refreshTasks() {
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { api.listTasks() } }
+                .onSuccess { list ->
+                    _agent.update { it.copy(tasks = list) }
+                }
+        }
+    }
+
+    fun startNewTask() {
+        activeTaskStreamJob?.cancel()
+        activeTaskStreamJob = null
+        _agent.update {
+            it.copy(
+                activeTaskId = null,
+                activeTaskTitle = "New Task",
+                activeTaskStatus = "idle",
+                timeline = emptyList(),
+                isStreaming = false,
+                lastSeq = 0,
                 error = null,
             )
         }
     }
 
-    fun startServer() = serverAction { api.startServer(prefs.defaultModelPath) }
-
-    fun stopServer() = serverAction { api.stopServer() }
-
-    fun restartServer() = serverAction { api.restartServerFromPrefs() }
-
-    private fun serverAction(block: () -> Unit) {
+    fun selectTask(taskId: String) {
+        activeTaskStreamJob?.cancel()
+        activeTaskStreamJob = null
         viewModelScope.launch {
-            _busy.value = true
-            runCatching { withContext(Dispatchers.IO) { block() } }
-                .onFailure { _status.update { s -> s.copy(error = it.message) } }
+            _agent.update { it.copy(error = null) }
+            runCatching { withContext(Dispatchers.IO) { api.getTask(taskId) } }
+                .onSuccess { detail ->
+                    val rebuilt = buildTimelineFromDetail(detail)
+                    val maxSeq = detail.events.maxOfOrNull { it.seq } ?: 0
+                    val stillRunning = detail.status == "running"
+                    _agent.update {
+                        it.copy(
+                            activeTaskId = detail.id,
+                            activeTaskTitle = detail.title,
+                            activeTaskStatus = detail.status,
+                            timeline = rebuilt,
+                            lastSeq = maxSeq,
+                            isStreaming = stillRunning,
+                            error = detail.error,
+                        )
+                    }
+                    if (stillRunning) {
+                        attachTaskStream(detail.id, afterSeq = maxSeq)
+                    }
+                }.onFailure { err ->
+                    _agent.update { it.copy(error = "Failed to load task: ${err.message}") }
+                }
+        }
+    }
+
+    fun sendAgentPrompt(input: String) {
+        val text = input.trim()
+        if (text.isEmpty() || _agent.value.isStreaming) return
+
+        val existingTaskId = _agent.value.activeTaskId
+        val userBubble = TimelineItem.UserBubble(itemId = "user_${UUID.randomUUID()}", text = text)
+        _agent.update {
+            it.copy(
+                timeline = it.timeline + userBubble,
+                isStreaming = true,
+                activeTaskStatus = "running",
+                error = null,
+            )
+        }
+
+        viewModelScope.launch {
+            runCatching {
+                withContext(Dispatchers.IO) {
+                    if (existingTaskId == null) {
+                        api.createTask(prompt = text)
+                    } else {
+                        api.sendTaskMessage(id = existingTaskId, content = text)
+                    }
+                }
+            }.onSuccess { created ->
+                val afterSeq = if (existingTaskId == null) 0 else _agent.value.lastSeq
+                _agent.update {
+                    it.copy(
+                        activeTaskId = created.taskId,
+                        activeTaskTitle =
+                            if (existingTaskId == null) text.take(64) else it.activeTaskTitle,
+                        activeTaskStatus = created.status,
+                    )
+                }
+                refreshTasks()
+                attachTaskStream(created.taskId, afterSeq = afterSeq)
+            }.onFailure { err ->
+                _agent.update {
+                    it.copy(
+                        isStreaming = false,
+                        activeTaskStatus = "failed",
+                        error = err.message ?: "Failed to send prompt",
+                        timeline =
+                            it.timeline +
+                                TimelineItem.ErrorCard(
+                                    itemId = "err_${UUID.randomUUID()}",
+                                    code = "request_error",
+                                    message = err.message ?: "Failed to contact daemon",
+                                ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelActiveTask() {
+        val taskId = _agent.value.activeTaskId ?: return
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { api.cancelTask(taskId) } }
+                .onFailure { err ->
+                    _agent.update { it.copy(error = "Cancel failed: ${err.message}") }
+                }
+        }
+    }
+
+    private fun attachTaskStream(taskId: String, afterSeq: Int) {
+        activeTaskStreamJob?.cancel()
+        activeTaskStreamJob =
+            viewModelScope.launch {
+                try {
+                    api.streamTaskEvents(taskId = taskId, afterSeq = afterSeq).collect { event ->
+                        _agent.update { applyTaskEvent(it, event) }
+                    }
+                    check(!_agent.value.isStreaming) { "Task stream ended before done or error" }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _agent.update {
+                        it.copy(
+                            isStreaming = false,
+                            error = e.message ?: "SSE disconnected",
+                            timeline =
+                                it.timeline +
+                                    TimelineItem.ErrorCard(
+                                        itemId = "sse_err_${UUID.randomUUID()}",
+                                        code = "stream_error",
+                                        message = e.message ?: "Task stream closed unexpectedly",
+                                    ),
+                        )
+                    }
+                }
+                if (isActive) {
+                    _agent.update {
+                        val finalized =
+                            it.timeline.map { item ->
+                                if (item is TimelineItem.AssistantBubble && item.streaming) {
+                                    item.copy(streaming = false)
+                                } else {
+                                    item
+                                }
+                            }
+                        it.copy(isStreaming = false, timeline = finalized)
+                    }
+                    refreshTasks()
+                }
+            }
+    }
+
+    // --- Workspace Inspector ---
+
+    fun loadWorkspaceFiles(path: String = "") {
+        viewModelScope.launch {
+            _agent.update { it.copy(workspaceLoading = true, workspaceError = null) }
+            runCatching {
+                withContext(Dispatchers.IO) { api.listWorkspaceFiles(path = path, recursive = true) }
+            }.onSuccess { listing ->
+                _agent.update {
+                    it.copy(
+                        workspaceListing = listing,
+                        workspaceLoading = false,
+                        workspaceError = null,
+                    )
+                }
+            }.onFailure { err ->
+                _agent.update {
+                    it.copy(
+                        workspaceLoading = false,
+                        workspaceError = err.message ?: "Failed to list workspace files",
+                    )
+                }
+            }
+        }
+    }
+
+    fun openWorkspaceFile(relPath: String) {
+        viewModelScope.launch {
+            _agent.update { it.copy(workspaceFileLoading = true, workspaceError = null) }
+            runCatching {
+                withContext(Dispatchers.IO) { api.readWorkspaceFile(relPath) }
+            }.onSuccess { content ->
+                _agent.update {
+                    it.copy(
+                        selectedWorkspaceFile = content,
+                        workspaceFileLoading = false,
+                        workspaceError = null,
+                    )
+                }
+            }.onFailure { err ->
+                _agent.update {
+                    it.copy(
+                        workspaceFileLoading = false,
+                        workspaceError = err.message ?: "Failed to read file",
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeWorkspaceFile() {
+        _agent.update { it.copy(selectedWorkspaceFile = null) }
+    }
+
+    // --- Setup, Termux Bridge, Jobs & Models ---
+
+    fun refreshTermuxStatus() {
+        val status = termuxBridge.inspectPackages()
+        _setup.update { it.copy(termuxStatus = status) }
+    }
+
+    fun installTermuxApp(target: TermuxAppTarget) {
+        if (_setup.value.apkDownload?.inProgress == true) return
+        viewModelScope.launch {
+            _setup.update {
+                it.copy(
+                    apkDownload = ApkDownloadUiState(target = target, percent = 0, message = "Starting…"),
+                    error = null,
+                    statusMessage = null,
+                )
+            }
+            val result =
+                termuxBridge.downloadAndInstallTermux(target) { pct, msg ->
+                    _setup.update { state ->
+                        state.copy(
+                            apkDownload =
+                                ApkDownloadUiState(
+                                    target = target,
+                                    percent = pct,
+                                    message = msg,
+                                    inProgress = pct < 100,
+                                ),
+                        )
+                    }
+                }
+            when (result) {
+                is ApkInstallResult.InstallerLaunched -> {
+                    _setup.update {
+                        it.copy(
+                            apkDownload = null,
+                            pendingApkFile = null,
+                            statusMessage = "Installer opened for ${result.assetName}.",
+                        )
+                    }
+                }
+                is ApkInstallResult.NeedsInstallPermission -> {
+                    _setup.update {
+                        it.copy(
+                            apkDownload = null,
+                            pendingApkFile = result.apkFile,
+                            statusMessage =
+                                "Allow 'Install unknown apps' for Astra Agent, then tap Resume Install.",
+                        )
+                    }
+                }
+                is ApkInstallResult.Failed -> {
+                    _setup.update {
+                        it.copy(
+                            apkDownload = null,
+                            error = result.message,
+                        )
+                    }
+                }
+            }
+            refreshTermuxStatus()
+        }
+    }
+
+    fun resumePendingApkInstall() {
+        val apk = _setup.value.pendingApkFile ?: return
+        when (val result = termuxBridge.launchPackageInstaller(apk)) {
+            is ApkInstallResult.InstallerLaunched -> {
+                _setup.update {
+                    it.copy(
+                        pendingApkFile = null,
+                        statusMessage = "Installer opened for ${result.assetName}.",
+                        error = null,
+                    )
+                }
+            }
+            is ApkInstallResult.NeedsInstallPermission -> {
+                _setup.update {
+                    it.copy(statusMessage = "Please enable 'Allow from this source' in Settings first.")
+                }
+            }
+            is ApkInstallResult.Failed -> {
+                _setup.update { it.copy(error = result.message) }
+            }
+        }
+        refreshTermuxStatus()
+    }
+
+    fun copyEnableExternalAppsAndOpenTermux() {
+        termuxBridge.copyToClipboard(
+            "enable-external-apps",
+            TermuxCommandHelper.ENABLE_EXTERNAL_APPS_COMMAND,
+        )
+        val opened = termuxBridge.openTermux()
+        _setup.update {
+            it.copy(
+                statusMessage =
+                    if (opened) {
+                        "Copied one-liner and opened Termux. Paste & press Enter."
+                    } else {
+                        "Copied one-liner to clipboard. Install & open Termux to paste it."
+                    },
+            )
+        }
+    }
+
+    /**
+     * Executes a stack control action.
+     * - For BOOTSTRAP_STACK and BUILD_LLAMA: runs via daemon SSE job if daemon is reachable,
+     *   otherwise fires Termux RUN_COMMAND (with clipboard fallback).
+     * - For START_DAEMON: always fires Termux RUN_COMMAND to start/restart the tmux daemon session.
+     * Returns true if RUN_COMMAND permission should be requested by the UI.
+     */
+    fun triggerStackAction(action: TermuxAction, forceTermux: Boolean = false): Boolean {
+        val daemonUp = _dashboard.value.daemonReachable
+        if (!forceTermux && daemonUp && action == TermuxAction.BOOTSTRAP_STACK) {
+            startDaemonJob(kind = "bootstrap", title = "Bootstrap Stack") { api.startSetupBootstrap() }
+            return false
+        }
+        if (!forceTermux && daemonUp && action == TermuxAction.BUILD_LLAMA) {
+            startDaemonJob(kind = "install-llama", title = "Build llama-server") { api.startLlamaBuild() }
+            return false
+        }
+
+        return when (val res = termuxBridge.runCommand(action)) {
+            is TermuxCommandResult.Launched -> {
+                _setup.update {
+                    it.copy(
+                        fallbackBanner = null,
+                        statusMessage = "Sent '${action.label}' to Termux via RUN_COMMAND.",
+                        error = null,
+                    )
+                }
+                if (action == TermuxAction.START_DAEMON) {
+                    viewModelScope.launch {
+                        delay(2_500)
+                        refreshStatus()
+                    }
+                }
+                false
+            }
+            TermuxCommandResult.TermuxNotInstalled -> {
+                _setup.update {
+                    it.copy(error = "Termux is not installed. Tap 'Install Termux (F-Droid)' in Step 1 first.")
+                }
+                false
+            }
+            TermuxCommandResult.PermissionRequired -> true
+            is TermuxCommandResult.FallbackToClipboard -> {
+                _setup.update {
+                    it.copy(
+                        fallbackBanner =
+                            FallbackBanner(
+                                title = "Fallback: ${action.label} copied to clipboard",
+                                command = res.command,
+                                reason = res.reason,
+                            ),
+                        statusMessage = "Command copied. Open Termux & paste (or enable allow-external-apps=true).",
+                    )
+                }
+                false
+            }
+        }
+    }
+
+    fun dismissFallbackBanner() {
+        _setup.update { it.copy(fallbackBanner = null) }
+    }
+
+    fun refreshModels() {
+        viewModelScope.launch {
+            _setup.update { it.copy(modelsLoading = true, error = null) }
+            runCatching { withContext(Dispatchers.IO) { api.listModels() } }
+                .onSuccess { list ->
+                    _setup.update { it.copy(models = list, modelsLoading = false) }
+                }.onFailure { err ->
+                    _setup.update {
+                        it.copy(
+                            modelsLoading = false,
+                            error = "Could not load models: ${err.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun downloadModel(model: ModelInfo) {
+        if (_setup.value.downloadingModels.containsKey(model.id)) return
+        startDaemonJob(
+            kind = "download-model",
+            title = "Download ${model.displayName}",
+            modelId = model.id,
+        ) {
+            api.startModelDownload(model.id, model.url)
+        }
+    }
+
+    fun deleteModel(model: ModelInfo) {
+        viewModelScope.launch {
+            _setup.update { it.copy(deletingModelId = model.id, error = null) }
+            runCatching { withContext(Dispatchers.IO) { api.deleteModel(model.id) } }
+                .onSuccess {
+                    if (model.path != null && prefs.defaultModelPath == model.path) {
+                        prefs.defaultModelPath = ""
+                    }
+                    _setup.update {
+                        it.copy(
+                            deletingModelId = null,
+                            statusMessage = "Deleted ${model.displayName}.",
+                        )
+                    }
+                    refreshModels()
+                    refreshStatus()
+                }.onFailure { err ->
+                    _setup.update {
+                        it.copy(
+                            deletingModelId = null,
+                            error = "Delete failed: ${err.message}",
+                        )
+                    }
+                }
+        }
+    }
+
+    fun loadModel(model: ModelInfo) {
+        val path = model.path ?: return
+        prefs.defaultModelPath = path
+        _setup.update { it.copy(statusMessage = "Starting llama-server with ${model.displayName}…") }
+        startServer()
+    }
+
+    private fun startDaemonJob(
+        kind: String,
+        title: String,
+        modelId: String? = null,
+        starter: () -> String,
+    ) {
+        viewModelScope.launch {
+            _setup.update { it.copy(error = null) }
+            runCatching { withContext(Dispatchers.IO) { starter() } }
+                .onSuccess { jobId ->
+                    val initial = JobUiState(jobId = jobId, kind = kind, title = title)
+                    _setup.update { state ->
+                        state.copy(
+                            activeJobs = state.activeJobs + (jobId to initial),
+                            downloadingModels =
+                                if (modelId != null) {
+                                    state.downloadingModels + (modelId to jobId)
+                                } else {
+                                    state.downloadingModels
+                                },
+                        )
+                    }
+                    watchJobStream(jobId, modelId)
+                }.onFailure { err ->
+                    _setup.update { it.copy(error = "$title failed: ${err.message}") }
+                }
+        }
+    }
+
+    private fun watchJobStream(jobId: String, modelId: String?) {
+        jobStreamJobs[jobId]?.cancel()
+        jobStreamJobs[jobId] =
+            viewModelScope.launch {
+                try {
+                    api.streamJobEvents(jobId).collect { ev ->
+                        _setup.update { state ->
+                            val current = state.activeJobs[jobId] ?: return@update state
+                            val updated =
+                                when (ev) {
+                                    is AstraJobEvent.Progress ->
+                                        current.copy(
+                                            phase = ev.phase,
+                                            percent = ev.percent,
+                                            message = ev.message,
+                                        )
+                                    is AstraJobEvent.Log ->
+                                        current.copy(
+                                            logTail = (current.logTail + ev.line).takeLast(80),
+                                        )
+                                    is AstraJobEvent.Done ->
+                                        current.copy(
+                                            status = ev.status,
+                                            exitCode = ev.exitCode,
+                                            percent = if (ev.status == "completed") 100f else current.percent,
+                                            message =
+                                                if (ev.status == "completed") {
+                                                    "Completed"
+                                                } else {
+                                                    "Failed (exit ${ev.exitCode})"
+                                                },
+                                        )
+                                }
+                            state.copy(activeJobs = state.activeJobs + (jobId to updated))
+                        }
+                    }
+                    check(_setup.value.activeJobs[jobId]?.status != "running") { "Job stream ended before done" }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    _setup.update { state ->
+                        val current = state.activeJobs[jobId] ?: return@update state
+                        state.copy(
+                            activeJobs =
+                                state.activeJobs +
+                                    (jobId to current.copy(status = "failed", message = e.message ?: "Stream error")),
+                        )
+                    }
+                } finally {
+                    if (modelId != null) {
+                        _setup.update { state ->
+                            state.copy(downloadingModels = state.downloadingModels - modelId)
+                        }
+                        refreshModels()
+                    }
+                    refreshStatus()
+                    jobStreamJobs.remove(jobId)
+                }
+            }
+    }
+
+    // --- Logs & Settings ---
+
+    fun setLogSource(source: LogSource) {
+        if (_logs.value.source == source) return
+        _logs.update { it.copy(source = source, lines = emptyList(), error = null) }
+        if (logStreamJob?.isActive == true) {
+            startLogStream()
+        }
+    }
+
+    fun toggleLogAutoScroll() {
+        _logs.update { it.copy(autoScroll = !it.autoScroll) }
+    }
+
+    fun setLogFilter(filter: String) {
+        _logs.update { it.copy(filterText = filter) }
+    }
+
+    fun clearLogs() {
+        _logs.update { it.copy(lines = emptyList()) }
+    }
+
+    fun startLogStream() {
+        logStreamJob?.cancel()
+        val source = _logs.value.source
+        logStreamJob =
+            viewModelScope.launch {
+                while (isActive) {
+                    _logs.update { it.copy(connected = true, error = null) }
+                    try {
+                        api.streamLogs(source = source.apiValue, tail = 100).collect { entry ->
+                            _logs.update { state ->
+                                state.copy(
+                                    connected = true,
+                                    lines = (state.lines + entry).takeLast(1000),
+                                )
+                            }
+                        }
+                        _logs.update { it.copy(connected = false) }
+                    } catch (e: CancellationException) {
+                        _logs.update { it.copy(connected = false) }
+                        throw e
+                    } catch (e: Exception) {
+                        _logs.update {
+                            it.copy(
+                                connected = false,
+                                error = e.message ?: "Log stream disconnected",
+                            )
+                        }
+                    }
+                    delay(3_000)
+                }
+            }
+    }
+
+    fun stopLogStream() {
+        logStreamJob?.cancel()
+        logStreamJob = null
+        _logs.update { it.copy(connected = false) }
+    }
+
+    fun testDaemonConnection() {
+        viewModelScope.launch {
+            _logs.update { it.copy(testingConnection = true, connectionTestResult = null) }
+            val result = withContext(Dispatchers.IO) { api.health() }
+            val msg =
+                if (result.ok) {
+                    val ver = result.version.ifBlank { "1.0" }
+                    "Connected (v$ver · ${result.latencyMs} ms)"
+                } else {
+                    "Unreachable (${result.latencyMs} ms)"
+                }
+            _logs.update { it.copy(testingConnection = false, connectionTestResult = msg) }
+            if (result.ok) {
+                refreshStatus()
+                refreshModels()
+            }
+        }
+    }
+
+    fun saveSettingsAndRestart(
+        baseUrl: String,
+        bearerToken: String,
+        backend: String,
+        modelPath: String,
+        ctxSize: Int,
+        kvCache: String,
+        preset: InferencePreset,
+        restart: Boolean,
+    ) {
+        prefs.baseUrl = baseUrl
+        prefs.bearerToken = bearerToken
+        prefs.defaultBackend = backend
+        prefs.defaultModelPath = modelPath
+        prefs.ctxSize = ctxSize
+        prefs.kvCache = kvCache
+        prefs.inferencePreset = preset.id
+        if (restart) {
+            restartServer()
+        } else {
             refreshStatus()
-            _busy.value = false
         }
     }
 
-    fun sendPrompt(prompt: String) {
-        if (prompt.isBlank()) return
-        _chat.update { it + ChatLine("user", prompt) }
-        viewModelScope.launch {
-            _busy.value = true
-            runCatching {
-                val taskId = withContext(Dispatchers.IO) { api.createTask(prompt) }
-                // Poll task list endpoint is minimal in v0.1; echo placeholder until SSE client lands.
-                _chat.update { it + ChatLine("assistant", "Task queued: $taskId (stream in Logs)") }
-            }.onFailure { e ->
-                _chat.update { it + ChatLine("assistant", "Error: ${e.message}") }
+    override fun onCleared() {
+        activeTaskStreamJob?.cancel()
+        logStreamJob?.cancel()
+        jobStreamJobs.values.forEach { it.cancel() }
+        jobStreamJobs.clear()
+        super.onCleared()
+    }
+}
+
+internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
+    val items = mutableListOf<TimelineItem>()
+    // Call IDs can repeat across completions. Match each occurrence in message order.
+    val cards = linkedMapOf<Int, TimelineItem.ToolCallCard>()
+    val calls = mutableMapOf<Pair<Int, String>, ArrayDeque<Int>>()
+    for (ev in detail.events) {
+        when (ev) {
+            is AstraTaskEvent.ToolCall -> {
+                calls.getOrPut(ev.turn to ev.callId) { ArrayDeque() }.addLast(ev.seq)
+                cards[ev.seq] = TimelineItem.ToolCallCard(
+                    itemId = "tool_${ev.callId}_${ev.seq}",
+                    callId = ev.callId,
+                    name = ev.name,
+                    argumentsJson = ev.argumentsJson,
+                    inProgress = detail.status == "running" && ev.turn == detail.currentTurn,
+                )
             }
-            _busy.value = false
+            is AstraTaskEvent.ToolResult -> {
+                val seq = calls[ev.turn to ev.callId]?.lastOrNull() ?: continue
+                cards[seq] = cards.getValue(seq).copy(
+                    resultJson = ev.resultJson,
+                    ok = ev.ok,
+                    durationMs = ev.durationMs,
+                    inProgress = false,
+                )
+            }
+            else -> Unit
         }
     }
 
-    fun runSetup(kind: String) {
-        viewModelScope.launch {
-            _busy.value = true
-            runCatching {
-                val job = withContext(Dispatchers.IO) { api.runSetup(kind) }
-                _chat.update { it + ChatLine("system", "Setup job started: $job") }
-            }.onFailure { e ->
-                _chat.update { it + ChatLine("system", "Setup failed: ${e.message}") }
+    for (msg in detail.messages) {
+        when (msg.role) {
+            "user" ->
+                items.add(
+                    TimelineItem.UserBubble(
+                        itemId = "msg_${msg.id}",
+                        text = msg.content,
+                    ),
+                )
+            "assistant" -> {
+                if (msg.content.isNotBlank() || !msg.reasoning.isNullOrBlank()) {
+                    items.add(
+                        TimelineItem.AssistantBubble(
+                            itemId = "msg_${msg.id}",
+                            text = msg.content,
+                            reasoning = msg.reasoning.orEmpty(),
+                            streaming = false,
+                        ),
+                    )
+                }
             }
-            _busy.value = false
+            "tool" -> {
+                val cid = msg.toolCallId
+                if (cid != null) {
+                    val card =
+                        calls[msg.turn to cid]?.removeFirstOrNull()?.let { cards.remove(it) }
+                            ?: TimelineItem.ToolCallCard(
+                                itemId = "tool_msg_${msg.id}",
+                                callId = cid,
+                                name = msg.name ?: "tool",
+                                argumentsJson = "{}",
+                                resultJson = msg.content,
+                                ok = !msg.content.contains("\"error\""),
+                                inProgress = false,
+                            )
+                    items.add(card)
+                }
+            }
+        }
+    }
+
+    // The daemon persists tool messages only once the entire batch finishes.
+    items.addAll(cards.values)
+
+    if (detail.metrics != null && detail.messages.lastOrNull()?.role == "assistant") {
+        val idx = items.indexOfLast { it is TimelineItem.AssistantBubble }
+        if (idx >= 0) {
+            val b = items[idx] as TimelineItem.AssistantBubble
+            items[idx] = b.copy(metrics = detail.metrics)
+        }
+    }
+    if (!detail.error.isNullOrBlank()) {
+        items.add(
+            TimelineItem.ErrorCard(
+                itemId = "detail_err",
+                code = "task_error",
+                message = detail.error,
+            ),
+        )
+    }
+    return items
+}
+
+internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUiState {
+    val nextSeq = maxOf(state.lastSeq, event.seq)
+    val list = state.timeline.toMutableList()
+    return when (event) {
+        is AstraTaskEvent.Step -> {
+            val lastIdx = list.lastIndex
+            if (lastIdx >= 0 && list[lastIdx] is TimelineItem.StepChip) {
+                list[lastIdx] =
+                    TimelineItem.StepChip(
+                        itemId = "step_${event.seq}",
+                        phase = event.phase,
+                        message = event.message,
+                    )
+            } else {
+                list.add(
+                    TimelineItem.StepChip(
+                        itemId = "step_${event.seq}",
+                        phase = event.phase,
+                        message = event.message,
+                    ),
+                )
+            }
+            state.copy(lastSeq = nextSeq, timeline = list)
+        }
+
+        is AstraTaskEvent.Token -> {
+            // Remove trailing ephemeral step chip once assistant begins emitting tokens.
+            if (list.lastOrNull() is TimelineItem.StepChip) {
+                list.removeAt(list.lastIndex)
+            }
+            val last = list.lastOrNull()
+            if (last is TimelineItem.AssistantBubble && last.streaming) {
+                val updated =
+                    if (event.channel == "reasoning") {
+                        last.copy(reasoning = last.reasoning + event.delta)
+                    } else {
+                        last.copy(text = last.text + event.delta)
+                    }
+                list[list.lastIndex] = updated
+            } else {
+                list.add(
+                    TimelineItem.AssistantBubble(
+                        itemId = "asst_${event.seq}",
+                        text = if (event.channel == "reasoning") "" else event.delta,
+                        reasoning = if (event.channel == "reasoning") event.delta else "",
+                        streaming = true,
+                    ),
+                )
+            }
+            state.copy(lastSeq = nextSeq, timeline = list)
+        }
+
+        is AstraTaskEvent.ToolCall -> {
+            if (list.lastOrNull() is TimelineItem.StepChip) list.removeAt(list.lastIndex)
+            // Close any active streaming assistant bubble before tool execution.
+            val last = list.lastOrNull()
+            if (last is TimelineItem.AssistantBubble && last.streaming) {
+                list[list.lastIndex] = last.copy(streaming = false)
+            }
+            val card =
+                TimelineItem.ToolCallCard(
+                    itemId = "tool_${event.callId}_${event.seq}",
+                    callId = event.callId,
+                    name = event.name,
+                    argumentsJson = event.argumentsJson,
+                    inProgress = true,
+                )
+            // llama may reuse call_0 in every completion.
+            list.add(card)
+            state.copy(lastSeq = nextSeq, timeline = list)
+        }
+
+        is AstraTaskEvent.ToolResult -> {
+            val idx =
+                list.indexOfLast { it is TimelineItem.ToolCallCard && it.callId == event.callId }
+            if (idx >= 0) {
+                val existing = list[idx] as TimelineItem.ToolCallCard
+                list[idx] =
+                    existing.copy(
+                        resultJson = event.resultJson,
+                        ok = event.ok,
+                        durationMs = event.durationMs,
+                        inProgress = false,
+                    )
+            } else {
+                list.add(
+                    TimelineItem.ToolCallCard(
+                        itemId = "tool_res_${event.callId}_${event.seq}",
+                        callId = event.callId,
+                        name = event.name,
+                        argumentsJson = "{}",
+                        resultJson = event.resultJson,
+                        ok = event.ok,
+                        durationMs = event.durationMs,
+                        inProgress = false,
+                    ),
+                )
+            }
+            state.copy(lastSeq = nextSeq, timeline = list)
+        }
+
+        is AstraTaskEvent.Metrics -> {
+            val idx = list.indexOfLast { it is TimelineItem.AssistantBubble && it.streaming }
+            if (idx >= 0) {
+                val b = list[idx] as TimelineItem.AssistantBubble
+                list[idx] = b.copy(metrics = event.metrics)
+            }
+            state.copy(lastSeq = nextSeq, timeline = list)
+        }
+
+        is AstraTaskEvent.Done -> {
+            if (list.lastOrNull() is TimelineItem.StepChip) {
+                list.removeAt(list.lastIndex)
+            }
+            val idx = list.indexOfLast { it is TimelineItem.AssistantBubble && it.streaming }
+            if (idx >= 0) {
+                val b = list[idx] as TimelineItem.AssistantBubble
+                val finalText = event.answer.ifEmpty { b.text }
+                list[idx] = b.copy(text = finalText, streaming = false)
+            } else if (event.answer.isNotBlank()) {
+                list.add(
+                    TimelineItem.AssistantBubble(
+                        itemId = "asst_done_${event.seq}",
+                        text = event.answer,
+                        streaming = false,
+                    ),
+                )
+            }
+            state.copy(
+                lastSeq = nextSeq,
+                timeline = list,
+                activeTaskStatus = event.status,
+                isStreaming = false,
+            )
+        }
+
+        is AstraTaskEvent.Error -> {
+            if (list.lastOrNull() is TimelineItem.StepChip) {
+                list.removeAt(list.lastIndex)
+            }
+            list.add(
+                TimelineItem.ErrorCard(
+                    itemId = "err_${event.seq}",
+                    code = event.code,
+                    message = event.message,
+                ),
+            )
+            state.copy(
+                lastSeq = nextSeq,
+                timeline = list,
+                activeTaskStatus = "failed",
+                isStreaming = false,
+                error = event.message,
+            )
         }
     }
 }
