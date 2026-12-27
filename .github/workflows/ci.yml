@@ -53,17 +53,97 @@ jobs:
             "platforms;android-35" \
             "build-tools;35.0.0" \
             "build-tools;34.0.0"
-      - name: Assemble debug APK
-        working-directory: app
-        run: ./gradlew assembleDebug --stacktrace
       - name: Unit tests
         working-directory: app
         run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Prepare stable signing key
+        id: signing
+        env:
+          ASTRA_KEYSTORE_B64: ${{ secrets.ASTRA_KEYSTORE_B64 }}
+          SECRET_KEYSTORE_PASSWORD: ${{ secrets.ASTRA_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ASTRA_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.ASTRA_KEY_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ASTRA_KEYSTORE_B64}" ]; then
+            # Pull requests from forks cannot read repository secrets; they build
+            # with the default debug signing key. Pushes to main and version tags
+            # must use the stable key, otherwise an ephemeral-signed APK could be
+            # published.
+            if [ "${EVENT_NAME}" = "pull_request" ]; then
+              echo "Signing secrets not available (fork pull request); building with default debug signing."
+              echo "stable=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "::error::ASTRA_KEYSTORE_B64 is not available; refusing to build with an ephemeral signing key."
+            exit 1
+          fi
+          for v in SECRET_KEYSTORE_PASSWORD SECRET_KEY_ALIAS SECRET_KEY_PASSWORD; do
+            if [ -z "${!v}" ]; then
+              echo "::error::Signing secret for ${v} is not set."
+              exit 1
+            fi
+          done
+          KEYSTORE="${RUNNER_TEMP}/astra-release.p12"
+          printf '%s' "${ASTRA_KEYSTORE_B64}" | base64 --decode > "${KEYSTORE}"
+          chmod 600 "${KEYSTORE}"
+          # Exported only after the unit tests have run, so test code never sees
+          # the signing credentials.
+          {
+            echo "ASTRA_KEYSTORE_FILE=${KEYSTORE}"
+            echo "ASTRA_KEYSTORE_PASSWORD=${SECRET_KEYSTORE_PASSWORD}"
+            echo "ASTRA_KEY_ALIAS=${SECRET_KEY_ALIAS}"
+            echo "ASTRA_KEY_PASSWORD=${SECRET_KEY_PASSWORD}"
+          } >> "${GITHUB_ENV}"
+          echo "stable=true" >> "${GITHUB_OUTPUT}"
+          echo "Stable signing key prepared."
+      - name: Assemble debug APK
+        working-directory: app
+        run: ./gradlew assembleDebug --stacktrace
+      - name: Build release APK
+        working-directory: app
+        run: ./gradlew assembleRelease --stacktrace
+      - name: Verify signing certificate SHA-256
+        env:
+          STABLE_SIGNING: ${{ steps.signing.outputs.stable }}
+          # Public fingerprint of the Astra stable signing key (docs/apk-signing.md).
+          EXPECTED_SHA256: 6aca796049d26e7af892c861559a12dc7c1b1e4071b0771ba67da95cbcf4e35b
+        run: |
+          set -euo pipefail
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          shopt -s nullglob
+          status=0
+          for variant in debug release; do
+            apks=(app/app/build/outputs/apk/"${variant}"/*.apk)
+            if [ "${#apks[@]}" -eq 0 ]; then
+              echo "::error::No ${variant} APK found."
+              status=1
+              continue
+            fi
+            for apk in "${apks[@]}"; do
+              digest="$("${APKSIGNER}" verify --print-certs "${apk}" \
+                | sed -nE 's/^Signer #1 certificate SHA-256 digest: ([0-9a-fA-F]+).*/\1/p' \
+                | tr 'A-F' 'a-f')"
+              echo "${apk}: Signer #1 certificate SHA-256 digest: ${digest:-<none>}"
+              if [ "${STABLE_SIGNING}" = "true" ] && [ "${digest}" != "${EXPECTED_SHA256}" ]; then
+                echo "::error::${apk} is not signed with the Astra stable signing key."
+                status=1
+              fi
+            done
+          done
+          exit "${status}"
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: astra-agent-debug-apk
           path: app/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Upload release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astra-agent-release-apk
+          path: app/app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 
   release-apk:
