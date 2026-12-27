@@ -27,7 +27,7 @@ jobs:
           shellcheck termux/*.sh scripts/adb-setup-np05j.sh
 
   android:
-  # ubuntu-24.04 includes the Android SDK; ubuntu-26.04 runners may not expose sdkmanager on PATH.
+    # ubuntu-24.04 includes the Android SDK; ubuntu-26.04 may not expose sdkmanager on PATH.
     runs-on: ubuntu-24.04
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
