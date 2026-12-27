@@ -126,7 +126,10 @@ class AgentWorker:
             "stream": True,
             "stream_options": {"include_usage": True},
             "temperature": temperature,
+            "chat_template_kwargs": {"enable_thinking": self.cfg.enable_thinking},
         }
+        if self.cfg.default_max_tokens:
+            payload["max_tokens"] = self.cfg.default_max_tokens
         url = f"{self.cfg.llama_server_url}/v1/chat/completions"
         msg = {"role": "assistant", "content": ""}
         calls = {}

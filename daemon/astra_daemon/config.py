@@ -10,6 +10,24 @@ def _expand(path: str) -> Path:
     return Path(os.path.expanduser(path)).resolve()
 
 
+def _flag(value: object, default: bool) -> bool:
+    if value is None or str(value).strip() == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _cap(value: object) -> int | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in ("", "null", "none", "off"):
+        return None
+    number = int(text)
+    return number if number > 0 else None
+
+
 @dataclass
 class DaemonConfig:
     host: str = "127.0.0.1"
@@ -18,7 +36,14 @@ class DaemonConfig:
     llama_server_url: str = "http://127.0.0.1:8080"
     models_dir: Path = field(default_factory=lambda: _expand("~/.astra-agent-stack/models"))
     astra_home: Path = field(default_factory=lambda: _expand("~/.astra-agent-stack"))
-    default_backend: str = "vulkan"
+    default_backend: str = "cpu"
+    force_cpu_on_sm8750: bool = True
+    llama_device: str = "none"
+    llama_parallel: int = 1
+    llama_threads: int = 6
+    llama_threads_batch: int = 6
+    enable_thinking: bool = False
+    default_max_tokens: int | None = 1024
     default_ctx_size: int = 8192
     default_kv_cache_type: str = "q8_0"
     db_path: Path | None = None
@@ -34,6 +59,7 @@ class DaemonConfig:
         data: dict = {}
         if cfg_path.is_file():
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        cap = os.getenv("ASTRA_DEFAULT_MAX_TOKENS", data.get("default_max_tokens", 1024))
         cfg = cls(
             host=data.get("host", "127.0.0.1"),
             port=int(data.get("port", 8765)),
@@ -45,7 +71,20 @@ class DaemonConfig:
                 os.getenv("ASTRA_WORKSPACE", data.get("workspace_dir", "~/astra-workspace"))
             ),
             allow_private_http=data.get("allow_private_http") is True,
-            default_backend=data.get("default_backend", "vulkan"),
+            default_backend=data.get("default_backend", cls.default_backend),
+            force_cpu_on_sm8750=_flag(
+                os.environ.get("ASTRA_FORCE_CPU"),
+                _flag(data.get("force_cpu_on_sm8750"), True),
+            ),
+            llama_device=cls.llama_device if data.get("llama_device") is None else str(data["llama_device"]),
+            llama_parallel=int(data.get("llama_parallel", cls.llama_parallel)),
+            llama_threads=int(data.get("llama_threads", cls.llama_threads)),
+            llama_threads_batch=int(data.get("llama_threads_batch", cls.llama_threads_batch)),
+            enable_thinking=_flag(
+                os.environ.get("ASTRA_ENABLE_THINKING"),
+                _flag(data.get("enable_thinking"), False),
+            ),
+            default_max_tokens=_cap(cap),
             default_ctx_size=int(data.get("default_ctx_size", 8192)),
             default_kv_cache_type=data.get("default_kv_cache_type", "q8_0"),
         )

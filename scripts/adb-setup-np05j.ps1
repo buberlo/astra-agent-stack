@@ -13,9 +13,28 @@ function Progress([string]$Msg) {
     Write-Output "ASTRA_ADB|$Msg"
 }
 
+$revertFreezer = $args.Count -eq 1 -and $args[0] -eq "--revert-freezer"
+if ($args.Count -and -not $revertFreezer) {
+    throw "Usage: adb-setup-np05j.ps1 [--revert-freezer]"
+}
+
 Require-Adb
 $model = (adb shell getprop ro.product.model).Trim()
 Progress "Connected: $model"
+
+if ($revertFreezer) {
+    adb shell settings put global cached_apps_freezer enabled
+    if ($LASTEXITCODE -ne 0) { throw "Could not enable cached_apps_freezer" }
+    adb shell device_config delete activity_manager_native_boot use_freezer
+} else {
+    adb shell settings put global cached_apps_freezer disabled
+    if ($LASTEXITCODE -ne 0) { throw "Could not disable cached_apps_freezer" }
+    adb shell device_config put activity_manager_native_boot use_freezer false
+}
+if ($LASTEXITCODE -ne 0) { throw "Could not update use_freezer" }
+Progress "cached_apps_freezer=$(adb shell settings get global cached_apps_freezer)"
+Progress "activity_manager_native_boot.use_freezer=$(adb shell device_config get activity_manager_native_boot use_freezer)"
+if ($revertFreezer) { return }
 
 Progress "Disabling Phantom Process Killer"
 adb shell device_config set_sync_disabled_for_tests persistent

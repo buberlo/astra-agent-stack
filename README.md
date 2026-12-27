@@ -41,8 +41,12 @@ bash termux/download-model.sh download qwen3-4b-instruct-q4
 
 ```bash
 MODEL=$(ls ~/.astra-agent-stack/models/*qwen3-4b-instruct-q4*.gguf | head -1)
-bash termux/run-llama-server.sh --model "$MODEL" --backend vulkan
+bash termux/run-llama-server.sh --model "$MODEL"
 ```
+
+On SM8750, CPU inference defaults to `--device none --n-gpu-layers 0 --parallel 1 --threads 6 --threads-batch 6`. The stock Adreno 830 Vulkan driver aborts during inference. Zero GPU layers alone still lets llama-server attach Vulkan.
+
+The daemon maps Vulkan requests from older configs and the Android app to CPU on SM8750. Set `ASTRA_FORCE_CPU=0` to honor Vulkan requests. For standalone launches, use `BACKEND` or `--backend`. Both launch paths accept `LLAMA_DEVICE`, `PARALLEL`, `THREADS`, `THREADS_BATCH` and `LLAMA_REASONING_BUDGET`. See the [device guide](docs/redmagic-os11-survival.md#inference-backends-on-sm8750) for configuration and reasoning controls.
 
 ### 5. Android app
 

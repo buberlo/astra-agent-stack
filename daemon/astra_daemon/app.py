@@ -96,7 +96,7 @@ class AstraApp:
         return web.json_response({"status": "ok", "version": __version__})
 
     async def handle_status(self, request):
-        system = await device_status(self.cfg, self.llama)
+        system = await device_status(self.cfg, self.llama, verbose=True)
         server = system.pop("llama_server")
         latest = self.store.benchmarks(1)
         return web.json_response(
