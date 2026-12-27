@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.venv/
+
+# Android / Gradle
+app/.gradle/
+app/**/build/
+app/local.properties
+*.apk
+*.dex
+
+# IDE
+.idea/
+*.iml
+
+# Astra local (reference)
+.astra-agent-stack/
