@@ -27,7 +27,11 @@ jobs:
           shellcheck termux/*.sh scripts/adb-setup-np05j.sh
 
   android:
-    runs-on: ubuntu-latest
+  # ubuntu-24.04 includes the Android SDK; ubuntu-26.04 runners may not expose sdkmanager on PATH.
+    runs-on: ubuntu-24.04
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -36,8 +40,10 @@ jobs:
           java-version: '17'
       - name: Install Android SDK components
         run: |
-          yes | sdkmanager --licenses >/dev/null
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "build-tools;34.0.0"
+          SDKMANAGER="$(find "${ANDROID_HOME}/cmdline-tools" -name sdkmanager -type f | head -1)"
+          test -n "$SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "build-tools;34.0.0"
       - name: Assemble debug APK
         working-directory: app
         run: ./gradlew assembleDebug --stacktrace
