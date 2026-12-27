@@ -20,11 +20,11 @@ jobs:
         run: python -m pytest -q daemon/tests
       - name: Bash syntax
         run: |
-          for f in termux/*.sh scripts/adb-setup-np05j.sh; do bash -n "$f"; done
+          for f in termux/*.sh scripts/*.sh; do bash -n "$f"; done
       - name: Shellcheck
         run: |
           sudo apt-get update && sudo apt-get install -y shellcheck
-          shellcheck termux/*.sh scripts/adb-setup-np05j.sh
+          shellcheck termux/*.sh scripts/*.sh
 
   android:
     runs-on: ubuntu-latest

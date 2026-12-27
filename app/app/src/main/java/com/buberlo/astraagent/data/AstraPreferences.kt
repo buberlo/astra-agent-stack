@@ -2,30 +2,82 @@ package com.buberlo.astraagent.data
 
 import android.content.Context
 
+enum class InferencePreset(
+    val id: String,
+    val label: String,
+    val ctxSize: Int,
+    val kvCache: String,
+) {
+    FAST("fast", "Fast", 4096, "q8_0"),
+    BALANCED("balanced", "Balanced", 8192, "q8_0"),
+    LONG_CTX("long_ctx", "Long Ctx", 16384, "q4_0"),
+    CUSTOM("custom", "Custom", 8192, "q8_0"),
+    ;
+
+    companion object {
+        fun fromId(id: String?): InferencePreset =
+            entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: BALANCED
+
+        fun detect(ctxSize: Int, kvCache: String): InferencePreset =
+            when {
+                ctxSize == FAST.ctxSize && kvCache == FAST.kvCache -> FAST
+                ctxSize == BALANCED.ctxSize && kvCache == BALANCED.kvCache -> BALANCED
+                ctxSize == LONG_CTX.ctxSize && kvCache == LONG_CTX.kvCache -> LONG_CTX
+                else -> CUSTOM
+            }
+    }
+}
+
 class AstraPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("astra_prefs", Context.MODE_PRIVATE)
 
     var baseUrl: String
-        get() = prefs.getString("base_url", "http://127.0.0.1:8765") ?: "http://127.0.0.1:8765"
-        set(value) = prefs.edit().putString("base_url", value).apply()
+        get() = prefs.getString("base_url", DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
+        set(value) = prefs.edit().putString("base_url", normalizeBaseUrl(value)).apply()
 
     var bearerToken: String
         get() = prefs.getString("bearer_token", "") ?: ""
-        set(value) = prefs.edit().putString("bearer_token", value).apply()
+        set(value) = prefs.edit().putString("bearer_token", value.trim()).apply()
 
     var defaultBackend: String
         get() = prefs.getString("backend", "vulkan") ?: "vulkan"
-        set(value) = prefs.edit().putString("backend", value).apply()
+        set(value) = prefs.edit().putString("backend", value.lowercase()).apply()
 
     var defaultModelPath: String
         get() = prefs.getString("model_path", "") ?: ""
-        set(value) = prefs.edit().putString("model_path", value).apply()
+        set(value) = prefs.edit().putString("model_path", value.trim()).apply()
 
     var ctxSize: Int
         get() = prefs.getInt("ctx_size", 8192)
-        set(value) = prefs.edit().putInt("ctx_size", value).apply()
+        set(value) = prefs.edit().putInt("ctx_size", value.coerceIn(512, 131072)).apply()
 
     var kvCache: String
         get() = prefs.getString("kv_cache", "q8_0") ?: "q8_0"
-        set(value) = prefs.edit().putString("kv_cache", value).apply()
+        set(value) = prefs.edit().putString("kv_cache", value.lowercase()).apply()
+
+    var inferencePreset: String
+        get() = prefs.getString("inference_preset", InferencePreset.detect(ctxSize, kvCache).id) ?: "balanced"
+        set(value) = prefs.edit().putString("inference_preset", value).apply()
+
+    fun applyPreset(preset: InferencePreset) {
+        inferencePreset = preset.id
+        if (preset != InferencePreset.CUSTOM) {
+            ctxSize = preset.ctxSize
+            kvCache = preset.kvCache
+        }
+    }
+
+    companion object {
+        const val DEFAULT_BASE_URL = "http://127.0.0.1:8765"
+
+        fun normalizeBaseUrl(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return DEFAULT_BASE_URL
+            return if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+                trimmed
+            } else {
+                "http://$trimmed"
+            }
+        }
+    }
 }

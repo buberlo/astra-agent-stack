@@ -5,7 +5,8 @@ function Require-Adb {
     if (-not (Get-Command adb -ErrorAction SilentlyContinue)) {
         throw "adb not found in PATH"
     }
-    adb get-state | Out-Null
+    if ($env:ADB_SERIAL) { $env:ANDROID_SERIAL = $env:ADB_SERIAL }
+    if ((adb get-state) -ne "device") { throw "Authorized device required" }
 }
 
 function Progress([string]$Msg) {
@@ -21,6 +22,10 @@ adb shell device_config set_sync_disabled_for_tests persistent
 adb shell device_config put activity_manager max_phantom_processes 2147483647
 adb shell settings put global settings_enable_monitor_phantom_procs false
 
+if (-not (adb shell dumpsys activity settings | Select-String 'max_phantom_processes.*2147483647')) {
+    Write-Warning "OEM did not confirm the phantom process limit"
+}
+
 $packages = @(
     "com.termux",
     "com.termux.api",
@@ -32,10 +37,19 @@ foreach ($pkg in $packages) {
     adb shell dumpsys deviceidle whitelist "+$pkg"
     adb shell cmd appops set $pkg RUN_IN_BACKGROUND allow
     adb shell cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow
+    adb shell cmd appops set $pkg WAKE_LOCK allow
+    adb shell cmd appops set $pkg START_FOREGROUND allow
+    adb shell am set-standby-bucket $pkg active
+    adb shell pm grant $pkg android.permission.POST_NOTIFICATIONS
 }
 
 Progress "Granting Termux RUN_COMMAND"
-adb shell pm grant com.termux com.termux.permission.RUN_COMMAND 2>$null
+adb shell cmd appops set com.termux SYSTEM_ALERT_WINDOW allow
+adb shell cmd appops set com.termux MANAGE_EXTERNAL_STORAGE allow
+adb shell pm grant com.termux android.permission.READ_EXTERNAL_STORAGE
+adb shell pm grant com.termux android.permission.WRITE_EXTERNAL_STORAGE
+adb shell pm grant com.buberlo.astraagent com.termux.permission.RUN_COMMAND
+if ($LASTEXITCODE -ne 0) { throw "Could not grant Astra RUN_COMMAND" }
 
 Write-Output @"
 

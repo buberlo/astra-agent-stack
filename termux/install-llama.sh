@@ -1,79 +1,95 @@
 #!/usr/bin/env bash
-# Build and install llama.cpp llama-server for SM8750 (ARM64) with Hexagon/Vulkan/CPU fallback.
+# Build the fastest usable llama-server, keeping the previous binary until verified.
 set -euo pipefail
 
 ASTRA_HOME="${ASTRA_HOME:-$HOME/.astra-agent-stack}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-$ASTRA_HOME}"
 BUILD_DIR="${BUILD_DIR:-$ASTRA_HOME/build/llama.cpp}"
+PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
 LLAMA_TAG="${LLAMA_TAG:-master}"
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+cores=$(nproc 2>/dev/null || echo 4)
+JOBS="${JOBS:-$((cores < 4 ? cores : 4))}"
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid JOBS"; exit 1; }
 
-progress() {
-  local percent="${1:?}" msg="${2:?}"
-  printf 'ASTRA_PROGRESS|llama-build|%s|%s\n' "$percent" "$msg"
-}
+progress() { printf 'ASTRA_PROGRESS|llama-build|%s|%s\n' "$1" "$2"; }
+progress 0 "Preparing llama.cpp build"
+mkdir -p "$INSTALL_PREFIX/bin" "$ASTRA_HOME/state" "$(dirname "$BUILD_DIR")"
+if [[ ! -d "$BUILD_DIR/.git" ]]; then
+  git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp.git "$BUILD_DIR"
+else
+  git -C "$BUILD_DIR" pull --ff-only || progress 5 "Using existing checkout"
+fi
 
 hexagon_available() {
-  [[ -n "${HEXAGON_SDK_ROOT:-}" && -d "${HEXAGON_SDK_ROOT}" ]] || return 1
-  [[ -f "${HEXAGON_SDK_ROOT}/libs/libcdsprpc.so" || -f "/vendor/lib64/libcdsprpc.so" ]] || return 1
-  return 0
+  local sdk="${HEXAGON_SDK_ROOT:-}"
+  [[ -n "$sdk" && -d "$sdk" ]] || return 1
+  [[ -f /vendor/lib64/libcdsprpc.so || -n "$(find "$sdk" -name libcdsprpc.so -print -quit)" ]] || return 1
+  [[ -n "$(find "$sdk" -name 'dspqueue*.h' -print -quit)" ]] || return 1
+  grep -riqE 'option\([[:space:]]*GGML_HEXAGON' "$BUILD_DIR/ggml"
 }
 
-progress "0" "Preparing llama.cpp build environment"
-mkdir -p "$BUILD_DIR" "$INSTALL_PREFIX/bin"
-
-if [[ ! -d "$BUILD_DIR/.git" ]]; then
-  progress "5" "Cloning ggml-org/llama.cpp"
-  git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp.git "$BUILD_DIR" 2>/dev/null || \
-    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$BUILD_DIR"
-else
-  progress "8" "Updating llama.cpp"
-  git -C "$BUILD_DIR" pull --ff-only || true
+tiers=()
+if ! command -v glslc >/dev/null && command -v pkg >/dev/null; then
+  pkg install -y shaderc || progress 10 "Could not install shaderc"
 fi
-
-CMAKE_EXTRA=()
-BACKEND_CHOSEN="cpu"
-
-if hexagon_available; then
-  progress "15" "Hexagon SDK detected — configuring ggml-hexagon (dspqueue)"
-  CMAKE_EXTRA+=(-DGGML_HEXAGON=ON)
-  BACKEND_CHOSEN="hexagon"
-else
-  progress "15" "Hexagon SDK not found — will use Vulkan + native CPU"
-  CMAKE_EXTRA+=(-DGGML_HEXAGON=OFF)
+if command -v glslc >/dev/null && [[ -f "$PREFIX/lib/libvulkan.so" && -d "$PREFIX/include/vulkan" ]]; then
+  if hexagon_available; then tiers+=(hexagon); fi
+  tiers+=(vulkan)
 fi
+tiers+=(cpu cpu-portable)
 
-# Always enable Vulkan on Adreno 830 when headers are present.
-if pkg list-installed 2>/dev/null | grep -q vulkan-loader-android || [[ -f "$PREFIX/lib/libvulkan.so" ]]; then
-  CMAKE_EXTRA+=(-DGGML_VULKAN=ON)
-  if [[ "$BACKEND_CHOSEN" != "hexagon" ]]; then
-    BACKEND_CHOSEN="vulkan"
+build_tier() {
+  local tier=$1 dir=$2 vk=OFF hex=OFF native=ON
+  local extra=()
+  if [[ "$tier" == hexagon ]]; then hex=ON; fi
+  if [[ "$tier" == vulkan || "$tier" == hexagon ]]; then
+    vk=ON
+    extra+=("-DVulkan_INCLUDE_DIR=$PREFIX/include" "-DVulkan_LIBRARY=$PREFIX/lib/libvulkan.so"
+            "-DVulkan_GLSLC_EXECUTABLE=$(command -v glslc)")
+  elif [[ "$tier" == cpu-portable ]]; then
+    native=OFF
+    extra+=(-DCMAKE_C_FLAGS=-march=armv8.2-a+dotprod+i8mm+fp16 -DCMAKE_CXX_FLAGS=-march=armv8.2-a+dotprod+i8mm+fp16)
   fi
-else
-  CMAKE_EXTRA+=(-DGGML_VULKAN=OFF)
-  if [[ "$BACKEND_CHOSEN" != "hexagon" ]]; then
-    BACKEND_CHOSEN="cpu"
+  cmake -S "$BUILD_DIR" -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DLLAMA_CURL=OFF -DGGML_NATIVE="$native" -DGGML_HEXAGON="$hex" -DGGML_VULKAN="$vk" "${extra[@]}" || return 1
+  cmake --build "$dir" --target llama-server -j"$JOBS" || return 1
+  "$dir/bin/llama-server" --version || return 1
+  devices=$("$dir/bin/llama-server" --list-devices 2>&1) || return 1
+  case "$tier" in
+    hexagon) grep -Eiq 'HTP|Hexagon|DSP' <<<"$devices" ;;
+    vulkan) grep -Eiq 'Vulkan[0-9]|Adreno' <<<"$devices" ;;
+    *) return 0 ;;
+  esac
+}
+
+binary="$INSTALL_PREFIX/bin/llama-server"
+stage=$(mktemp -d "$INSTALL_PREFIX/bin/.llama.XXXXXX")
+manifest=$(mktemp "$ASTRA_HOME/state/.backend.XXXXXX")
+trap 'rm -rf "$stage"; rm -f "$manifest"' EXIT
+pct=15
+for tier in "${tiers[@]}"; do
+  progress "$pct" "Building $tier with $JOBS jobs"
+  dir=$(mktemp -d "$BUILD_DIR/build-$tier.XXXXXX")
+  if build_tier "$tier" "$dir"; then
+    backend=${tier%-portable}
+    progress 90 "Installing verified $backend build"
+    install -m 755 "$dir/bin/llama-server" "$stage/llama-server"
+    jq -n --arg backend "$backend" --arg commit "$(git -C "$BUILD_DIR" rev-parse --short HEAD)" \
+      --arg devices "$devices" --arg binary "$binary" \
+      '{backend:$backend,tier_built:$backend,tier_requested:"auto",commit:$commit,binary:$binary,
+        built_at:(now|floor),backends_detected:($devices|split("\n"))}' > "$manifest"
+    mv -f "$stage/llama-server" "$binary"
+    mv -f "$manifest" "$ASTRA_HOME/state/backend.json"
+    cp "$ASTRA_HOME/state/backend.json" "$ASTRA_HOME/state/llama-build.json"
+    rm -rf "$dir"
+    echo "ASTRA_LLAMA_BACKEND|$backend"
+    echo "ASTRA_LLAMA_INSTALL|$binary"
+    progress 100 "Installed $backend build"
+    exit 0
   fi
-fi
-
-CMAKE_EXTRA+=(
-  -DGGML_NATIVE=ON
-  -DLLAMA_CURL=ON
-  -DCMAKE_BUILD_TYPE=Release
-  -DCMAKE_INSTALL_PREFIX="$INSTALL_PREFIX"
-  -DBUILD_SHARED_LIBS=OFF
-)
-
-progress "25" "Running CMake (${BACKEND_CHOSEN} primary)"
-cmake -S "$BUILD_DIR" -B "$BUILD_DIR/build" -G Ninja "${CMAKE_EXTRA[@]}"
-
-progress "40" "Compiling (jobs=$JOBS)"
-cmake --build "$BUILD_DIR/build" --target llama-server -j"$JOBS"
-
-progress "90" "Installing llama-server to $INSTALL_PREFIX/bin"
-cmake --install "$BUILD_DIR/build" --component llama-server 2>/dev/null || \
-  install -m 755 "$BUILD_DIR/build/bin/llama-server" "$INSTALL_PREFIX/bin/llama-server"
-
-echo "ASTRA_LLAMA_BACKEND|$BACKEND_CHOSEN"
-echo "ASTRA_LLAMA_INSTALL|$INSTALL_PREFIX/bin/llama-server"
-progress "100" "llama-server build complete (backend preference: $BACKEND_CHOSEN)"
+  rm -rf "$dir"
+  progress "$pct" "$tier build or verification failed"
+  pct=$((pct+20))
+done
+echo "No working llama-server build" >&2
+exit 1

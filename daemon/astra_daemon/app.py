@@ -3,19 +3,23 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
+import re
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 
+from . import __version__
 from .config import DaemonConfig
 from .db import TaskStore
+from .events import stream
 from .jobs import JobRunner
 from .llama import LlamaController
+from .logs import stream_logs
 from .models_catalog import CATALOG
-from .system import battery_status, read_meminfo, read_thermal
 from .tasks import AgentWorker
+from .tools import Workspace, device_status, limit
 
 logger = logging.getLogger(__name__)
 
@@ -23,26 +27,34 @@ logger = logging.getLogger(__name__)
 class AstraApp:
     def __init__(self, cfg: DaemonConfig) -> None:
         self.cfg = cfg
-        self.store = TaskStore(cfg.db_path)  # type: ignore[arg-type]
+        self.store = TaskStore(cfg.db_path or cfg.astra_home / "state/daemon.sqlite")
         self.llama = LlamaController(cfg)
         self.jobs = JobRunner(cfg, self.store)
-        self.worker = AgentWorker(cfg, self.store)
+        self.worker = AgentWorker(cfg, self.store, self.llama)
         self._bg_tasks: set[asyncio.Task[Any]] = set()
-        self._log_tail_offset = 0
+        self.workspace = Workspace(cfg)
+        self.benchmark_lock = asyncio.Lock()
+        self.server_lock = asyncio.Lock()
 
     def create_app(self) -> web.Application:
         app = web.Application(middlewares=[self._auth_middleware])
-        app["astra"] = self
+        app[ASTRA_KEY] = self
+        app.cleanup_ctx.append(self.lifecycle)
         routes = [
             web.get("/api/health", self.handle_health),
             web.get("/api/status", self.handle_status),
             web.post("/api/server/start", self.handle_server_start),
             web.post("/api/server/stop", self.handle_server_stop),
-            web.post("/api/server/restart", self.handle_server_restart),
+            web.post("/api/server/restart", self.handle_server_start),
             web.get("/api/models", self.handle_models_list),
             web.post("/api/models/download", self.handle_models_download),
             web.delete("/api/models/{id}", self.handle_models_delete),
-            web.post("/api/setup/run", self.handle_setup_run),
+            web.post("/api/setup/{kind}", self.handle_setup_run),
+            web.post("/api/tasks/{task_id}/messages", self.handle_messages),
+            web.get("/api/workspace/files", self.handle_files),
+            web.get("/api/workspace/file", self.handle_file),
+            web.post("/api/benchmarks/run", self.handle_benchmark),
+            web.get("/api/benchmarks", self.handle_benchmarks),
             web.get("/api/jobs/{job_id}/stream", self.handle_job_stream),
             web.get("/api/logs/stream", self.handle_logs_stream),
             web.post("/api/tasks", self.handle_tasks_create),
@@ -61,209 +73,261 @@ class AstraApp:
             auth = request.headers.get("Authorization", "")
             if auth != f"Bearer {token}":
                 return web.json_response({"error": "unauthorized"}, status=401)
-        return await handler(request)
+        try:
+            return await handler(request)
+        except PermissionError as exc:
+            return web.json_response({"error": str(exc)}, status=403)
+        except FileNotFoundError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except (KeyError, ValueError, TypeError, NotADirectoryError) as exc:
+            return web.json_response({"error": str(exc)}, status=400)
 
-    async def handle_health(self, request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "version": "0.1.0"})
+    async def lifecycle(self, app):
+        async with aiohttp.ClientSession() as session:
+            self.llama.session = session
+            yield
+            tasks = [*self._bg_tasks, *self.worker.active.values()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await self.llama.stop()
 
-    async def handle_status(self, request: web.Request) -> web.Response:
-        await self.llama.fetch_metrics()
-        llama_ok = await self.llama.health()
-        self.llama.state.running = llama_ok or bool(self.llama.state.pid)
-        mem = read_meminfo()
-        payload = {
-            "daemon": {"host": self.cfg.host, "port": self.cfg.port},
-            "llama_server": {
-                "healthy": llama_ok,
-                "pid": self.llama.state.pid,
-                "backend": self.llama.state.backend,
-                "model": self.llama.state.model,
-                "ctx_size": self.llama.state.ctx_size,
-                "kv_cache": self.llama.state.kv_cache,
-                "tok_per_sec": self.llama.state.tok_per_sec,
-                "slots": self.llama.state.slots,
-            },
-            "system": {
-                "meminfo_kb": mem,
-                "thermal": read_thermal(),
-                "battery": battery_status(),
-                "wake_lock": os.environ.get("TERMUX_WAKE_LOCK", "unknown"),
-            },
-        }
-        return web.json_response(payload)
+    async def handle_health(self, request):
+        return web.json_response({"status": "ok", "version": __version__})
 
-    async def handle_server_start(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        state = await self.llama.start(
-            model=body["model"],
-            backend=body.get("backend"),
-            ctx_size=body.get("ctx_size"),
-            kv_cache=body.get("kv_cache"),
+    async def handle_status(self, request):
+        system = await device_status(self.cfg, self.llama)
+        server = system.pop("llama_server")
+        latest = self.store.benchmarks(1)
+        return web.json_response(
+            {
+                "daemon": {"host": self.cfg.host, "port": self.cfg.port, "version": __version__},
+                "llama_server": server,
+                "system": system,
+                "models": self._scan_models(),
+                "benchmark_running": self.benchmark_lock.locked(),
+                "last_benchmark": latest[0] if latest else None,
+            }
         )
-        return web.json_response({"ok": True, "state": state.__dict__})
 
-    async def handle_server_stop(self, request: web.Request) -> web.Response:
-        await self.llama.stop()
+    async def handle_server_start(self, request):
+        body = await body_json(request)
+        async with self.server_lock:
+            model = body.get("model") or self.llama.state.model
+            if not isinstance(model, str) or not model:
+                raise ValueError("model required")
+            backend = body.get("backend") or self.cfg.default_backend
+            kv = body.get("kv_cache") or self.cfg.default_kv_cache_type
+            if backend not in ("cpu", "hexagon", "vulkan") or kv not in ("q4_0", "q8_0", "f16"):
+                raise ValueError("Invalid backend or cache type")
+            state = await self.llama.start(
+                model=model,
+                backend=backend,
+                ctx_size=limit(body.get("ctx_size", self.cfg.default_ctx_size), 131072),
+                kv_cache=kv,
+            )
+            return web.json_response({"ok": True, "state": vars(state)})
+
+    async def handle_server_stop(self, request):
+        async with self.server_lock:
+            await self.llama.stop()
         return web.json_response({"ok": True})
 
-    async def handle_server_restart(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        await self.llama.stop()
-        state = await self.llama.start(
-            model=body["model"],
-            backend=body.get("backend"),
-            ctx_size=body.get("ctx_size"),
-            kv_cache=body.get("kv_cache"),
-        )
-        return web.json_response({"ok": True, "state": state.__dict__})
+    def installed(self):
+        names = {Path(url).name: mid for mid, url in CATALOG.items()}
+        for path in sorted(self.cfg.models_dir.glob("*.gguf")):
+            if not path.is_symlink() and path.is_file():
+                yield names.get(path.name, path.stem.split("__", 1)[0]), path
 
-    def _scan_models(self) -> list[dict[str, Any]]:
-        out: list[dict[str, Any]] = []
-        for mid, url in CATALOG.items():
-            out.append({"id": mid, "catalog_url": url, "installed": False})
-        if self.cfg.models_dir.is_dir():
-            for f in sorted(self.cfg.models_dir.glob("*.gguf")):
-                out.append(
-                    {
-                        "id": f.stem,
-                        "path": str(f),
-                        "installed": True,
-                        "size_bytes": f.stat().st_size,
-                    }
+    def _scan_models(self):
+        models = {
+            mid: {
+                "id": mid,
+                "display_name": mid,
+                "url": url,
+                "catalog_url": url,
+                "quant": "Q4_K_M",
+                "installed": False,
+                "active": False,
+                "path": None,
+                "size_bytes": 0,
+            }
+            for mid, url in CATALOG.items()
+        }
+        for mid, path in self.installed():
+            model = models.setdefault(mid, {"id": mid, "display_name": mid})
+            if not model.get("active"):
+                model.update(
+                    path=str(path),
+                    installed=True,
+                    size_bytes=path.stat().st_size,
+                    active=self.llama.state.running and self.llama.state.model == str(path),
                 )
-            for f in sorted(self.cfg.models_dir.glob("*__*.gguf")):
-                mid = f.name.split("__", 1)[0]
-                out.append(
-                    {
-                        "id": mid,
-                        "path": str(f),
-                        "installed": True,
-                        "size_bytes": f.stat().st_size,
-                    }
-                )
-        return out
+        return list(models.values())
 
-    async def handle_models_list(self, request: web.Request) -> web.Response:
+    async def handle_models_list(self, request):
         return web.json_response({"models": self._scan_models(), "catalog": CATALOG})
 
-    async def handle_models_download(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        model_id = body["id"]
-        url = body.get("url") or CATALOG.get(model_id)
-        if not url:
-            return web.json_response({"error": "unknown model"}, status=400)
-        job_id = self.store.create_job("model-download")
-        script = Path(__file__).resolve().parents[2] / "termux" / "download-model.sh"
-        if not script.is_file():
-            script = self.cfg.astra_home / "download-model.sh"
-        task = asyncio.create_task(self.jobs.run_script(job_id, script, ["download", model_id, url]))
-        self._track(task)
-        return web.json_response({"job_id": job_id})
+    async def handle_models_delete(self, request):
+        mid = request.match_info["id"]
+        paths = [p for key, p in self.installed() if key == mid]
+        if not paths:
+            raise web.HTTPNotFound()
+        if self.llama.state.running and any(str(p) == self.llama.state.model for p in paths):
+            raise web.HTTPConflict(text="Stop the active model first")
+        for path in paths:
+            path.unlink()
+        return web.json_response({"ok": True, "removed": list(map(str, paths))})
 
-    async def handle_models_delete(self, request: web.Request) -> web.Response:
-        model_id = request.match_info["id"]
-        removed = []
-        for pattern in (f"{model_id}__*.gguf", f"{model_id}.gguf"):
-            for f in self.cfg.models_dir.glob(pattern):
-                f.unlink(missing_ok=True)
-                removed.append(str(f))
-        return web.json_response({"removed": removed})
-
-    async def handle_setup_run(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        kind = body.get("kind", "bootstrap")
-        job_id = self.store.create_job(kind)
+    def launch(self, kind, args=None):
         script = self.jobs.script_for_kind(kind)
-        if not script or not script.is_file():
-            self.store.update_job(job_id, 0, "script not found", status="failed")
-            return web.json_response({"error": "script not found", "kind": kind}, status=400)
-        task = asyncio.create_task(self.jobs.run_script(job_id, script))
-        self._track(task)
-        return web.json_response({"job_id": job_id})
-
-    async def handle_job_stream(self, request: web.Request) -> web.StreamResponse:
-        job_id = request.match_info["job_id"]
-        resp = web.StreamResponse(
-            status=200,
-            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
-        )
-        await resp.prepare(request)
-        async for line in self.jobs.stream_lines(job_id):
-            await resp.write(f"data: {json.dumps({'line': line})}\n\n".encode())
-        await resp.write(b"data: {\"done\": true}\n\n")
-        return resp
-
-    async def handle_logs_stream(self, request: web.Request) -> web.StreamResponse:
-        source = request.query.get("source", "daemon")
-        path = self.cfg.astra_home / "logs" / ("llama-server.log" if source == "llama" else "daemon.log")
-        resp = web.StreamResponse(
-            status=200,
-            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
-        )
-        await resp.prepare(request)
-        offset = 0
-        for _ in range(120):
-            if path.is_file():
-                text = path.read_text(encoding="utf-8", errors="replace")
-                if len(text) > offset:
-                    chunk = text[offset:]
-                    offset = len(text)
-                    for ln in chunk.splitlines():
-                        await resp.write(f"data: {json.dumps({'line': ln})}\n\n".encode())
-            await asyncio.sleep(0.5)
-        return resp
-
-    async def handle_tasks_create(self, request: web.Request) -> web.Response:
-        body = await request.json()
-        prompt = body.get("prompt", "").strip()
-        if not prompt:
-            return web.json_response({"error": "prompt required"}, status=400)
-        task_id = self.store.create_task(prompt)
-        t = asyncio.create_task(self.worker.run_task(task_id, prompt))
-        self._track(t)
-        return web.json_response({"task_id": task_id})
-
-    async def handle_tasks_list(self, request: web.Request) -> web.Response:
-        return web.json_response({"tasks": self.store.list_tasks()})
-
-    async def handle_tasks_get(self, request: web.Request) -> web.Response:
-        task = self.store.get_task(request.match_info["task_id"])
-        if not task:
-            return web.json_response({"error": "not found"}, status=404)
-        return web.json_response(task)
-
-    async def handle_task_stream(self, request: web.Request) -> web.StreamResponse:
-        task_id = request.match_info["task_id"]
-        after = int(request.query.get("after", "0"))
-        resp = web.StreamResponse(
-            status=200,
-            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
-        )
-        await resp.prepare(request)
-        last = after
-        for _ in range(600):
-            events = self.store.events_since(task_id, last)
-            for ev in events:
-                last = ev["seq"]
-                await resp.write(f"data: {json.dumps(ev)}\n\n".encode())
-            task = self.store.get_task(task_id)
-            if task and task["status"] in ("completed", "failed", "cancelled"):
-                break
-            await asyncio.sleep(0.3)
-        return resp
-
-    async def handle_tasks_cancel(self, request: web.Request) -> web.Response:
-        task_id = request.match_info["task_id"]
-        self.worker.cancel(task_id)
-        return web.json_response({"cancelled": True})
-
-    def _track(self, task: asyncio.Task[Any]) -> None:
+        if not script:
+            raise ValueError("Unknown setup script")
+        job_id = self.store.create_job(kind)
+        task = asyncio.create_task(self.jobs.run_script(job_id, script, args))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        return web.json_response({"job_id": job_id})
+
+    async def handle_models_download(self, request):
+        body = await body_json(request)
+        mid = body["id"]
+        url = body.get("url") or CATALOG.get(mid)
+        if (
+            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", mid)
+            or "__" in mid
+            or not isinstance(url, str)
+            or not url.startswith("https://")
+        ):
+            raise ValueError("Invalid model ID or URL")
+        return self.launch("download-model", ["download", mid, url])
+
+    async def handle_setup_run(self, request):
+        kind = request.match_info["kind"]
+        if kind == "run":
+            kind = (await body_json(request)).get("kind", "bootstrap")
+        if kind not in ("bootstrap", "install-llama"):
+            raise ValueError("Invalid setup kind")
+        return self.launch(kind)
+
+    async def handle_job_stream(self, request):
+        return await stream(request, self.jobs.broker, request.match_info["job_id"], self.store, job=True)
+
+    async def handle_logs_stream(self, request):
+        return await stream_logs(request, self.cfg.astra_home / "logs")
+
+    async def handle_tasks_create(self, request):
+        body = await body_json(request)
+        prompt = required(body, "prompt")
+        options = turn_options(body)
+        for field in ("title", "system_prompt"):
+            if body.get(field) is not None and not isinstance(body[field], str):
+                raise ValueError(f"{field} must be a string")
+        key = self.store.create_task(prompt, body.get("title"), body.get("system_prompt"))
+        self.worker.start(key, 1, **options)
+        return web.json_response({"task_id": key, "turn": 1, "status": "running"}, status=201)
+
+    def task(self, request):
+        task = self.store.get_task(request.match_info["task_id"])
+        if not task:
+            raise web.HTTPNotFound()
+        return task
+
+    async def handle_messages(self, request):
+        body = await body_json(request)
+        task = self.task(request)
+        if task["status"] == "running":
+            raise web.HTTPConflict()
+        turn = self.worker.continue_task(task["id"], required(body, "content"), **turn_options(body))
+        return web.json_response({"task_id": task["id"], "turn": turn, "status": "running"}, status=202)
+
+    async def handle_tasks_list(self, request):
+        return web.json_response({"tasks": self.store.list_tasks(limit(request.query.get("limit", 50), 500))})
+
+    async def handle_tasks_get(self, request):
+        task = self.task(request)
+        key = task["id"]
+        task.update(
+            messages=self.store.messages(key),
+            events=self.store.events_since(key),
+            metrics=json.loads(task.pop("metrics_json") or "null"),
+        )
+        return web.json_response(task)
+
+    async def handle_task_stream(self, request):
+        return await stream(request, self.worker.broker, request.match_info["task_id"], self.store)
+
+    async def handle_tasks_cancel(self, request):
+        cancelled = await self.worker.cancel_task(self.task(request)["id"])
+        return web.json_response({"cancelled": cancelled})
+
+    async def handle_files(self, request):
+        q = request.query
+        result = await asyncio.to_thread(
+            self.workspace.list_dir,
+            q.get("path") or ".",
+            q.get("recursive") in ("true", "1"),
+            q.get("max_entries", 200),
+        )
+        return web.json_response(dict(root=str(self.workspace.root), **result))
+
+    async def handle_file(self, request):
+        q = request.query
+        return web.json_response(
+            await asyncio.to_thread(self.workspace.preview, q["path"], q.get("max_bytes", 262144))
+        )
+
+    async def handle_benchmarks(self, request):
+        return web.json_response(
+            {"benchmarks": self.store.benchmarks(limit(request.query.get("limit", 20), 100))}
+        )
+
+    async def handle_benchmark(self, request):
+        body = await body_json(request)
+        if self.benchmark_lock.locked() or self.server_lock.locked():
+            raise web.HTTPConflict()
+        async with self.benchmark_lock, self.server_lock:
+            if not await self.llama.health():
+                raise web.HTTPServiceUnavailable()
+            options = {
+                "prompt_tokens": limit(body.get("prompt_tokens", 512), 8192),
+                "gen_tokens": limit(body.get("gen_tokens", 128), 2048),
+                "runs": limit(body.get("runs", 3), 10),
+                "temperature": float(body.get("temperature", 0)),
+            }
+            try:
+                result = await self.llama.benchmark(**options)
+            except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, KeyError, IndexError) as exc:
+                return web.json_response({"error": str(exc)}, status=502)
+            self.store.save_benchmark(result)
+            return web.json_response(result)
+
+
+ASTRA_KEY = web.AppKey("astra", AstraApp)
+
+
+async def body_json(request):
+    data = await request.json() if request.can_read_body else {}
+    if not isinstance(data, dict):
+        raise TypeError("Expected JSON object")
+    return data
+
+
+def required(body, key):
+    value = body.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} required")
+    return value.strip()
+
+
+def turn_options(body):
+    return {
+        "max_turns": limit(body.get("max_turns", 8), 32),
+        "temperature": float(body.get("temperature", 0.3)),
+    }
 
 
 def run_server(cfg: DaemonConfig | None = None) -> None:
     cfg = cfg or DaemonConfig.load()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    astra = AstraApp(cfg)
-    web.run_app(astra.create_app(), host=cfg.host, port=cfg.port)
+    web.run_app(AstraApp(cfg).create_app(), host=cfg.host, port=cfg.port, handler_cancellation=True)

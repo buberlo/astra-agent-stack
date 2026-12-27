@@ -3,132 +3,192 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any
+import time
 
 import aiohttp
 
-from .config import DaemonConfig
-from .db import TaskStore
-from .tools import parse_tool_calls, run_tool, tool_call_args, tool_call_name, tool_specs
+from .events import Broker
+from .tools import run_tool, tool_specs
 
 logger = logging.getLogger(__name__)
 
 
 class AgentWorker:
-    def __init__(self, cfg: DaemonConfig, store: TaskStore) -> None:
-        self.cfg = cfg
-        self.store = store
-        self._cancelled: set[str] = set()
+    def __init__(self, cfg, store, llama):
+        self.cfg, self.store, self.llama = cfg, store, llama
+        self.broker = Broker()
+        self.active = {}
 
-    def cancel(self, task_id: str) -> None:
-        self._cancelled.add(task_id)
+    def continue_task(self, task_id, content, **options):
+        turn = self.store.continue_task(task_id, content)
+        self.start(task_id, turn, **options)
+        return turn
 
-    async def run_task(self, task_id: str, prompt: str, max_turns: int = 8) -> None:
-        self.store.update_task_status(task_id, "running")
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": (
-                    "You are Astra Agent, a helpful on-device assistant on a RedMagic Astra tablet. "
-                    "Use tools when needed. Be concise."
-                ),
-            },
-            {"role": "user", "content": prompt},
-        ]
-        tools = tool_specs()
-        final_answer = ""
+    def start(self, task_id, turn, max_turns=8, temperature=0.3):
+        seq = self.store.last_seq(task_id)
 
+        def emit(kind, **fields):
+            nonlocal seq
+            seq += 1
+            data = dict(seq=seq, task_id=task_id, turn=turn, ts=time.time(), **fields)
+            if kind != "token":
+                self.store.append_event(task_id, kind, data)
+            self.broker.publish(task_id, seq, kind, data, remember=kind == "token")
+
+        task = asyncio.create_task(self.run_task(task_id, turn, max_turns, temperature, emit))
+        self.active[task_id] = task
+
+        def finish(future):
+            if self.active.get(task_id) is future:
+                self.active.pop(task_id)
+                # Also handles cancellation before the coroutine's first instruction.
+                if future.cancelled():
+                    emit("done", status="cancelled", answer="", total_turns=turn)
+
+        task.add_done_callback(finish)
+
+    async def cancel_task(self, task_id):
+        task = self.active.get(task_id)
+        if not task or not task.cancel():
+            return False
+        await asyncio.gather(task, return_exceptions=True)
+        return True
+
+    def history(self, task_id):
+        system = (
+            self.store.get_task(task_id)["system_prompt"]
+            or "You are Astra, an on-device assistant. Use tools when needed. Be concise."
+        )
+        messages = [{"role": "system", "content": system}]
+        for row in self.store.messages(task_id):
+            msg = {"role": row["role"], "content": row["content"]}
+            for field in ("tool_calls", "tool_call_id", "name"):
+                if row[field]:
+                    msg[field] = row[field]
+            messages.append(msg)
+        return messages
+
+    async def run_task(self, task_id, turn, max_turns, temperature, emit):
         try:
-            for turn in range(max_turns):
-                if task_id in self._cancelled:
-                    self.store.update_task_status(task_id, "cancelled")
+            messages = self.history(task_id)
+            for _ in range(max_turns):
+                emit("step", phase="llm_request", message="Requesting completion")
+                assistant = await self.complete(messages, temperature, emit)
+                messages.append(assistant)
+                calls = assistant.get("tool_calls", [])
+                if not calls:
+                    emit("step", phase="finalizing", message="Saving answer")
+                    self.store.add_message(task_id, turn, assistant)
+                    emit("done", status="completed", answer=assistant["content"], total_turns=turn)
                     return
+                for index, call in enumerate(calls, 1):
+                    fn = call["function"]
+                    name = fn["name"]
+                    args = json.loads(fn["arguments"] or "{}")
+                    info = {"name": name, "call_id": call["id"]}
+                    emit("step", phase="executing_tools", message=f"Calling {name} ({index}/{len(calls)})")
+                    emit("tool_call", **info, arguments=args)
+                    start = time.monotonic()
+                    result = await run_tool(name, args, self.cfg, self.llama)
+                    emit(
+                        "tool_result",
+                        **info,
+                        ok="error" not in result,
+                        duration_ms=int((time.monotonic() - start) * 1000),
+                        result=result,
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "name": name,
+                            "tool_call_id": call["id"],
+                            "content": json.dumps(result),
+                        }
+                    )
+                # Never leave unmatched tool calls in the next turn after cancellation.
+                for msg in messages[-len(calls) - 1 :]:
+                    self.store.add_message(task_id, turn, msg)
+            raise RuntimeError("Tool iteration limit reached")
+        except Exception as exc:
+            logger.exception("Task failed")
+            code = "llama_unreachable" if isinstance(exc, (aiohttp.ClientError, TimeoutError)) else "internal"
+            if "context" in str(exc).lower():
+                code = "context_exceeded"
+            elif isinstance(exc, json.JSONDecodeError):
+                code = "tool_error"
+            emit("error", code=code, message=str(exc) or type(exc).__name__)
 
-                async with aiohttp.ClientSession() as session:
-                    payload = {
-                        "model": "local",
-                        "messages": messages,
-                        "tools": tools,
-                        "stream": True,
-                    }
-                    url = f"{self.cfg.llama_server_url}/v1/chat/completions"
-                    async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=600)) as resp:
-                        if resp.status != 200:
-                            body = await resp.text()
-                            raise RuntimeError(f"llama-server error {resp.status}: {body[:500]}")
-
-                        assistant_msg: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": []}
-                        delta_buf = ""
-
-                        async for raw_line in resp.content:
-                            line = raw_line.decode("utf-8", errors="ignore").strip()
-                            if not line or not line.startswith("data:"):
-                                continue
-                            data_str = line[5:].strip()
-                            if data_str == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(data_str)
-                            except json.JSONDecodeError:
-                                continue
-                            choices = chunk.get("choices") or []
-                            if not choices:
-                                continue
-                            delta = choices[0].get("delta") or {}
-                            if delta.get("content"):
-                                delta_buf += delta["content"]
-                                self.store.append_event(
-                                    task_id,
-                                    "assistant_delta",
-                                    {"delta": delta["content"]},
-                                )
-                            if delta.get("tool_calls"):
-                                for tc in delta["tool_calls"]:
-                                    idx = tc.get("index", 0)
-                                    while len(assistant_msg["tool_calls"]) <= idx:
-                                        assistant_msg["tool_calls"].append(
-                                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
-                                        )
-                                    cur = assistant_msg["tool_calls"][idx]
-                                    if tc.get("id"):
-                                        cur["id"] = tc["id"]
-                                    fn = tc.get("function") or {}
-                                    if fn.get("name"):
-                                        cur["function"]["name"] += fn["name"]
-                                    if fn.get("arguments"):
-                                        cur["function"]["arguments"] += fn["arguments"]
-
-                        assistant_msg["content"] = delta_buf
-                        if not assistant_msg["tool_calls"]:
-                            assistant_msg.pop("tool_calls", None)
-
-                        messages.append(assistant_msg)
-                        self.store.append_event(task_id, "assistant_message", assistant_msg)
-
-                        tool_calls = parse_tool_calls(assistant_msg)
-                        if not tool_calls:
-                            final_answer = delta_buf
-                            break
-
-                        for call in tool_calls:
-                            name = tool_call_name(call)
-                            args = tool_call_args(call)
-                            self.store.append_event(task_id, "tool_call", {"name": name, "arguments": args})
-                            result = await run_tool(name, args)
-                            self.store.append_event(task_id, "tool_result", {"name": name, "result": result})
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": call.get("id", name),
-                                    "content": json.dumps(result),
-                                }
-                            )
-            else:
-                final_answer = messages[-1].get("content", "") if messages else ""
-
-            self.store.update_task_status(task_id, "completed", result=final_answer)
-            self.store.append_event(task_id, "completed", {"answer": final_answer})
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("task failed")
-            self.store.update_task_status(task_id, "failed", error=str(exc))
-            self.store.append_event(task_id, "error", {"error": str(exc)})
+    async def complete(self, messages, temperature, emit):
+        payload = {
+            "model": "local",
+            "messages": messages,
+            "tools": tool_specs(),
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": temperature,
+        }
+        url = f"{self.cfg.llama_server_url}/v1/chat/completions"
+        msg = {"role": "assistant", "content": ""}
+        calls = {}
+        usage, timings = {}, {}
+        start = time.monotonic()
+        first = None
+        finished = False
+        async with self.llama.session.post(
+            url, json=payload, timeout=aiohttp.ClientTimeout(total=600)
+        ) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"llama-server {resp.status}: {(await resp.text())[:500]}")
+            async for line in resp.content:
+                if not line.startswith(b"data:"):
+                    continue
+                raw = line[5:].strip()
+                if raw == b"[DONE]":
+                    finished = True
+                    break
+                chunk = json.loads(raw)
+                if "error" in chunk:
+                    raise RuntimeError(str(chunk["error"]))
+                usage.update(chunk.get("usage") or {})
+                timings.update(chunk.get("timings") or {})
+                for choice in chunk.get("choices") or []:
+                    finished |= bool(choice.get("finish_reason"))
+                    delta = choice.get("delta") or {}
+                    for field, channel in (("content", "content"), ("reasoning_content", "reasoning")):
+                        if text := delta.get(field):
+                            first = first or time.monotonic()
+                            if field not in msg:
+                                emit("step", phase="thinking", message="Reasoning")
+                            msg[field] = msg.get(field, "") + text
+                            emit("token", delta=text, channel=channel)
+                    for part in delta.get("tool_calls") or []:
+                        first = first or time.monotonic()
+                        idx = part.get("index", 0)
+                        call = calls.setdefault(
+                            idx,
+                            {
+                                "id": f"call_{idx}",
+                                "type": "function",
+                                "function": {"name": "", "arguments": ""},
+                            },
+                        )
+                        if part.get("id"):
+                            call["id"] = part["id"]
+                        for key in ("name", "arguments"):
+                            call["function"][key] += (part.get("function") or {}).get(key) or ""
+        if not finished:
+            raise RuntimeError("Completion stream ended prematurely")
+        if calls:
+            msg["tool_calls"] = [calls[i] for i in sorted(calls)]
+        if timings.get("predicted_per_second"):
+            self.llama.state.tok_per_sec = timings["predicted_per_second"]
+        emit(
+            "metrics",
+            prompt_tokens=usage.get("prompt_tokens", timings.get("prompt_n", 0)),
+            completion_tokens=usage.get("completion_tokens", timings.get("predicted_n", 0)),
+            prompt_tok_per_sec=timings.get("prompt_per_second", 0),
+            gen_tok_per_sec=timings.get("predicted_per_second", 0),
+            ttft_ms=int(((first or time.monotonic()) - start) * 1000),
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+        )
+        return msg

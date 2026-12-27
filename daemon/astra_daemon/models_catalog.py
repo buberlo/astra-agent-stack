@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 CATALOG: dict[str, str] = {
+    "qwen2.5-coder-3b-instruct-q4": "https://huggingface.co/Qwen/Qwen2.5-Coder-3B-Instruct-GGUF/resolve/main/qwen2.5-coder-3b-instruct-q4_k_m.gguf",
     "qwen3-4b-instruct-q4": (
-        "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507-GGUF/resolve/main/"
+        "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/"
         "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
     ),
     "qwen25-coder-7b-q4": (

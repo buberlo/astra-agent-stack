@@ -1,199 +1,380 @@
-from __future__ import annotations
-
-import json
-import subprocess
-import urllib.request
+import asyncio
+import ipaddress
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import tempfile
+import time
 from pathlib import Path
-from typing import Any, Callable, Awaitable
 
+import aiohttp
+from yarl import URL
+
+from .config import DaemonConfig
 from .system import battery_status, read_meminfo, read_thermal
 
-SAFE_ROOT = Path.home() / ".astra-agent-stack"
+# Commands with no implicit config files, subprocess hooks or arbitrary code execution.
+COMMANDS = {
+    "echo",
+    "printf",
+    "pwd",
+    "true",
+    "false",
+    "sleep",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "ls",
+    "mkdir",
+    "touch",
+}
+SPECS = {
+    "shell_exec": (
+        "Run one workspace command: " + ", ".join(sorted(COMMANDS)) + ". No expansions or pipelines.",
+        "command",
+        "cwd timeout_s",
+    ),
+    "read_file": ("Read workspace text lines", "path", "start_line max_lines"),
+    "write_file": ("Atomically write workspace text", "path content", "create_dirs"),
+    "edit_file": ("Replace an exact string in a workspace file", "path old_text new_text", "replace_all"),
+    "list_dir": ("List workspace entries", "", "path recursive max_entries"),
+    "search_files": ("Find matching lines in workspace files", "query", "path glob regex max_matches"),
+    "http_get": ("Fetch public HTTP(S) text", "url", "max_bytes"),
+    "device_status": ("Read memory, thermal, battery and inference status", "", ""),
+}
 
-ToolHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
-
-def tool_specs() -> list[dict[str, Any]]:
+def tool_specs():
+    types = {
+        k: "integer"
+        for k in ["start_line", "max_lines", "max_entries", "max_matches", "max_bytes", "timeout_s"]
+    }
+    types.update({k: "boolean" for k in ["create_dirs", "recursive", "replace_all", "regex"]})
     return [
         {
             "type": "function",
             "function": {
-                "name": "shell_exec",
-                "description": "Run a short shell command under Astra home (non-interactive).",
+                "name": name,
+                "description": desc,
                 "parameters": {
                     "type": "object",
-                    "properties": {"command": {"type": "string"}},
-                    "required": ["command"],
+                    "properties": {
+                        k: {"type": types.get(k, "string")} for k in (required + " " + optional).split()
+                    },
+                    "required": required.split(),
                 },
             },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Read a text file under ~/.astra-agent-stack",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "description": "Write text to a file under ~/.astra-agent-stack",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
-                    "required": ["path", "content"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "list_dir",
-                "description": "List directory entries under ~/.astra-agent-stack",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"path": {"type": "string"}},
-                    "required": ["path"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "http_get",
-                "description": "HTTP GET a URL (text, max 32 KiB)",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"url": {"type": "string"}},
-                    "required": ["url"],
-                },
-            },
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "device_status",
-                "description": "Return RAM, thermal, and battery telemetry",
-                "parameters": {"type": "object", "properties": {}},
-            },
-        },
+        }
+        for name, (desc, required, optional) in SPECS.items()
     ]
 
 
-def _resolve_safe(path: str) -> Path:
-    p = (SAFE_ROOT / path).resolve() if not path.startswith("/") else Path(path).resolve()
-    if SAFE_ROOT not in p.parents and p != SAFE_ROOT:
-        raise PermissionError("Path outside Astra home")
-    return p
+def limit(value, cap):
+    return min(cap, max(1, int(value)))
 
 
-async def run_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    handlers: dict[str, ToolHandler] = {
-        "shell_exec": _shell_exec,
-        "read_file": _read_file,
-        "write_file": _write_file,
-        "list_dir": _list_dir,
-        "http_get": _http_get,
-        "device_status": _device_status,
-    }
-    fn = handlers.get(name)
-    if not fn:
-        return {"error": f"Unknown tool: {name}"}
-    try:
-        return await fn(arguments)
-    except Exception as exc:  # noqa: BLE001 — tool boundary
-        return {"error": str(exc)}
+class Workspace:
+    def __init__(self, cfg):
+        self.root = cfg.workspace_dir.resolve()
+        home = cfg.astra_home.resolve()
+        if self.root.is_relative_to(home) or home.is_relative_to(self.root):
+            raise PermissionError("Workspace and daemon home must be separate")
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def resolve(self, path):
+        if "\0" in path or Path(path).is_absolute() or ".." in Path(path).parts:
+            raise PermissionError("Expected a relative workspace path")
+        p = self.root
+        for part in Path(path).parts:
+            p = p / part
+            if p.is_symlink():
+                raise PermissionError("Symlinks are not permitted")
+        if not p.resolve().is_relative_to(self.root):
+            raise PermissionError("Outside workspace")
+        return p
+
+    def rel(self, p):
+        return str(p.relative_to(self.root))
+
+    def preview(self, path, max_bytes):
+        p = self.resolve(path)
+        st = p.stat()
+        if not p.is_file():
+            raise ValueError("Expected regular file")
+        with p.open("rb") as f:
+            data = f.read(limit(max_bytes, 262144))
+        binary = b"\0" in data[:4096]
+        return {
+            "path": self.rel(p),
+            "mtime": st.st_mtime,
+            "size_bytes": st.st_size,
+            "is_binary": binary,
+            "content": "" if binary else data.decode(errors="replace"),
+            "truncated": len(data) < st.st_size,
+        }
+
+    def read_file(self, path, start_line=1, max_lines=300):
+        p = self.resolve(path)
+        if not p.is_file():
+            raise FileNotFoundError(path)
+        start = max(1, int(start_line))
+        stop = start + limit(max_lines, 1000)
+        data = bytearray()
+        total = 0
+        end = start - 1
+        cut = False
+        with p.open("rb") as f:
+            if b"\0" in f.peek(4096)[:4096]:
+                raise ValueError("Binary file")
+            for total, line in enumerate(f, 1):
+                if start <= total < stop and len(data) < 65536:
+                    room = 65536 - len(data)
+                    data.extend(line[:room])
+                    cut |= len(line) > room
+                    end = total
+        return {
+            "path": self.rel(p),
+            "start_line": start,
+            "end_line": end,
+            "total_lines": total,
+            "size_bytes": p.stat().st_size,
+            "truncated": cut or end < total,
+            "content": data.decode(errors="replace"),
+        }
+
+    def write_file(self, path, content, create_dirs=True):
+        p = self.resolve(path)
+        data = content.encode()
+        if len(data) > 524288 or p == self.root:
+            raise ValueError("Invalid target or content exceeds 512 KiB")
+        if create_dirs:
+            p.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as tmp:
+            try:
+                tmp.write(data)
+                tmp.close()
+                os.replace(tmp.name, p)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+        return {"path": self.rel(p), "bytes": len(data), "lines": len(content.splitlines())}
+
+    def edit_file(self, path, old_text, new_text, replace_all=False):
+        p = self.resolve(path)
+        if not p.is_file() or p.stat().st_size > 524288 or not old_text:
+            raise ValueError("Expected small text file and non-empty old_text")
+        data = p.read_bytes()
+        text = data.decode()
+        n = text.count(old_text)
+        if not n or (n > 1 and not replace_all):
+            raise ValueError(f"Expected unique match, found {n}")
+        result = self.write_file(path, text.replace(old_text, new_text))
+        return {"path": self.rel(p), "replacements": n, "old_bytes": len(data), "new_bytes": result["bytes"]}
+
+    def walk(self, p, recursive):
+        if not p.is_dir():
+            raise NotADirectoryError(str(p))
+        children = [c for c in p.iterdir() if not c.is_symlink() and not (recursive and c.name == ".git")]
+        for child in sorted(children, key=lambda x: (not x.is_dir(), x.name)):
+            yield child
+            if recursive and child.is_dir():
+                yield from self.walk(child, True)
+
+    def list_dir(self, path=".", recursive=False, max_entries=200):
+        p = self.resolve(path)
+        entries = []
+        cap = limit(max_entries, 2000)
+        for c in self.walk(p, recursive):
+            if len(entries) == cap:
+                return {"path": self.rel(p), "entries": entries, "truncated": True}
+            st = c.stat()
+            entries.append(
+                {
+                    "name": c.name,
+                    "rel_path": self.rel(c),
+                    "type": "dir" if c.is_dir() else "file",
+                    "size_bytes": st.st_size,
+                    "mtime": st.st_mtime,
+                }
+            )
+        return {"path": self.rel(p), "entries": entries, "truncated": False}
+
+    def search_files(self, query, path=".", glob=None, regex=False, max_matches=100):
+        pattern = re.compile(query if regex else re.escape(query))
+        matches = []
+        cap = limit(max_matches, 500)
+        for p in self.walk(self.resolve(path), True):
+            if (
+                not p.is_file()
+                or p.stat().st_size > 2097152
+                or (glob and not p.relative_to(self.root).match(glob))
+            ):
+                continue
+            data = p.read_bytes()
+            if b"\0" in data[:4096]:
+                continue
+            for i, line in enumerate(data.decode(errors="replace").splitlines(), 1):
+                if pattern.search(line):
+                    if len(matches) == cap:
+                        return {"query": query, "matches": matches, "truncated": True}
+                    matches.append({"path": self.rel(p), "line": i, "text": line[:2048]})
+        return {"query": query, "matches": matches, "truncated": False}
+
+    def command(self, args):
+        cwd = self.resolve(args.get("cwd", "."))
+        cmd = args["command"]
+        words = shlex.split(cmd)
+        if not words or len(cmd) > 4096 or words[0] not in COMMANDS or re.search(r"[;&|<>$`\n]", cmd):
+            raise PermissionError("Unsupported shell command")
+        name = words[0]
+        binary = shutil.which(name)
+        if not binary or not os.path.isabs(binary):
+            raise ValueError("Missing executable")
+        argv = [binary]
+        for word in words[1:]:
+            if name in {"echo", "printf", "sleep", "true", "false", "pwd"}:
+                argv.append(word)
+            elif word.startswith("-"):
+                if not re.fullmatch(r"-[lahnwcpm]+|-[0-9]+", word) or name == "touch":
+                    raise PermissionError("Unsupported option")
+                argv.append(word)
+            else:
+                if Path(word).is_absolute():
+                    raise PermissionError("Absolute paths are forbidden")
+                p = self.resolve(str(cwd.relative_to(self.root) / word))
+                argv.append(str(p) if not word.isdecimal() else word)
+        tmp = self.resolve(".tmp")
+        tmp.mkdir(exist_ok=True)
+        return (
+            cwd,
+            shlex.join(argv),
+            {"HOME": str(self.root), "TMPDIR": str(tmp), "PATH": str(Path(binary).parent)},
+        )
 
 
-async def _shell_exec(args: dict[str, Any]) -> dict[str, Any]:
-    cmd = str(args.get("command", "")).strip()
-    if not cmd or len(cmd) > 500:
-        return {"error": "Invalid command"}
-    proc = subprocess.run(
-        cmd,
-        shell=True,
-        cwd=str(SAFE_ROOT),
-        capture_output=True,
-        text=True,
-        timeout=30,
+async def shell_exec(workspace, args):
+    cwd, command, env = await asyncio.to_thread(workspace.command, args)
+    timeout = max(0.01, min(120, float(args.get("timeout_s", 30))))
+    start = time.monotonic()
+    proc = await asyncio.create_subprocess_shell(
+        command,
+        cwd=cwd,
+        env=env,
+        executable=shutil.which("sh"),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
-    return {"stdout": proc.stdout[-8000:], "stderr": proc.stderr[-4000:], "returncode": proc.returncode}
 
+    async def drain(stream, cap):
+        out = bytearray()
+        while chunk := await stream.read(16384):
+            out.extend(chunk[: cap + 1 - len(out)])
+        return out[:cap].decode(errors="replace"), len(out) > cap
 
-async def _read_file(args: dict[str, Any]) -> dict[str, Any]:
-    p = _resolve_safe(str(args["path"]))
-    if not p.is_file():
-        return {"error": "Not found"}
-    text = p.read_text(encoding="utf-8", errors="replace")
-    return {"path": str(p), "content": text[:32000]}
-
-
-async def _write_file(args: dict[str, Any]) -> dict[str, Any]:
-    p = _resolve_safe(str(args["path"]))
-    p.parent.mkdir(parents=True, exist_ok=True)
-    content = str(args.get("content", ""))
-    if len(content) > 200_000:
-        return {"error": "Content too large"}
-    p.write_text(content, encoding="utf-8")
-    return {"path": str(p), "bytes": len(content.encode("utf-8"))}
-
-
-async def _list_dir(args: dict[str, Any]) -> dict[str, Any]:
-    p = _resolve_safe(str(args.get("path", ".")))
-    if not p.is_dir():
-        return {"error": "Not a directory"}
-    entries = sorted(x.name for x in p.iterdir())[:200]
-    return {"path": str(p), "entries": entries}
-
-
-async def _http_get(args: dict[str, Any]) -> dict[str, Any]:
-    import asyncio
-
-    url = str(args["url"])
-    if not url.startswith(("http://", "https://")):
-        return {"error": "Only http(s) supported"}
-
-    def _fetch() -> str:
-        with urllib.request.urlopen(url, timeout=15) as resp:  # noqa: S310
-            data = resp.read(32768)
-            return data.decode("utf-8", errors="replace")
-
-    body = await asyncio.to_thread(_fetch)
-    return {"url": url, "body": body}
-
-
-async def _device_status(_args: dict[str, Any]) -> dict[str, Any]:
+    readers = asyncio.gather(drain(proc.stdout, 16384), drain(proc.stderr, 8192), proc.wait())
+    timed_out = False
+    try:
+        await asyncio.wait_for(asyncio.shield(readers), timeout)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        await readers
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        timed_out = True
+    (out, a), (err, b), rc = readers.result()
     return {
-        "meminfo_kb": read_meminfo(),
-        "thermal": read_thermal(),
-        "battery": battery_status(),
+        "stdout": out,
+        "stderr": err,
+        "returncode": rc,
+        "truncated": a or b,
+        "timed_out": timed_out,
+        "duration_ms": int((time.monotonic() - start) * 1000),
     }
 
 
-def parse_tool_calls(message: dict[str, Any]) -> list[dict[str, Any]]:
-    calls: list[dict[str, Any]] = []
-    if message.get("tool_calls"):
-        calls.extend(message["tool_calls"])
-    return calls
+async def http_get(args, allow_private=False):
+    url = URL(args["url"])
+    cap = limit(args.get("max_bytes", 32768), 131072)
+    # Isolate untrusted origins from the inference client's pool and cookies.
+    async with (
+        asyncio.timeout(15),
+        aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(force_close=True),
+            cookie_jar=aiohttp.DummyCookieJar(),
+            auto_decompress=False,
+        ) as client,
+    ):
+        for _ in range(6):
+            if url.scheme not in ("http", "https") or not url.raw_host or url.user is not None:
+                raise ValueError("Expected HTTP(S) URL without credentials")
+            rows = await asyncio.get_running_loop().getaddrinfo(
+                url.raw_host, url.port, type=socket.SOCK_STREAM
+            )
+            ips = [ipaddress.ip_address(row[4][0]) for row in rows]
+            if not allow_private and any(
+                not ip.is_global or ip.is_multicast or ip.is_loopback or ip.is_link_local for ip in ips
+            ):
+                raise PermissionError("Private address blocked")
+            # Connect to the checked address, preserving Host and TLS verification.
+            ip = next((i for i in ips if i.version == 4), ips[0])
+            async with client.get(
+                url.with_host(str(ip)),
+                headers={"Host": url.raw_authority, "Accept-Encoding": "identity"},
+                server_hostname=url.raw_host,
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in {301, 302, 303, 307, 308} and "Location" in resp.headers:
+                    url = url.join(URL(resp.headers["Location"]))
+                    continue
+                try:
+                    data = await resp.content.readexactly(cap + 1)
+                except asyncio.IncompleteReadError as exc:
+                    data = exc.partial
+                return {
+                    "url": str(url),
+                    "status": resp.status,
+                    "content_type": resp.content_type,
+                    "body": data[:cap].decode(errors="replace"),
+                    "truncated": len(data) > cap,
+                }
+        raise ValueError("Too many redirects")
 
 
-def tool_call_name(call: dict[str, Any]) -> str:
-    fn = call.get("function") or {}
-    return str(fn.get("name", ""))
+async def device_status(cfg, llama):
+    mem, thermal, battery = await asyncio.gather(
+        asyncio.to_thread(read_meminfo), asyncio.to_thread(read_thermal), battery_status()
+    )
+    server = await llama.status() if llama else {}
+    return {
+        "meminfo": mem,
+        "meminfo_kb": mem,
+        "thermal": thermal,
+        "battery": battery,
+        "llama_server": server,
+        "wake_lock": {"active": (cfg.astra_home / "state/wakelock.active").is_file()},
+    }
 
 
-def tool_call_args(call: dict[str, Any]) -> dict[str, Any]:
-    fn = call.get("function") or {}
-    raw = fn.get("arguments", "{}")
-    if isinstance(raw, dict):
-        return raw
+async def run_tool(name, arguments, cfg=None, llama=None):
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
-        return {}
+        cfg = cfg or DaemonConfig.load()
+        if name not in SPECS:
+            raise ValueError(f"Unknown tool: {name}")
+        if name == "http_get":
+            return await http_get(arguments, cfg.allow_private_http)
+        if name == "device_status":
+            return await device_status(cfg, llama)
+        workspace = await asyncio.to_thread(Workspace, cfg)
+        if name == "shell_exec":
+            return await shell_exec(workspace, arguments)
+        return await asyncio.to_thread(getattr(workspace, name), **arguments)
+    except Exception as exc:  # noqa: BLE001 - return tool failures to the model for recovery
+        return {"error": str(exc) or type(exc).__name__}

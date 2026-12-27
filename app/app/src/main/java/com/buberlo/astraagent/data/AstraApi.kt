@@ -1,103 +1,1055 @@
 package com.buberlo.astraagent.data
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
-class AstraApi(private val prefs: AstraPreferences) {
-    private val client =
-        OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .build()
+// --- Typed API Models ---
 
-    private val jsonType = "application/json".toMediaType()
+data class HealthResponse(
+    val ok: Boolean,
+    val version: String,
+    val latencyMs: Long,
+)
 
-    private fun baseRequest(path: String): Request.Builder {
-        val b = Request.Builder().url("${prefs.baseUrl.trimEnd('/')}$path")
-        if (prefs.bearerToken.isNotBlank()) {
-            b.header("Authorization", "Bearer ${prefs.bearerToken}")
+data class LlamaServerStatus(
+    val running: Boolean = false,
+    val healthy: Boolean = false,
+    val status: String = "stopped",
+    val backend: String = "unknown",
+    val model: String? = null,
+    val ctxSize: Int = 8192,
+    val kvCache: String = "q8_0",
+    val tokPerSec: Double? = null,
+    val promptTokPerSec: Double? = null,
+)
+
+data class ThermalStatus(
+    val cpuC: Double? = null,
+    val gpuC: Double? = null,
+    val skinC: Double? = null,
+    val batteryC: Double? = null,
+    val maxC: Double? = null,
+)
+
+data class BatteryStatus(
+    val percentage: Int? = null,
+    val status: String = "UNKNOWN",
+    val temperatureC: Double? = null,
+)
+
+data class SystemStatus(
+    val memTotalKb: Long = 0,
+    val memAvailableKb: Long = 0,
+    val thermal: ThermalStatus = ThermalStatus(),
+    val battery: BatteryStatus = BatteryStatus(),
+    val termuxWakeLockActive: Boolean = false,
+) {
+    val memTotalMb: Long get() = memTotalKb / 1024L
+    val memAvailableMb: Long get() = memAvailableKb / 1024L
+    val memUsedMb: Long get() = ((memTotalKb - memAvailableKb).coerceAtLeast(0L)) / 1024L
+}
+
+data class ModelInfo(
+    val id: String,
+    val displayName: String,
+    val url: String?,
+    val quant: String,
+    val installed: Boolean,
+    val active: Boolean,
+    val path: String?,
+    val sizeBytes: Long,
+)
+
+data class BenchmarkResult(
+    val id: String,
+    val backend: String,
+    val model: String,
+    val ctxSize: Int,
+    val kvCache: String,
+    val promptTokPerSec: Double,
+    val genTokPerSec: Double,
+    val ttftMs: Double,
+    val toolCallLatencyMs: Double?,
+    val ramUsedMb: Double,
+    val peakTempC: Double?,
+    val thermalDeltaC: Double?,
+    val createdAt: Double,
+)
+
+data class DaemonStatus(
+    val daemonVersion: String = "",
+    val llamaServer: LlamaServerStatus = LlamaServerStatus(),
+    val system: SystemStatus = SystemStatus(),
+    val models: List<ModelInfo> = emptyList(),
+    val benchmarkRunning: Boolean = false,
+    val lastBenchmark: BenchmarkResult? = null,
+)
+
+data class TaskSummary(
+    val id: String,
+    val title: String,
+    val status: String,
+    val currentTurn: Int,
+    val createdAt: Double,
+    val updatedAt: Double,
+    val preview: String,
+)
+
+data class TaskMessage(
+    val id: Long,
+    val turn: Int,
+    val role: String,
+    val content: String,
+    val reasoning: String? = null,
+    val toolCallId: String? = null,
+    val name: String? = null,
+    val toolCallsJson: String? = null,
+)
+
+data class TaskMetrics(
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val promptTokPerSec: Double = 0.0,
+    val genTokPerSec: Double = 0.0,
+    val ttftMs: Long = 0L,
+    val elapsedMs: Long = 0L,
+)
+
+data class TaskDetail(
+    val id: String,
+    val title: String,
+    val status: String,
+    val prompt: String,
+    val currentTurn: Int,
+    val result: String?,
+    val error: String?,
+    val messages: List<TaskMessage>,
+    val events: List<AstraTaskEvent>,
+    val metrics: TaskMetrics?,
+)
+
+data class CreatedTask(
+    val taskId: String,
+    val turn: Int,
+    val status: String,
+)
+
+data class WorkspaceEntry(
+    val name: String,
+    val relPath: String,
+    val isDir: Boolean,
+    val sizeBytes: Long,
+    val mtime: Double,
+)
+
+data class WorkspaceListing(
+    val root: String,
+    val path: String,
+    val entries: List<WorkspaceEntry>,
+    val truncated: Boolean,
+)
+
+data class WorkspaceFileContent(
+    val path: String,
+    val sizeBytes: Long,
+    val mtime: Double,
+    val isBinary: Boolean,
+    val truncated: Boolean,
+    val content: String,
+)
+
+// --- SSE Wire & Typed Event Models ---
+
+data class SseFrame(
+    val id: String? = null,
+    val event: String = "message",
+    val data: String = "",
+)
+
+sealed interface AstraTaskEvent {
+    val seq: Int
+
+    data class Step(
+        override val seq: Int,
+        val turn: Int,
+        val phase: String,
+        val message: String,
+    ) : AstraTaskEvent
+
+    data class Token(
+        override val seq: Int,
+        val turn: Int,
+        val delta: String,
+        val channel: String,
+    ) : AstraTaskEvent
+
+    data class ToolCall(
+        override val seq: Int,
+        val turn: Int,
+        val callId: String,
+        val name: String,
+        val argumentsJson: String,
+    ) : AstraTaskEvent
+
+    data class ToolResult(
+        override val seq: Int,
+        val turn: Int,
+        val callId: String,
+        val name: String,
+        val ok: Boolean,
+        val durationMs: Long,
+        val resultJson: String,
+    ) : AstraTaskEvent
+
+    data class Metrics(
+        override val seq: Int,
+        val turn: Int,
+        val metrics: TaskMetrics,
+    ) : AstraTaskEvent
+
+    data class Done(
+        override val seq: Int,
+        val turn: Int,
+        val status: String,
+        val answer: String,
+        val totalTurns: Int,
+    ) : AstraTaskEvent
+
+    data class Error(
+        override val seq: Int,
+        val turn: Int,
+        val code: String,
+        val message: String,
+    ) : AstraTaskEvent
+}
+
+sealed interface AstraJobEvent {
+    data class Progress(
+        val phase: String,
+        val percent: Float,
+        val message: String,
+    ) : AstraJobEvent
+
+    data class Log(val line: String) : AstraJobEvent
+
+    data class Done(
+        val status: String,
+        val exitCode: Int,
+    ) : AstraJobEvent
+}
+
+data class AstraLogEvent(
+    val seq: Int,
+    val source: String,
+    val line: String,
+    val ts: Double,
+)
+
+// --- Pure-Kotlin SSE & JSON Parsers (unit-testable on JVM) ---
+
+class SseLineParser {
+    private var id: String? = null
+    private var event: String? = null
+    private val dataLines = mutableListOf<String>()
+
+    fun feedLine(rawLine: String): SseFrame? {
+        val line = rawLine.trimEnd('\r')
+        if (line.isEmpty()) {
+            return dispatch()
         }
-        return b
+        if (line.startsWith(":")) {
+            // Comment / keepalive frame
+            return null
+        }
+        val colon = line.indexOf(':')
+        val field: String
+        val value: String
+        if (colon == -1) {
+            field = line
+            value = ""
+        } else {
+            field = line.substring(0, colon)
+            val after = line.substring(colon + 1)
+            value = if (after.startsWith(" ")) after.substring(1) else after
+        }
+        when (field) {
+            "id" -> id = value
+            "event" -> event = value
+            "data" -> dataLines.add(value)
+        }
+        return null
     }
 
-    fun health(): Boolean =
-        runCatching {
-            client.newCall(baseRequest("/api/health").get().build()).execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+    fun flush(): SseFrame? = dispatch()
 
-    fun statusJson(): JSONObject {
-        client.newCall(baseRequest("/api/status").get().build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("status ${resp.code}")
-            return JSONObject(resp.body?.string().orEmpty())
+    private fun dispatch(): SseFrame? {
+        if (dataLines.isEmpty() && event == null) {
+            id = null
+            return null
         }
+        val frame =
+            SseFrame(
+                id = id,
+                event = event ?: "message",
+                data = dataLines.joinToString("\n"),
+            )
+        id = null
+        event = null
+        dataLines.clear()
+        return frame
+    }
+}
+
+object AstraJsonParser {
+    fun parseStatus(json: JSONObject): DaemonStatus {
+        val daemonObj = json.optJSONObject("daemon")
+        val llamaObj = json.optJSONObject("llama_server") ?: JSONObject()
+        val sysObj = json.optJSONObject("system") ?: JSONObject()
+        val memObj = sysObj.optJSONObject("meminfo_kb") ?: sysObj.optJSONObject("meminfo") ?: JSONObject()
+
+        val thermal = parseThermal(sysObj.opt("thermal"))
+        val battery = parseBattery(sysObj.optJSONObject("battery"))
+        val wakeLockRaw = sysObj.opt("wake_lock")
+        val termuxWakeLock =
+            when (wakeLockRaw) {
+                is JSONObject -> wakeLockRaw.optBoolean("active", false)
+                is Boolean -> wakeLockRaw
+                else -> false
+            }
+
+        val modelsArr = json.optJSONArray("models")
+        val models = if (modelsArr != null) parseModelsArray(modelsArr) else emptyList()
+        val lastBenchObj = json.optJSONObject("last_benchmark")
+
+        return DaemonStatus(
+            daemonVersion = daemonObj?.optString("version", "") ?: "",
+            llamaServer =
+                LlamaServerStatus(
+                    running = llamaObj.optBoolean("running", false),
+                    healthy = llamaObj.optBoolean("healthy", false),
+                    status = llamaObj.optString("status", if (llamaObj.optBoolean("healthy", false)) "ready" else "stopped"),
+                    backend = llamaObj.optString("backend", "unknown"),
+                    model = llamaObj.optNullableString("model"),
+                    ctxSize = llamaObj.optInt("ctx_size", 8192),
+                    kvCache = llamaObj.optString("kv_cache", "q8_0"),
+                    tokPerSec = llamaObj.optNullableDouble("tok_per_sec"),
+                    promptTokPerSec = llamaObj.optNullableDouble("prompt_tok_per_sec"),
+                ),
+            system =
+                SystemStatus(
+                    memTotalKb = memObj.optLong("MemTotal", 0L),
+                    memAvailableKb = memObj.optLong("MemAvailable", 0L),
+                    thermal = thermal,
+                    battery = battery,
+                    termuxWakeLockActive = termuxWakeLock,
+                ),
+            models = models,
+            benchmarkRunning = json.optBoolean("benchmark_running", false),
+            lastBenchmark = lastBenchObj?.let { parseBenchmark(it) },
+        )
+    }
+
+    private fun parseThermal(raw: Any?): ThermalStatus =
+        when (raw) {
+            is JSONObject ->
+                ThermalStatus(
+                    cpuC = raw.optNullableDouble("cpu_c"),
+                    gpuC = raw.optNullableDouble("gpu_c"),
+                    skinC = raw.optNullableDouble("skin_c"),
+                    batteryC = raw.optNullableDouble("battery_c"),
+                    maxC = raw.optNullableDouble("max_c"),
+                )
+            is JSONArray -> {
+                var maxTemp: Double? = null
+                for (i in 0 until raw.length()) {
+                    val t = raw.optJSONObject(i)?.optNullableDouble("temp_c")
+                    if (t != null && (maxTemp == null || t > maxTemp)) {
+                        maxTemp = t
+                    }
+                }
+                ThermalStatus(maxC = maxTemp)
+            }
+            else -> ThermalStatus()
+        }
+
+    private fun parseBattery(obj: JSONObject?): BatteryStatus {
+        if (obj == null) return BatteryStatus()
+        val pct =
+            when {
+                !obj.isNull("percentage") -> obj.optInt("percentage", -1).takeIf { it >= 0 }
+                !obj.isNull("capacity") -> obj.optInt("capacity", -1).takeIf { it >= 0 }
+                else -> null
+            }
+        return BatteryStatus(
+            percentage = pct,
+            status = obj.optString("status", "UNKNOWN"),
+            temperatureC = obj.optNullableDouble("temperature"),
+        )
+    }
+
+    fun parseModelsArray(arr: JSONArray): List<ModelInfo> =
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "")
+                if (id.isBlank()) continue
+                add(
+                    ModelInfo(
+                        id = id,
+                        displayName = obj.optString("display_name", id),
+                        url = obj.optNullableString("url") ?: obj.optNullableString("catalog_url"),
+                        quant = obj.optNullableString("quant") ?: "Unknown",
+                        installed = obj.optBoolean("installed", false),
+                        active = obj.optBoolean("active", false),
+                        path = obj.optNullableString("path"),
+                        sizeBytes = obj.optLong("size_bytes", 0L),
+                    ),
+                )
+            }
+        }
+
+    fun parseBenchmark(obj: JSONObject): BenchmarkResult {
+        val summary = obj.optJSONObject("summary") ?: JSONObject()
+        val promptTps =
+            obj.optNullableDouble("prompt_eval_tok_s")
+                ?: summary.optNullableDouble("avg_prompt_tok_s")
+                ?: 0.0
+        val genTps =
+            obj.optNullableDouble("generation_tok_s")
+                ?: summary.optNullableDouble("avg_gen_tok_s")
+                ?: 0.0
+        val ttftMs = summary.optNullableDouble("avg_ttft_ms") ?: 0.0
+        val ramUsed =
+            obj.optNullableDouble("ram_used_mb")
+                ?: summary.optNullableDouble("ram_used_mb")
+                ?: 0.0
+        return BenchmarkResult(
+            id = obj.optString("id", ""),
+            backend = obj.optString("backend", "unknown"),
+            model = obj.optString("model", ""),
+            ctxSize = obj.optInt("ctx_size", 8192),
+            kvCache = obj.optString("kv_cache", "q8_0"),
+            promptTokPerSec = promptTps,
+            genTokPerSec = genTps,
+            ttftMs = ttftMs,
+            toolCallLatencyMs = obj.optNullableDouble("tool_call_latency_ms"),
+            ramUsedMb = ramUsed,
+            peakTempC = summary.optNullableDouble("peak_temp_c"),
+            thermalDeltaC = obj.optNullableDouble("thermal_delta_c"),
+            createdAt = obj.optDouble("created_at", 0.0),
+        )
+    }
+
+    fun parseTaskSummaryList(arr: JSONArray): List<TaskSummary> =
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    TaskSummary(
+                        id = obj.optString("id", ""),
+                        title = obj.optString("title", "Untitled"),
+                        status = obj.optString("status", "unknown"),
+                        currentTurn = obj.optInt("current_turn", 1),
+                        createdAt = obj.optDouble("created_at", 0.0),
+                        updatedAt = obj.optDouble("updated_at", 0.0),
+                        preview = obj.optString("preview", ""),
+                    ),
+                )
+            }
+        }
+
+    fun parseTaskDetail(obj: JSONObject): TaskDetail {
+        val messages = mutableListOf<TaskMessage>()
+        val msgArr = obj.optJSONArray("messages")
+        if (msgArr != null) {
+            for (i in 0 until msgArr.length()) {
+                val m = msgArr.optJSONObject(i) ?: continue
+                val tcArr = m.optJSONArray("tool_calls")
+                messages.add(
+                    TaskMessage(
+                        id = m.optLong("id", i.toLong()),
+                        turn = m.optInt("turn", 1),
+                        role = m.optString("role", "assistant"),
+                        content = m.optString("content", ""),
+                        reasoning = m.optNullableString("reasoning"),
+                        toolCallId = m.optNullableString("tool_call_id"),
+                        name = m.optNullableString("name"),
+                        toolCallsJson = if (tcArr != null && tcArr.length() > 0) tcArr.toString(2) else null,
+                    ),
+                )
+            }
+        }
+
+        val events = mutableListOf<AstraTaskEvent>()
+        val evArr = obj.optJSONArray("events")
+        if (evArr != null) {
+            for (i in 0 until evArr.length()) {
+                val e = evArr.optJSONObject(i) ?: continue
+                val type = e.optString("type", "")
+                val payload = e.optJSONObject("payload") ?: continue
+                parseTaskEvent(type, payload, e.optInt("seq", 0))?.let { events.add(it) }
+            }
+        }
+
+        val metricsObj = obj.optJSONObject("metrics")
+        return TaskDetail(
+            id = obj.optString("id", ""),
+            title = obj.optString("title", "Untitled"),
+            status = obj.optString("status", "unknown"),
+            prompt = obj.optString("prompt", ""),
+            currentTurn = obj.optInt("current_turn", 1),
+            result = obj.optNullableString("result"),
+            error = obj.optNullableString("error"),
+            messages = messages,
+            events = events,
+            metrics = metricsObj?.let { parseMetricsObject(it) },
+        )
+    }
+
+    fun parseWorkspaceListing(obj: JSONObject): WorkspaceListing {
+        val entries = mutableListOf<WorkspaceEntry>()
+        val arr = obj.optJSONArray("entries")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val e = arr.optJSONObject(i) ?: continue
+                entries.add(
+                    WorkspaceEntry(
+                        name = e.optString("name", ""),
+                        relPath = e.optString("rel_path", ""),
+                        isDir = e.optString("type", "file") == "dir",
+                        sizeBytes = e.optLong("size_bytes", 0L),
+                        mtime = e.optDouble("mtime", 0.0),
+                    ),
+                )
+            }
+        }
+        return WorkspaceListing(
+            root = obj.optString("root", ""),
+            path = obj.optString("path", "."),
+            entries = entries,
+            truncated = obj.optBoolean("truncated", false),
+        )
+    }
+
+    fun parseWorkspaceFile(obj: JSONObject): WorkspaceFileContent =
+        WorkspaceFileContent(
+            path = obj.optString("path", ""),
+            sizeBytes = obj.optLong("size_bytes", 0L),
+            mtime = obj.optDouble("mtime", 0.0),
+            isBinary = obj.optBoolean("is_binary", false),
+            truncated = obj.optBoolean("truncated", false),
+            content = obj.optString("content", ""),
+        )
+
+    fun parseTaskEventFrame(frame: SseFrame): AstraTaskEvent? {
+        if (frame.data.isBlank()) return null
+        val payload = runCatching { JSONObject(frame.data) }.getOrNull() ?: return null
+        val fallbackSeq = frame.id?.toIntOrNull() ?: 0
+        return parseTaskEvent(frame.event, payload, fallbackSeq)
+    }
+
+    fun parseTaskEvent(eventType: String, payload: JSONObject, fallbackSeq: Int = 0): AstraTaskEvent? {
+        val seq = payload.optInt("seq", fallbackSeq)
+        val turn = payload.optInt("turn", 1)
+        return when (eventType) {
+            "step" ->
+                AstraTaskEvent.Step(
+                    seq = seq,
+                    turn = turn,
+                    phase = payload.optString("phase", ""),
+                    message = payload.optString("message", ""),
+                )
+            "token" ->
+                AstraTaskEvent.Token(
+                    seq = seq,
+                    turn = turn,
+                    delta = payload.optString("delta", ""),
+                    channel = payload.optString("channel", "content"),
+                )
+            "tool_call" -> {
+                val argsAny = payload.opt("arguments")
+                val argsPretty =
+                    when (argsAny) {
+                        is JSONObject -> argsAny.toString(2)
+                        is JSONArray -> argsAny.toString(2)
+                        else -> argsAny?.toString() ?: "{}"
+                    }
+                AstraTaskEvent.ToolCall(
+                    seq = seq,
+                    turn = turn,
+                    callId = payload.optString("call_id", "call_$seq"),
+                    name = payload.optString("name", "tool"),
+                    argumentsJson = argsPretty,
+                )
+            }
+            "tool_result" -> {
+                val resAny = payload.opt("result")
+                val resPretty =
+                    when (resAny) {
+                        is JSONObject -> resAny.toString(2)
+                        is JSONArray -> resAny.toString(2)
+                        else -> resAny?.toString() ?: "{}"
+                    }
+                AstraTaskEvent.ToolResult(
+                    seq = seq,
+                    turn = turn,
+                    callId = payload.optString("call_id", "call_$seq"),
+                    name = payload.optString("name", "tool"),
+                    ok = payload.optBoolean("ok", true),
+                    durationMs = payload.optLong("duration_ms", 0L),
+                    resultJson = resPretty,
+                )
+            }
+            "metrics" ->
+                AstraTaskEvent.Metrics(
+                    seq = seq,
+                    turn = turn,
+                    metrics = parseMetricsObject(payload),
+                )
+            "done" ->
+                AstraTaskEvent.Done(
+                    seq = seq,
+                    turn = turn,
+                    status = payload.optString("status", "completed"),
+                    answer = payload.optString("answer", ""),
+                    totalTurns = payload.optInt("total_turns", turn),
+                )
+            "error" ->
+                AstraTaskEvent.Error(
+                    seq = seq,
+                    turn = turn,
+                    code = payload.optString("code", "internal"),
+                    message = payload.optString("message", "Unknown error"),
+                )
+            else -> null
+        }
+    }
+
+    fun parseJobEventFrame(frame: SseFrame): AstraJobEvent? {
+        if (frame.data.isBlank()) return null
+        val payload = runCatching { JSONObject(frame.data) }.getOrNull() ?: return null
+        return when (frame.event) {
+            "progress" ->
+                AstraJobEvent.Progress(
+                    phase = payload.optString("phase", ""),
+                    percent = payload.optDouble("percent", 0.0).toFloat().coerceIn(0f, 100f),
+                    message = payload.optString("message", ""),
+                )
+            "log" -> AstraJobEvent.Log(line = payload.optString("line", ""))
+            "done" ->
+                AstraJobEvent.Done(
+                    status = payload.optString("status", "failed"),
+                    exitCode = payload.optInt("exit_code", -1),
+                )
+            else -> null
+        }
+    }
+
+    fun parseLogEventFrame(frame: SseFrame): AstraLogEvent? {
+        if (frame.event != "log" || frame.data.isBlank()) return null
+        val payload = runCatching { JSONObject(frame.data) }.getOrNull() ?: return null
+        return AstraLogEvent(
+            seq = frame.id?.toIntOrNull() ?: 0,
+            source = payload.optString("source", "daemon"),
+            line = payload.optString("line", ""),
+            ts = payload.optDouble("ts", 0.0),
+        )
+    }
+
+    private fun parseMetricsObject(obj: JSONObject): TaskMetrics =
+        TaskMetrics(
+            promptTokens = obj.optInt("prompt_tokens", 0),
+            completionTokens = obj.optInt("completion_tokens", 0),
+            promptTokPerSec = obj.optDouble("prompt_tok_per_sec", 0.0),
+            genTokPerSec = obj.optDouble("gen_tok_per_sec", 0.0),
+            ttftMs = obj.optLong("ttft_ms", 0L),
+            elapsedMs = obj.optLong("elapsed_ms", 0L),
+        )
+
+    private fun JSONObject.optNullableString(key: String): String? =
+        if (isNull(key)) null else optString(key, "").takeIf { it.isNotEmpty() }
+
+    private fun JSONObject.optNullableDouble(key: String): Double? {
+        if (isNull(key)) return null
+        val v = optDouble(key, Double.NaN)
+        return if (v.isNaN() || v.isInfinite()) null else v
+    }
+}
+
+// --- OkHttp API + Real-Time SSE Client ---
+
+class AstraApi(private val prefs: AstraPreferences) {
+    private val httpClient =
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(30, TimeUnit.SECONDS)
+            .build()
+
+    private val benchmarkClient =
+        httpClient.newBuilder()
+            .readTimeout(300, TimeUnit.SECONDS)
+            .build()
+
+    private val sseClient =
+        httpClient.newBuilder()
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .build()
+
+    private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    private fun buildUrl(path: String, query: Map<String, String> = emptyMap()): String {
+        val base = AstraPreferences.normalizeBaseUrl(prefs.baseUrl)
+        val parsed = "$base$path".toHttpUrl().newBuilder()
+        query.forEach { (k, v) -> parsed.addQueryParameter(k, v) }
+        return parsed.build().toString()
+    }
+
+    private fun baseRequest(path: String, query: Map<String, String> = emptyMap()): Request.Builder {
+        val builder = Request.Builder().url(buildUrl(path, query))
+        if (prefs.bearerToken.isNotBlank()) {
+            builder.header("Authorization", "Bearer ${prefs.bearerToken}")
+        }
+        return builder
+    }
+
+    private fun executeJson(
+        request: Request,
+        client: OkHttpClient = httpClient,
+    ): JSONObject {
+        client.newCall(request).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val msg = runCatching { JSONObject(raw).optString("error", raw) }.getOrDefault(raw)
+                error("HTTP ${resp.code}: ${msg.ifBlank { resp.message }}")
+            }
+            return if (raw.isBlank()) JSONObject() else JSONObject(raw)
+        }
+    }
+
+    // --- Health & Status ---
+
+    fun health(): HealthResponse {
+        val startNs = System.nanoTime()
+        return runCatching {
+            val json = executeJson(baseRequest("/api/health").get().build())
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            HealthResponse(
+                ok = json.optString("status") == "ok",
+                version = json.optString("version", ""),
+                latencyMs = elapsedMs,
+            )
+        }.getOrElse {
+            HealthResponse(ok = false, version = "", latencyMs = (System.nanoTime() - startNs) / 1_000_000L)
+        }
+    }
+
+    fun status(): DaemonStatus {
+        val json = executeJson(baseRequest("/api/status").get().build())
+        return AstraJsonParser.parseStatus(json)
     }
 
     fun fetchStatusSummary(): String {
-        val s = statusJson()
-        val llama = s.getJSONObject("llama_server")
-        val backend = llama.optString("backend", "?")
-        val tps = llama.optDouble("tok_per_sec", 0.0)
-        val healthy = llama.optBoolean("healthy", false)
-        return if (healthy) "Backend $backend · ${"%.1f".format(tps)} tok/s" else "Server offline"
+        val st = status()
+        val llama = st.llamaServer
+        return when {
+            llama.healthy -> {
+                val tps = llama.tokPerSec?.let { "%.1f tok/s".format(it) } ?: "ready"
+                "${llama.backend.uppercase()} · $tps"
+            }
+            llama.status == "loading" || llama.status == "starting" -> "Model ${llama.status}…"
+            else -> "Daemon online · llama-server stopped"
+        }
     }
 
-    fun startServer(modelPath: String) {
-        val body =
-            JSONObject()
-                .put("model", modelPath)
-                .put("backend", prefs.defaultBackend)
-                .put("ctx_size", prefs.ctxSize)
-                .put("kv_cache", prefs.kvCache)
-                .toString()
-                .toRequestBody(jsonType)
-        client.newCall(baseRequest("/api/server/start").post(body).build()).execute().close()
+    // --- Server Lifecycle ---
+
+    fun startServer(
+        modelPath: String? = null,
+        backend: String? = null,
+        ctxSize: Int? = null,
+        kvCache: String? = null,
+    ) {
+        val resolvedModel = modelPath ?: prefs.defaultModelPath
+        val payload =
+            JSONObject().apply {
+                if (resolvedModel.isNotBlank()) put("model", resolvedModel)
+                put("backend", backend ?: prefs.defaultBackend)
+                put("ctx_size", ctxSize ?: prefs.ctxSize)
+                put("kv_cache", kvCache ?: prefs.kvCache)
+            }
+        executeJson(
+            baseRequest("/api/server/start")
+                .post(payload.toString().toRequestBody(jsonType))
+                .build(),
+        )
     }
 
     fun stopServer() {
-        client.newCall(baseRequest("/api/server/stop").post("{}".toRequestBody(jsonType)).build()).execute().close()
+        executeJson(
+            baseRequest("/api/server/stop")
+                .post("{}".toRequestBody(jsonType))
+                .build(),
+        )
     }
 
-    fun restartServerFromPrefs() {
-        if (prefs.defaultModelPath.isBlank()) return
-        val body =
+    fun restartServer(
+        modelPath: String? = null,
+        backend: String? = null,
+        ctxSize: Int? = null,
+        kvCache: String? = null,
+    ) {
+        val resolvedModel = modelPath ?: prefs.defaultModelPath
+        val payload =
+            JSONObject().apply {
+                if (resolvedModel.isNotBlank()) put("model", resolvedModel)
+                put("backend", backend ?: prefs.defaultBackend)
+                put("ctx_size", ctxSize ?: prefs.ctxSize)
+                put("kv_cache", kvCache ?: prefs.kvCache)
+            }
+        executeJson(
+            baseRequest("/api/server/restart")
+                .post(payload.toString().toRequestBody(jsonType))
+                .build(),
+        )
+    }
+
+    // --- Models & Setup Jobs ---
+
+    fun listModels(): List<ModelInfo> {
+        val json = executeJson(baseRequest("/api/models").get().build())
+        val arr = json.optJSONArray("models") ?: JSONArray()
+        return AstraJsonParser.parseModelsArray(arr)
+    }
+
+    fun deleteModel(modelId: String) {
+        val encoded = URLEncoder.encode(modelId, "UTF-8").replace("+", "%20")
+        executeJson(baseRequest("/api/models/$encoded").delete().build())
+    }
+
+    fun startSetupBootstrap(): String {
+        val json = executeJson(baseRequest("/api/setup/bootstrap").post("{}".toRequestBody(jsonType)).build())
+        return json.getString("job_id")
+    }
+
+    fun startLlamaBuild(): String {
+        val json = executeJson(baseRequest("/api/setup/install-llama").post("{}".toRequestBody(jsonType)).build())
+        return json.getString("job_id")
+    }
+
+    fun startModelDownload(modelId: String, url: String? = null): String {
+        val payload =
+            JSONObject().apply {
+                put("id", modelId)
+                if (!url.isNullOrBlank()) put("url", url)
+            }
+        val json =
+            executeJson(
+                baseRequest("/api/models/download")
+                    .post(payload.toString().toRequestBody(jsonType))
+                    .build(),
+            )
+        return json.getString("job_id")
+    }
+
+    // --- Tasks & Multi-turn Agent ---
+
+    fun listTasks(limit: Int = 50): List<TaskSummary> {
+        val json = executeJson(baseRequest("/api/tasks", mapOf("limit" to limit.toString())).get().build())
+        val arr = json.optJSONArray("tasks") ?: JSONArray()
+        return AstraJsonParser.parseTaskSummaryList(arr)
+    }
+
+    fun getTask(id: String): TaskDetail {
+        val json = executeJson(baseRequest("/api/tasks/$id").get().build())
+        return AstraJsonParser.parseTaskDetail(json)
+    }
+
+    fun createTask(prompt: String, title: String? = null): CreatedTask {
+        val payload =
+            JSONObject().apply {
+                put("prompt", prompt)
+                if (!title.isNullOrBlank()) put("title", title)
+            }
+        val json =
+            executeJson(
+                baseRequest("/api/tasks")
+                    .post(payload.toString().toRequestBody(jsonType))
+                    .build(),
+            )
+        return CreatedTask(
+            taskId = json.getString("task_id"),
+            turn = json.optInt("turn", 1),
+            status = json.optString("status", "running"),
+        )
+    }
+
+    fun sendTaskMessage(id: String, content: String): CreatedTask {
+        val payload = JSONObject().put("content", content)
+        val json =
+            executeJson(
+                baseRequest("/api/tasks/$id/messages")
+                    .post(payload.toString().toRequestBody(jsonType))
+                    .build(),
+            )
+        return CreatedTask(
+            taskId = json.optString("task_id", id),
+            turn = json.optInt("turn", 1),
+            status = json.optString("status", "running"),
+        )
+    }
+
+    fun cancelTask(id: String): Boolean {
+        val json = executeJson(baseRequest("/api/tasks/$id/cancel").post("{}".toRequestBody(jsonType)).build())
+        return json.optBoolean("cancelled", false)
+    }
+
+    // --- Workspace Inspector ---
+
+    fun listWorkspaceFiles(path: String = "", recursive: Boolean = true, maxEntries: Int = 300): WorkspaceListing {
+        val query =
+            buildMap {
+                if (path.isNotBlank()) put("path", path)
+                put("recursive", if (recursive) "true" else "false")
+                put("max_entries", maxEntries.toString())
+            }
+        val json = executeJson(baseRequest("/api/workspace/files", query).get().build())
+        return AstraJsonParser.parseWorkspaceListing(json)
+    }
+
+    fun readWorkspaceFile(path: String, maxBytes: Int = 262144): WorkspaceFileContent {
+        val json =
+            executeJson(
+                baseRequest(
+                    "/api/workspace/file",
+                    mapOf("path" to path, "max_bytes" to maxBytes.toString()),
+                ).get().build(),
+            )
+        return AstraJsonParser.parseWorkspaceFile(json)
+    }
+
+    // --- Benchmarks ---
+
+    fun listBenchmarks(limit: Int = 20): List<BenchmarkResult> {
+        val json = executeJson(baseRequest("/api/benchmarks", mapOf("limit" to limit.toString())).get().build())
+        val rows = json.getJSONArray("benchmarks")
+        return List(rows.length()) { AstraJsonParser.parseBenchmark(rows.getJSONObject(it)) }
+    }
+
+    fun runBenchmark(
+        promptTokens: Int = 512,
+        genTokens: Int = 128,
+        runs: Int = 3,
+        temperature: Double = 0.0,
+    ): BenchmarkResult {
+        val payload =
             JSONObject()
-                .put("model", prefs.defaultModelPath)
-                .put("backend", prefs.defaultBackend)
-                .put("ctx_size", prefs.ctxSize)
-                .put("kv_cache", prefs.kvCache)
-                .toString()
-                .toRequestBody(jsonType)
-        client.newCall(baseRequest("/api/server/restart").post(body).build()).execute().close()
+                .put("prompt_tokens", promptTokens)
+                .put("gen_tokens", genTokens)
+                .put("runs", runs)
+                .put("temperature", temperature)
+        val json =
+            executeJson(
+                baseRequest("/api/benchmarks/run")
+                    .post(payload.toString().toRequestBody(jsonType))
+                    .build(),
+                client = benchmarkClient,
+            )
+        return AstraJsonParser.parseBenchmark(json)
     }
 
-    fun createTask(prompt: String): String {
-        val body = JSONObject().put("prompt", prompt).toString().toRequestBody(jsonType)
-        client.newCall(baseRequest("/api/tasks").post(body).build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("task ${resp.code}")
-            return JSONObject(resp.body?.string().orEmpty()).getString("task_id")
+    // --- Real-Time OkHttp SSE Flows ---
+
+    fun streamTaskEvents(taskId: String, afterSeq: Int = 0): Flow<AstraTaskEvent> =
+        flow {
+            val query = if (afterSeq > 0) mapOf("after" to afterSeq.toString()) else emptyMap()
+            streamSseFrames(
+                path = "/api/tasks/$taskId/stream",
+                query = query,
+                lastEventId = if (afterSeq > 0) afterSeq.toString() else null,
+            ).collect { frame ->
+                AstraJsonParser.parseTaskEventFrame(frame)?.let { emit(it) }
+            }
         }
-    }
 
-    fun listTasks(): JSONArray {
-        client.newCall(baseRequest("/api/tasks").get().build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("tasks ${resp.code}")
-            return JSONObject(resp.body?.string().orEmpty()).getJSONArray("tasks")
+    fun streamJobEvents(jobId: String): Flow<AstraJobEvent> =
+        flow {
+            streamSseFrames(path = "/api/jobs/$jobId/stream").collect { frame ->
+                AstraJsonParser.parseJobEventFrame(frame)?.let { emit(it) }
+            }
         }
-    }
 
-    fun runSetup(kind: String): String {
-        val body = JSONObject().put("kind", kind).toString().toRequestBody(jsonType)
-        client.newCall(baseRequest("/api/setup/run").post(body).build()).execute().use { resp ->
-            if (!resp.isSuccessful) error("setup ${resp.code}")
-            return JSONObject(resp.body?.string().orEmpty()).getString("job_id")
+    fun streamLogs(source: String = "all", tail: Int = 100): Flow<AstraLogEvent> =
+        flow {
+            streamSseFrames(
+                path = "/api/logs/stream",
+                query = mapOf("source" to source, "tail" to tail.toString()),
+            ).collect { frame ->
+                AstraJsonParser.parseLogEventFrame(frame)?.let { emit(it) }
+            }
         }
-    }
 
-    fun bootstrapTermuxCommand(): String =
-        "curl -fsSL https://raw.githubusercontent.com/buberlo/astra-agent-stack/main/termux/bootstrap.sh | bash"
+    private fun streamSseFrames(
+        path: String,
+        query: Map<String, String> = emptyMap(),
+        lastEventId: String? = null,
+    ): Flow<SseFrame> =
+        flow {
+            val reqBuilder =
+                baseRequest(path, query)
+                    .header("Accept", "text/event-stream")
+                    .header("Cache-Control", "no-cache")
+                    .get()
+            if (!lastEventId.isNullOrBlank()) {
+                reqBuilder.header("Last-Event-ID", lastEventId)
+            }
+            val call = sseClient.newCall(reqBuilder.build())
+            // Cancel blocked reads immediately, before the reader itself can complete.
+            val cancellation = Job(currentCoroutineContext()[Job])
+            cancellation.invokeOnCompletion { call.cancel() }
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val raw = resp.body?.string().orEmpty().take(300)
+                        error("SSE HTTP ${resp.code}: ${raw.ifBlank { resp.message }}")
+                    }
+                    val source = resp.body?.source() ?: error("Empty SSE stream")
+                    val parser = SseLineParser()
+                    while (currentCoroutineContext().isActive) {
+                        val line =
+                            try {
+                                source.readUtf8Line()
+                            } catch (e: IOException) {
+                                if (!currentCoroutineContext().isActive) {
+                                    throw CancellationException("SSE stream cancelled", e)
+                                }
+                                throw e
+                            } ?: break
+                        val frame = parser.feedLine(line)
+                        if (frame != null) {
+                            emit(frame)
+                        }
+                    }
+                    parser.flush()?.let { emit(it) }
+                }
+            } finally {
+                cancellation.cancel()
+            }
+        }.flowOn(Dispatchers.IO)
 }
