@@ -34,12 +34,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-      - name: Gradle wrapper
-        working-directory: app
+      - name: Install Android SDK components
         run: |
-          gradle wrapper --gradle-version 8.11.1
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0" "build-tools;34.0.0"
       - name: Assemble debug APK
         working-directory: app
         run: ./gradlew assembleDebug --stacktrace
