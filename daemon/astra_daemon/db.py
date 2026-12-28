@@ -83,7 +83,7 @@ class TaskStore:
                     "current_turn": "INTEGER DEFAULT 1",
                     "metrics_json": "TEXT",
                 },
-                "jobs": {"phase": "TEXT", "exit_code": "INTEGER"},
+                "jobs": {"phase": "TEXT", "exit_code": "INTEGER", "target": "TEXT"},
             }.items():
                 existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
                 for name, kind in columns.items():
@@ -219,15 +219,35 @@ class TaskStore:
             )
         return out
 
-    def create_job(self, kind: str) -> str:
+    def create_job(self, kind: str, target: str | None = None) -> str:
         job_id = str(uuid.uuid4())
         now = time.time()
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO jobs(id,kind,status,created_at,updated_at) VALUES (?,?,?,?,?)",
-                (job_id, kind, "running", now, now),
+                "INSERT INTO jobs(id,kind,target,status,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+                (job_id, kind, target, "running", now, now),
             )
         return job_id
+
+    def running_job(self, kind, target=None):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM jobs WHERE status='running' AND kind=? AND target IS ? ORDER BY created_at LIMIT 1",
+                (kind, target),
+            ).fetchone()
+        return row["id"] if row else None
+
+    def list_jobs(self, status=None, limit=50):
+        query = """SELECT id,kind,target,status,progress,message,phase,exit_code,created_at,updated_at
+            FROM jobs"""
+        params = []
+        if status:
+            query += " WHERE status=?"
+            params.append(status)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(query, params).fetchall()]
 
     def update_job(self, job_id, progress, message, status=None, phase=None, exit_code=None):
         with self._connect() as conn:

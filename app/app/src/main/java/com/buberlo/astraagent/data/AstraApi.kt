@@ -137,6 +137,16 @@ data class TaskSummary(
     val preview: String,
 )
 
+data class JobSummary(
+    val id: String,
+    val kind: String,
+    val target: String?,
+    val status: String,
+    val progress: Float,
+    val message: String,
+    val phase: String,
+)
+
 data class TaskMessage(
     val id: Long,
     val turn: Int,
@@ -490,6 +500,26 @@ object AstraJsonParser {
             createdAt = obj.optDouble("created_at", 0.0),
         )
     }
+
+    fun parseJobSummaryList(arr: JSONArray): List<JobSummary> =
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "")
+                if (id.isBlank()) continue
+                add(
+                    JobSummary(
+                        id = id,
+                        kind = obj.optString("kind", ""),
+                        target = obj.optString("target", "").takeIf { !obj.isNull("target") && it.isNotBlank() },
+                        status = obj.optString("status", "unknown"),
+                        progress = obj.optDouble("progress", 0.0).toFloat().coerceIn(0f, 100f),
+                        message = if (obj.isNull("message")) "" else obj.optString("message", ""),
+                        phase = if (obj.isNull("phase")) "" else obj.optString("phase", ""),
+                    ),
+                )
+            }
+        }
 
     fun parseTaskSummaryList(arr: JSONArray): List<TaskSummary> =
         buildList {
@@ -919,6 +949,15 @@ class AstraApi(private val prefs: AstraPreferences) {
     }
 
     // --- Tasks & Multi-turn Agent ---
+
+    fun listJobs(status: String? = "running"): List<JobSummary> {
+        val query = buildMap {
+            put("limit", "500")
+            if (status != null) put("status", status)
+        }
+        val json = executeJson(baseRequest("/api/jobs", query).get().build())
+        return AstraJsonParser.parseJobSummaryList(json.optJSONArray("jobs") ?: JSONArray())
+    }
 
     fun listTasks(limit: Int = 50): List<TaskSummary> {
         val json = executeJson(baseRequest("/api/tasks", mapOf("limit" to limit.toString())).get().build())

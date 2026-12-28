@@ -63,6 +63,7 @@ class AstraApp:
             web.get("/api/workspace/file", self.handle_file),
             web.post("/api/benchmarks/run", self.handle_benchmark),
             web.get("/api/benchmarks", self.handle_benchmarks),
+            web.get("/api/jobs", self.handle_jobs_list),
             web.get("/api/jobs/{job_id}/stream", self.handle_job_stream),
             web.get("/api/logs/stream", self.handle_logs_stream),
             web.post("/api/tasks", self.handle_tasks_create),
@@ -243,11 +244,16 @@ class AstraApp:
             path.unlink()
         return web.json_response({"ok": True, "removed": list(map(str, paths))})
 
-    def launch(self, kind, args=None):
+    def launch(self, kind, args=None, target=None):
         script = self.jobs.script_for_kind(kind)
         if not script:
             raise ValueError("Unknown setup script")
-        job_id = self.store.create_job(kind)
+        # One build/bootstrap or one download per model at a time: hand back the running job
+        # so a reopened app re-attaches instead of starting a competing script.
+        existing = self.store.running_job(kind, target)
+        if existing:
+            return web.json_response({"job_id": existing, "existing": True})
+        job_id = self.store.create_job(kind, target)
         task = asyncio.create_task(self.jobs.run_script(job_id, script, args))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
@@ -264,7 +270,7 @@ class AstraApp:
             or not url.startswith("https://")
         ):
             raise ValueError("Invalid model ID or URL")
-        return self.launch("download-model", ["download", mid, url])
+        return self.launch("download-model", ["download", mid, url], target=mid)
 
     async def handle_setup_run(self, request):
         kind = request.match_info["kind"]
@@ -273,6 +279,12 @@ class AstraApp:
         if kind not in ("bootstrap", "install-llama"):
             raise ValueError("Invalid setup kind")
         return self.launch(kind)
+
+    async def handle_jobs_list(self, request):
+        status = request.query.get("status") or None
+        if status is not None and status not in ("running", "completed", "failed"):
+            raise ValueError("Invalid job status filter")
+        return web.json_response({"jobs": self.store.list_jobs(status, limit(request.query.get("limit", 50), 500))})
 
     async def handle_job_stream(self, request):
         return await stream(request, self.jobs.broker, request.match_info["job_id"], self.store, job=True)
