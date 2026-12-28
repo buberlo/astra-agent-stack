@@ -15,28 +15,15 @@ from yarl import URL
 
 from .android_sdk import build_android_apk
 from .config import DaemonConfig
+from .shell_commands import COMMANDS, command_args
 from .system import battery_status, read_cpu, read_meminfo, read_thermal, summarize_zones
 
-# Commands with no implicit config files, subprocess hooks or arbitrary code execution.
-COMMANDS = {
-    "echo",
-    "printf",
-    "pwd",
-    "true",
-    "false",
-    "sleep",
-    "cat",
-    "head",
-    "tail",
-    "wc",
-    "ls",
-    "mkdir",
-    "touch",
-}
 SPECS = {
     "build_android_apk": ("Compile and debug-sign an Android Java project in the workspace", "project_dir", "output_name"),
     "shell_exec": (
-        "Run one workspace command: " + ", ".join(sorted(COMMANDS)) + ". No expansions or pipelines.",
+        "Run one workspace command: " + ", ".join(sorted(COMMANDS))
+        + ". Relative paths only. Put flags first. cp/mv accept one regular file and a destination. "
+        "No expansions or pipelines.",
         "command",
         "cwd timeout_s",
     ),
@@ -235,37 +222,31 @@ class Workspace:
         binary = shutil.which(name)
         if not binary or not os.path.isabs(binary):
             raise ValueError("Missing executable")
-        argv = [binary]
-        for word in words[1:]:
-            if name in {"echo", "printf", "sleep", "true", "false", "pwd"}:
-                argv.append(word)
-            elif word.startswith("-"):
-                if not re.fullmatch(r"-[lahnwcpm]+|-[0-9]+", word) or name == "touch":
-                    raise PermissionError("Unsupported option")
-                argv.append(word)
-            else:
-                if Path(word).is_absolute():
-                    raise PermissionError("Absolute paths are forbidden")
-                p = self.resolve(str(cwd.relative_to(self.root) / word))
-                argv.append(str(p) if not word.isdecimal() else word)
+
+        def resolve_operand(word):
+            if not word:
+                raise PermissionError("Empty path")
+            return self.resolve(str(cwd.relative_to(self.root) / word))
+
+        argv = [binary, *command_args(name, words[1:], resolve_operand)]
         tmp = self.resolve(".tmp")
         tmp.mkdir(exist_ok=True)
         return (
             cwd,
-            shlex.join(argv),
-            {"HOME": str(self.root), "TMPDIR": str(tmp), "PATH": str(Path(binary).parent)},
+            argv,
+            # Keep tools such as file from loading workspace-controlled dotfiles.
+            {"HOME": "/dev/null", "TMPDIR": str(tmp), "PATH": str(Path(binary).parent)},
         )
 
 
 async def shell_exec(workspace, args):
-    cwd, command, env = await asyncio.to_thread(workspace.command, args)
+    cwd, argv, env = await asyncio.to_thread(workspace.command, args)
     timeout = max(0.01, min(120, float(args.get("timeout_s", 30))))
     start = time.monotonic()
-    proc = await asyncio.create_subprocess_shell(
-        command,
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
         cwd=cwd,
         env=env,
-        executable=shutil.which("sh"),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

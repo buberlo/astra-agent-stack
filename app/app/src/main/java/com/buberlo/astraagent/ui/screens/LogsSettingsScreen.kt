@@ -60,6 +60,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.buberlo.astraagent.data.InferencePreset
+import com.buberlo.astraagent.ui.initialHardwareSelection
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.LogSource
@@ -72,7 +73,18 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     var baseUrl by remember { mutableStateOf(vm.prefs.baseUrl) }
     var bearerToken by remember { mutableStateOf(vm.prefs.bearerToken) }
     var showToken by remember { mutableStateOf(false) }
-    var backend by remember { mutableStateOf(vm.prefs.defaultBackend) }
+    val dashboard by vm.dashboard.collectAsState()
+    val llama = dashboard.llama
+    val liveBackend = llama.backend.takeIf { dashboard.daemonReachable }
+    val hardware = listOf("hexagon" to "Hexagon NPU", "vulkan" to "Vulkan GPU", "cpu" to "CPU")
+    val activeBackend = liveBackend?.takeIf { id ->
+        (llama.running || llama.healthy) && hardware.any { it.first == id }
+    }
+    var editedBackend by remember { mutableStateOf<String?>(null) }
+    val backend = editedBackend ?: initialHardwareSelection(liveBackend, vm.prefs.defaultBackend)
+    LaunchedEffect(liveBackend) {
+        if (liveBackend != null && liveBackend == editedBackend) editedBackend = null
+    }
     var modelPath by remember { mutableStateOf(vm.prefs.defaultModelPath) }
     var ctxSizeText by remember { mutableStateOf(vm.prefs.ctxSize.toString()) }
     var kvCache by remember { mutableStateOf(vm.prefs.kvCache) }
@@ -84,7 +96,6 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     LaunchedEffect(backend, modelPath, ctxSizeText, kvCache, selectedPreset, baseUrl, bearerToken) {
         savedBanner = null
     }
-    val dashboard by vm.dashboard.collectAsState()
     val wide = LocalWideLayout.current
     var showLogs by rememberSaveable { mutableStateOf(false) }
     DisposableEffect(vm) {
@@ -278,12 +289,12 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 )
                 Text("Hardware", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
                 WrapRow {
-                    listOf("hexagon" to "Hexagon NPU", "vulkan" to "Vulkan GPU", "cpu" to "CPU").forEach { (id, label) ->
+                    hardware.forEach { (id, label) ->
                         FilterChip(
                             border = null,
                             selected = backend == id,
-                            onClick = { backend = id },
-                            label = { Text(label, fontSize = 12.sp) },
+                            onClick = { editedBackend = id },
+                            label = { Text(if (id == activeBackend) "$label · Active" else label, fontSize = 12.sp) },
                             colors =
                                 FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
@@ -295,6 +306,10 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                     }
                 }
 
+                if (editedBackend != null && activeBackend != null && backend != activeBackend) {
+                    Text("Selected ${backendDisplayLabel(backend)}. Tap Apply & Restart to switch.",
+                        style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
+                }
                 Button(onClick = { save(true) }, enabled = !dashboard.busy && dashboard.daemonReachable,
                     modifier = Modifier.fillMaxWidth()) { Text("Apply & Restart") }
                 if (!dashboard.daemonReachable) {
