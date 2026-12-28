@@ -403,6 +403,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
             feedback()
             SectionTitle("Capability Packs")
             VoiceModelCard(vm)
+            SpeechModelCards(vm)
             AstraCard {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SetupAction("Android App Builder SDK",
