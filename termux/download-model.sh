@@ -31,15 +31,22 @@ file_size() {
   stat -c%s "$1" 2>/dev/null || stat -f%z "$1"
 }
 
+file_sha256() {
+  local digest
+  digest=$(sha256sum < "$1") || return 1
+  echo "${digest%% *}"
+}
+
 publish_model() {
   local model_id="$1" partial="$2" dest="$3" expected="$4"
   if [[ -n "$expected" ]]; then
     local actual
     progress "$model_id" "99" "Verifying SHA-256..."
-    actual=$(sha256sum < "$partial")
-    actual=${actual%% *}
-    if [[ "$actual" != "${expected,,}" ]]; then
-      progress "$model_id" "99" "SHA-256 mismatch: expected $expected got $actual"
+    actual=$(file_sha256 "$partial")
+    if [[ "$actual" != "$expected" ]]; then
+      local message="SHA-256 mismatch: expected $expected got $actual"
+      progress "$model_id" "99" "$message"
+      echo "$message"
       rm -f "$partial"
       exit 4
     fi
@@ -53,6 +60,11 @@ publish_model() {
 download_one() {
   local model_id="$1"
   local url="${2:-}" expected="${3:-}"
+  if [[ -n "$expected" && ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "Invalid SHA-256: expected 64 hexadecimal characters"
+    exit 1
+  fi
+  expected=${expected,,}
   [[ "$model_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ && "$model_id" != *__* ]] || exit 1
   if [[ -z "$url" && -n "${CATALOG[$model_id]+x}" ]]; then
     url="${CATALOG[$model_id]}"
@@ -69,6 +81,14 @@ download_one() {
   [[ ! -L "$dest" && ! -L "$partial" ]] || exit 1
   progress "$model_id" "0" "Starting download"
 
+  if [[ -f "$dest" && -n "$expected" ]]; then
+    local existing
+    existing=$(file_sha256 "$dest")
+    if [[ "$existing" != "$expected" ]]; then
+      echo "SHA-256 mismatch for existing file, re-downloading"
+      rm -f "$dest"
+    fi
+  fi
   if [[ -f "$dest" ]]; then
     progress "$model_id" "100" "Already present: $dest"
     echo "ASTRA_MODEL_PATH|$model_id|$dest"

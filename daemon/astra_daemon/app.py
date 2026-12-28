@@ -293,7 +293,10 @@ class AstraApp:
             raise ValueError("sha256 must be 64 hexadecimal characters")
         # Android sends the catalog URL back explicitly.
         if url == CATALOG.get(mid):
-            sha256 = CATALOG_INFO[mid]["sha256"] or sha256
+            pinned = CATALOG_INFO[mid]["sha256"]
+            if pinned and sha256 and sha256.lower() != pinned:
+                raise ValueError("sha256 does not match the catalog digest")
+            sha256 = pinned or sha256
         args = ["download", mid, url]
         if sha256:
             args.append(sha256.lower())

@@ -103,19 +103,32 @@ async def test_models_catalog(astra_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("echo_url", [False, True])
-async def test_catalog_download(astra_client, monkeypatch, echo_url):
+@pytest.mark.parametrize("echo_url, echo_digest", [(False, False), (True, False), (True, True)])
+async def test_catalog_download(astra_client, monkeypatch, echo_url, echo_digest):
     launch = Mock(return_value=web.json_response({}))
     monkeypatch.setattr(AstraApp, "launch", launch)
     mid = "qwen3-4b-instruct-q4"
     body = {"id": mid}
     if echo_url:
         body["url"] = CATALOG[mid]
+    if echo_digest:
+        body["sha256"] = CATALOG_INFO[mid]["sha256"].upper()
     response = await astra_client.post("/api/models/download", json=body)
     assert response.status == 200
     launch.assert_called_once_with(
         "download-model", ["download", mid, CATALOG[mid], CATALOG_INFO[mid]["sha256"]], target=mid
     )
+
+
+@pytest.mark.asyncio
+async def test_conflicting_catalog_hash(astra_client, monkeypatch):
+    launch = Mock()
+    monkeypatch.setattr(AstraApp, "launch", launch)
+    body = {"id": "qwen3-4b-instruct-q4", "sha256": "0" * 64}
+    response = await astra_client.post("/api/models/download", json=body)
+    assert response.status == 400
+    assert "sha256" in (await response.json())["error"]
+    launch.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ def download(tmp_path):
     curl = tmp_path / "curl"
     curl.write_text(r"""#!/usr/bin/env bash
 set -eu
+touch "$MODELS_DIR/curl-called"
 if [[ "$3" == -fsI ]]; then
     printf 'HTTP/2 302\r\ncontent-length: 999\r\nHTTP/2 200\r\nContent-Length: %s\r\n' "$SIZE"
     exit 0
@@ -71,6 +72,34 @@ def test_unknown_size_allows_resume(tmp_path, download):
     assert (tmp_path / "test__m.gguf").read_bytes() == b"GGUFabcd"
 
 
+@pytest.mark.parametrize("digest", ["a" * 63, "g" * 64, "a" * 65])
+def test_invalid_digest_before_download(tmp_path, download, digest):
+    result = download("GGUFabcd", sha256=digest)
+    assert result.returncode == 1
+    assert "Invalid SHA-256" in result.stdout
+    assert not (tmp_path / "curl-called").exists()
+
+
+def test_existing_model_matches(tmp_path, download):
+    dest = tmp_path / "test__m.gguf"
+    dest.write_bytes(b"GGUFabcd")
+    digest = hashlib.sha256(dest.read_bytes()).hexdigest().upper()
+    result = download("unexpected", sha256=digest)
+    assert result.returncode == 0
+    assert "Already present" in result.stdout
+    assert not (tmp_path / "curl-called").exists()
+
+
+def test_existing_model_mismatch(tmp_path, download):
+    dest = tmp_path / "test__m.gguf"
+    dest.write_bytes(b"GGUFbad!")
+    digest = hashlib.sha256(b"GGUFabcd").hexdigest()
+    result = download("GGUFabcd", sha256=digest)
+    assert result.returncode == 0
+    assert "SHA-256 mismatch for existing file, re-downloading" in result.stdout.splitlines()
+    assert dest.read_bytes() == b"GGUFabcd"
+
+
 def test_verify_before_install(tmp_path, download):
     digest = hashlib.sha256(b"GGUFabcd").hexdigest()
     result = download("GGUFabcd", sha256=digest)
@@ -89,7 +118,7 @@ def test_mismatch_discards_partial(tmp_path, download, recover):
     actual = hashlib.sha256(b"GGUFabcd").hexdigest()
     result = download("GGUFabcd", sha256=expected)
     assert result.returncode == 4
-    assert f"SHA-256 mismatch: expected {expected} got {actual}" in result.stdout
+    assert result.stdout.splitlines()[-1] == f"SHA-256 mismatch: expected {expected} got {actual}"
     assert "ASTRA_MODEL_PATH" not in result.stdout
     assert not (tmp_path / "test__m.gguf").exists()
     assert not partial.exists()
