@@ -5,6 +5,20 @@ import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.buberlo.astraagent.BuildConfig
+import androidx.compose.runtime.mutableStateMapOf
+import com.buberlo.astraagent.data.Bot
+import com.buberlo.astraagent.data.BotCreateRequest
+import com.buberlo.astraagent.data.BotUpdateRequest
+import com.buberlo.astraagent.data.ToolProfileInfo
+import com.buberlo.astraagent.data.defaultBotAstra
+import com.buberlo.astraagent.ui.CompanionPane
+import com.buberlo.astraagent.ui.SettingsCategory
+import com.buberlo.astraagent.ui.extractBuiltApkPath
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import com.buberlo.astraagent.data.ApkInstallResult
 import com.buberlo.astraagent.data.AppUpdateLogic
 import com.buberlo.astraagent.data.AppUpdater
@@ -66,6 +80,9 @@ data class DashboardUiState(
     val remoteInfo: RemoteAccessInfo? = null,
     val remoteBusy: Boolean = false,
     val remoteError: String? = null,
+    val statusChecked: Boolean = false,
+    val runningTasks: Int = 0,
+    val noModelInstalled: Boolean = false,
     val daemonReachable: Boolean = false,
     val daemonVersion: String = "",
     val androidSdkInstalled: Boolean = false,
@@ -110,7 +127,11 @@ sealed interface TimelineItem {
         val ok: Boolean? = null,
         val durationMs: Long? = null,
         val inProgress: Boolean = true,
-    ) : TimelineItem
+        val turn: Int = 0,
+    ) : TimelineItem {
+        val builtApkPath: String?
+            get() = extractBuiltApkPath(name, ok == true, resultJson.orEmpty())
+    }
 
     data class Confirmation(val proposal: DeviceActionProposal) : TimelineItem {
         override val itemId = "action_${proposal.id}"
@@ -270,8 +291,91 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     )
     val dashboard: StateFlow<DashboardUiState> = _dashboard.asStateFlow()
 
-    private val _agent = MutableStateFlow(AgentUiState())
+    private val _agent = MutableStateFlow(
+        AgentUiState(incognito = prefs.defaultIncognito, handledActions = prefs.handledDeviceActions),
+    )
     val agent: StateFlow<AgentUiState> = _agent.asStateFlow()
+
+    private val _bots = MutableStateFlow(listOf(defaultBotAstra()))
+    val bots = _bots.asStateFlow()
+    private val _toolProfiles = MutableStateFlow<List<ToolProfileInfo>>(emptyList())
+    val toolProfiles = _toolProfiles.asStateFlow()
+    private val _selectedBotId = MutableStateFlow(prefs.selectedBotId)
+    val selectedBotId = _selectedBotId.asStateFlow()
+    private val _botSidebarExpanded = MutableStateFlow(prefs.botSidebarExpanded)
+    val botSidebarExpanded = _botSidebarExpanded.asStateFlow()
+    private val _defaultIncognito = MutableStateFlow(prefs.defaultIncognito)
+    val defaultIncognito = _defaultIncognito.asStateFlow()
+    private val _companionPane = MutableStateFlow<CompanionPane>(CompanionPane.None)
+    val companionPane = _companionPane.asStateFlow()
+    private val _activeSettingsCategory = MutableStateFlow(SettingsCategory.AI_ENGINE)
+    val activeSettingsCategory = _activeSettingsCategory.asStateFlow()
+    private val settingsNavigation = Channel<Unit>(Channel.CONFLATED)
+    val settingsRequests = settingsNavigation.receiveAsFlow()
+    private val _botError = MutableStateFlow<String?>(null)
+    val botError = _botError.asStateFlow()
+    private val drafts = mutableStateMapOf<Pair<String, String>, String>()
+    private var botRefreshJob: Job? = null
+    private var historyJob: Job? = null
+    private var chatRequestJob: Job? = null
+    val tasksForSelectedBot = combine(agent.map { it.tasks }.distinctUntilChanged(), selectedBotId) { tasks, id ->
+        tasks.filter { it.botId == id }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    fun getDraft(botId: String = selectedBotId.value, taskId: String? = agent.value.activeTaskId): String =
+        drafts[botId to (taskId ?: "new")].orEmpty()
+
+    fun setDraft(text: String, botId: String = selectedBotId.value, taskId: String? = agent.value.activeTaskId) {
+        val key = botId to (taskId ?: "new")
+        if (text.isEmpty()) drafts.remove(key) else drafts[key] = text
+    }
+
+    fun setBotSidebarExpanded(expanded: Boolean) {
+        prefs.botSidebarExpanded = expanded
+        _botSidebarExpanded.value = expanded
+    }
+
+    fun setDefaultIncognito(enabled: Boolean) {
+        prefs.defaultIncognito = enabled
+        _defaultIncognito.value = enabled
+        _agent.update { if (it.activeTaskId == null && !it.isStreaming) it.copy(incognito = enabled) else it }
+    }
+
+    fun navigateToSettings(category: SettingsCategory) {
+        _activeSettingsCategory.value = category
+        settingsNavigation.trySend(Unit)
+    }
+
+    fun openCompanionPane(pane: CompanionPane) {
+        _companionPane.value = pane
+        if (pane == CompanionPane.Workspace) {
+            markWorkspaceSeen()
+            closeWorkspaceFile()
+            loadWorkspaceFiles()
+            refreshWorkspaceApks()
+        }
+    }
+
+    fun closeCompanionPane() = openCompanionPane(CompanionPane.None)
+
+    private val seenPaths = MutableStateFlow(prefs.seenWorkspacePaths)
+
+    fun markWorkspaceSeen() {
+        val paths = workspacePaths(agent.value.workspaceListing, workspaceApks.value.apks)
+        val seen = seenPaths.value + paths
+        if (seen != seenPaths.value) {
+            prefs.seenWorkspacePaths = seen
+            seenPaths.value = seen
+        }
+    }
+
+    fun markDeviceActionHandled(key: String) {
+        val handled = agent.value.handledActions + key
+        prefs.handledDeviceActions = handled
+        _agent.update { it.copy(handledActions = handled) }
+    }
+
+    fun isDeviceActionHandled(key: String) = key in agent.value.handledActions
 
     private val _setup = MutableStateFlow(SetupUiState())
     val setup: StateFlow<SetupUiState> = _setup.asStateFlow()
@@ -343,8 +447,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 withContext(Dispatchers.IO) { api.status() }
             }.onSuccess { status ->
+                if (!_dashboard.value.daemonReachable) {
+                    refreshBots()
+                    refreshTasks()
+                }
                 _dashboard.update { cur ->
                     cur.copy(
+                        statusChecked = true,
+                        runningTasks = status.runningTasks,
+                        noModelInstalled = !status.llamaServer.healthy && status.models.isNotEmpty() &&
+                            status.models.none { it.installed },
                         daemonReachable = true,
                         daemonVersion = status.daemonVersion,
                         llama = status.llamaServer,
@@ -371,6 +483,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 _dashboard.update {
                     it.copy(
                         remoteInfo = null,
+                        statusChecked = true,
+                        runningTasks = 0,
                         daemonReachable = false,
                         llama = LlamaServerStatus(),
                         allowExternalApps = false,
@@ -501,12 +615,63 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Agent & Real-Time SSE Streaming ---
 
-    fun refreshTasks() {
+    fun refreshBots() {
+        botRefreshJob?.cancel()
+        botRefreshJob = viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { api.listBots() }
+                _bots.value = list
+                if (list.none { it.id == selectedBotId.value }) selectBot("astra")
+                _toolProfiles.value = withContext(Dispatchers.IO) { api.listToolProfiles() }
+                _botError.value = null
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _botError.value = e.message
+            }
+        }
+    }
+
+    private fun changeBot(request: () -> Unit) {
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.listTasks() } }
-                .onSuccess { list ->
-                    _agent.update { it.copy(tasks = list) }
-                }
+            try {
+                withContext(Dispatchers.IO) { request() }
+                refreshBots()
+                refreshTasks()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _botError.value = e.message
+            }
+        }
+    }
+
+    fun createBot(req: BotCreateRequest) = changeBot { api.createBot(req) }
+    fun updateBot(id: String, req: BotUpdateRequest) = changeBot { api.updateBot(id, req) }
+    fun deleteBot(id: String, chats: String = "keep") = changeBot { check(api.deleteBot(id, chats)) }
+    fun resetBot(id: String) = changeBot { api.resetBot(id) }
+
+    fun selectBot(botId: String) {
+        if (botId == selectedBotId.value || bots.value.none { it.id == botId }) return
+        prefs.selectedBotId = botId
+        _selectedBotId.value = botId
+        startNewTask()
+        _agent.update { it.copy(tasks = emptyList()) }
+        loadHistory(openLatest = true)
+    }
+
+    fun refreshTasks() = loadHistory(openLatest = false)
+
+    private fun loadHistory(openLatest: Boolean) {
+        historyJob?.cancel()
+        val id = selectedBotId.value
+        historyJob = viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { api.listTasks(botId = id) }.filter { it.botId == id }
+                _agent.update { it.copy(tasks = list) }
+                if (openLatest) list.maxByOrNull { it.updatedAt }?.let { selectTask(it.id) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (openLatest) _agent.update { it.copy(error = e.message) }
+            }
         }
     }
 
@@ -518,11 +683,9 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun deleteMemory(id: String) = withContext(Dispatchers.IO) { api.deleteMemory(id) }
 
-    fun handleAction(id: String) {
-        _agent.update { it.copy(handledActions = it.handledActions + id) }
-    }
-
-    fun startNewTask(incognito: Boolean = false) {
+    fun startNewTask(incognito: Boolean = defaultIncognito.value) {
+        historyJob?.cancel()
+        chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
         _agent.update {
@@ -540,12 +703,17 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectTask(taskId: String) {
+        chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
-        viewModelScope.launch {
+        chatRequestJob = viewModelScope.launch {
             _agent.update { it.copy(error = null) }
             runCatching { withContext(Dispatchers.IO) { api.getTask(taskId) } }
                 .onSuccess { detail ->
+                    if (detail.botId != selectedBotId.value) {
+                        _agent.update { it.copy(error = "This chat belongs to another bot.") }
+                        return@launch
+                    }
                     val rebuilt = buildTimelineFromDetail(detail)
                     val maxSeq = detail.events.maxOfOrNull { it.seq } ?: 0
                     val stillRunning = detail.status == "running"
@@ -565,6 +733,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         attachTaskStream(detail.id, afterSeq = maxSeq)
                     }
                 }.onFailure { err ->
+                    ensureActive()
                     _agent.update { it.copy(error = "Failed to load task: ${err.message}") }
                 }
         }
@@ -574,8 +743,12 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         val text = input.trim()
         if (text.isEmpty() || _agent.value.isStreaming) return
 
+        historyJob?.cancel()
+        chatRequestJob?.cancel()
+        val botId = selectedBotId.value
         val incognito = _agent.value.incognito
         val existingTaskId = _agent.value.activeTaskId
+        setDraft("")
         val userBubble = TimelineItem.UserBubble(itemId = "user_${UUID.randomUUID()}", text = text)
         _agent.update {
             it.copy(
@@ -586,16 +759,21 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-        viewModelScope.launch {
+        chatRequestJob = viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
                     if (existingTaskId == null) {
-                        api.createTask(prompt = text, incognito = incognito)
+                        api.createTask(prompt = text, incognito = incognito, botId = botId)
                     } else {
                         api.sendTaskMessage(id = existingTaskId, content = text)
                     }
                 }
             }.onSuccess { created ->
+                // Keep text entered while POST /tasks was in flight with the new conversation.
+                if (existingTaskId == null) {
+                    setDraft(getDraft(), botId, created.taskId)
+                    setDraft("")
+                }
                 val afterSeq = if (existingTaskId == null) 0 else _agent.value.lastSeq
                 _agent.update {
                     it.copy(
@@ -608,6 +786,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 refreshTasks()
                 attachTaskStream(created.taskId, afterSeq = afterSeq)
             }.onFailure { err ->
+                ensureActive()
                 _agent.update {
                     it.copy(
                         isStreaming = false,
@@ -729,6 +908,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _workspaceApks = MutableStateFlow(WorkspaceApksState())
     val workspaceApks = _workspaceApks.asStateFlow()
+    val unseenWorkspaceCount = combine(
+        agent.map { it.workspaceListing }.distinctUntilChanged(),
+        workspaceApks.map { it.apks }.distinctUntilChanged(),
+        seenPaths,
+    ) { listing, builds, seen ->
+        workspacePaths(listing, builds).count { it !in seen }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
     private var apkListJob: Job? = null
 
     fun refreshWorkspaceApks() {
@@ -1484,6 +1671,11 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
+internal fun workspacePaths(listing: WorkspaceListing?, apks: List<WorkspaceApk>): Set<String> = buildSet {
+    listing?.entries?.filterNot { it.isDir }?.forEach { add(it.relPath) }
+    apks.forEach { add(it.path) }
+}
+
 internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
     val items = mutableListOf<TimelineItem>()
     // Call IDs can repeat across completions. Match each occurrence in message order.
@@ -1496,13 +1688,24 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
                 cards[ev.seq] = TimelineItem.ToolCallCard(
                     itemId = "tool_${ev.callId}_${ev.seq}",
                     callId = ev.callId,
+                    turn = ev.turn,
                     name = ev.name,
                     argumentsJson = ev.argumentsJson,
                     inProgress = detail.status == "running" && ev.turn == detail.currentTurn,
                 )
             }
             is AstraTaskEvent.ToolResult -> {
-                val seq = calls[ev.turn to ev.callId]?.lastOrNull() ?: continue
+                val queue = calls.getOrPut(ev.turn to ev.callId) { ArrayDeque() }
+                val seq = queue.lastOrNull() ?: ev.seq.also {
+                    queue.addLast(it)
+                    cards[it] = TimelineItem.ToolCallCard(
+                        itemId = "tool_res_${ev.callId}_${ev.seq}",
+                        callId = ev.callId,
+                        name = ev.name,
+                        argumentsJson = "{}",
+                        turn = ev.turn,
+                    )
+                }
                 cards[seq] = cards.getValue(seq).copy(
                     resultJson = ev.resultJson,
                     ok = ev.ok,
@@ -1545,6 +1748,7 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
                             ?: TimelineItem.ToolCallCard(
                                 itemId = "tool_msg_${msg.id}",
                                 callId = cid,
+                                turn = msg.turn,
                                 name = msg.name ?: "tool",
                                 argumentsJson = "{}",
                                 resultJson = msg.content,
@@ -1734,6 +1938,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
                 TimelineItem.ToolCallCard(
                     itemId = "tool_${event.callId}_${event.seq}",
                     callId = event.callId,
+                    turn = event.turn,
                     name = event.name,
                     argumentsJson = event.argumentsJson,
                     inProgress = true,
@@ -1745,7 +1950,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
 
         is AstraTaskEvent.ToolResult -> {
             val idx =
-                list.indexOfLast { it is TimelineItem.ToolCallCard && it.callId == event.callId }
+                list.indexOfLast { it is TimelineItem.ToolCallCard && it.callId == event.callId && it.turn == event.turn }
             if (idx >= 0) {
                 val existing = list[idx] as TimelineItem.ToolCallCard
                 list[idx] =
@@ -1760,6 +1965,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
                     TimelineItem.ToolCallCard(
                         itemId = "tool_res_${event.callId}_${event.seq}",
                         callId = event.callId,
+                        turn = event.turn,
                         name = event.name,
                         argumentsJson = "{}",
                         resultJson = event.resultJson,

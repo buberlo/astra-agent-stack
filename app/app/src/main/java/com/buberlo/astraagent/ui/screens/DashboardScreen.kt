@@ -68,15 +68,14 @@ import java.text.DateFormat
 import java.util.Date
 import com.buberlo.astraagent.ui.modelDisplayLabel
 import com.buberlo.astraagent.ui.theme.AstraPalette
+import com.buberlo.astraagent.ui.SettingsCategory
+import com.buberlo.astraagent.ui.RamPressureLevel
+import com.buberlo.astraagent.ui.ramPressureLevel
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
 @Composable
-fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
-    val state by vm.dashboard.collectAsState()
+internal fun rememberProtectionChecklist(allowExternalApps: Boolean): BackgroundSurvivalChecklist {
     val context = LocalContext.current
-    val wifiHeld by AstraForegroundService.wifiLockHeld.collectAsState()
-    val restarts by AstraForegroundService.watchdogRestartCount.collectAsState()
-    val recovered by AstraForegroundService.watchdogLastRecoveryMs.collectAsState()
     fun isBatteryUnrestricted() =
         context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == true
     fun areNotificationsAllowed() =
@@ -88,13 +87,25 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
         granted = context.hasFullScreenIntentAccess()
         battery = isBatteryUnrestricted()
         notifications = areNotificationsAllowed()
-        vm.refreshStatus()
     }
-    val checklist = BackgroundSurvivalChecklist(battery, notifications, granted, state.allowExternalApps)
+    return BackgroundSurvivalChecklist(battery, notifications, granted, allowExternalApps)
+}
 
+@Composable
+fun DashboardScreen(
+    vm: AstraViewModel,
+    status: AstraHealthState,
+    checklist: BackgroundSurvivalChecklist,
+    openSetup: () -> Unit,
+) {
+    val state by vm.dashboard.collectAsState()
+    val context = LocalContext.current
+    val wifiHeld by AstraForegroundService.wifiLockHeld.collectAsState()
+    val restarts by AstraForegroundService.watchdogRestartCount.collectAsState()
+    val recovered by AstraForegroundService.watchdogLastRecoveryMs.collectAsState()
     val llama = state.llama
     val online = state.daemonReachable
-    val status = state.engineStatus
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshStatus() }
     var confirmStop by remember { mutableStateOf(false) }
     if (confirmStop) {
         AlertDialog(
@@ -121,8 +132,8 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
                 val model = modelDisplayLabel(llama.model.orEmpty().ifBlank { vm.prefs.defaultModelPath })
                 Text(model, color = AstraPalette.Secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 when {
-                    !online -> Button(onClick = openSetup, modifier = Modifier.fillMaxWidth()) { Text("Open Setup") }
-                    status == EngineStatus.STANDBY -> Button(onClick = vm::startServer, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
+                    !online || state.noModelInstalled -> Button(onClick = openSetup, modifier = Modifier.fillMaxWidth()) { Text("Open Setup") }
+                    state.engineStatus == EngineStatus.STANDBY -> Button(onClick = vm::startServer, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
                         Text("Start AI Engine")
                     }
                     else -> Row(verticalAlignment = Alignment.CenterVertically) {
@@ -156,7 +167,14 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
             MetricBox("Speed", llama.tokPerSec?.let { "%.1f tok/s".format(it) } ?: "—", Modifier.weight(1f),
                 subtitle = llama.promptTokPerSec?.let { "Prompt %.1f tok/s".format(it) } ?: "Prompt —")
             MetricBox("Memory", if (total > 0) "%.1f / %.1f GB".format(used / 1024.0, total / 1024.0) else "—",
-                Modifier.weight(1f), progress = if (total > 0) (used.toFloat() / total).coerceIn(0f, 1f) else 0f)
+                Modifier.weight(1f),
+                progress = if (total > 0) (used.toFloat() / total).coerceIn(0f, 1f) else null,
+                progressColor = when (ramPressureLevel(used * 1048576L, total * 1048576L, llama.healthy)) {
+                    RamPressureLevel.Calm -> AstraPalette.Accent
+                    RamPressureLevel.Amber -> AstraPalette.Amber
+                    RamPressureLevel.Crimson -> AstraPalette.Crimson
+                },
+            )
         }
         Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             val thermal = system.thermal
@@ -249,6 +267,9 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
 
                 TextButton(onClick = { confirmStop = true }, enabled = online && !state.busy) { Text("Stop all") }
                 SurvivalChecklist(checklist, openSetup)
+                TextButton(onClick = { vm.navigateToSettings(SettingsCategory.POWER_24_7) }) {
+                    Text("Manage background settings")
+                }
             }
         }
         AstraCard {
@@ -367,6 +388,7 @@ private fun MetricBox(
     subtitle: String? = null,
     valueColor: Color = AstraPalette.Primary,
     progress: Float? = null,
+    progressColor: Color = AstraPalette.Accent,
 ) {
     Surface(modifier.fillMaxHeight(), color = AstraPalette.SurfaceVariant, shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -377,7 +399,7 @@ private fun MetricBox(
                 LinearProgressIndicator(
                     progress = { it },
                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height(4.dp),
-                    color = if (it > 0.85f) AstraPalette.Crimson else AstraPalette.Cyan,
+                    color = progressColor,
                     trackColor = AstraPalette.Background,
                 )
             }

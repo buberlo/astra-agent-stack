@@ -31,12 +31,7 @@ import com.buberlo.astraagent.ui.hasLiveServer
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.DashboardUiState
 
-internal enum class EngineStatus(val label: String, val color: Color) {
-    OFFLINE("Offline", AstraPalette.Crimson),
-    STANDBY("Standby", AstraPalette.Amber),
-    RUNNING("Running", AstraPalette.Amber),
-    READY("Ready", AstraPalette.Emerald),
-}
+internal enum class EngineStatus { OFFLINE, STANDBY, RUNNING, READY }
 
 internal val DashboardUiState.engineStatus: EngineStatus
     get() = when {
@@ -45,6 +40,32 @@ internal val DashboardUiState.engineStatus: EngineStatus
         llama.hasLiveServer || llama.status == "loading" || llama.status == "starting" -> EngineStatus.RUNNING
         else -> EngineStatus.STANDBY
     }
+
+enum class AstraHealthLevel { Ready, Working, NeedsAttention, Offline }
+
+data class AstraHealthState(val level: AstraHealthLevel?, val label: String, val color: Color)
+
+fun deriveAstraHealthState(
+    state: DashboardUiState,
+    protectionUnmet: Boolean = false,
+    streaming: Boolean = false,
+): AstraHealthState {
+    val engine = state.engineStatus
+    val failed = state.llama.status in setOf("error", "failed")
+    return when {
+        !state.statusChecked && !state.daemonReachable -> AstraHealthState(null, "Checking…", AstraPalette.Muted)
+        engine == EngineStatus.OFFLINE || failed ->
+            AstraHealthState(AstraHealthLevel.Offline, "Offline", if (failed) AstraPalette.Crimson else AstraPalette.Muted)
+        engine == EngineStatus.STANDBY && !state.noModelInstalled ->
+            AstraHealthState(AstraHealthLevel.Offline, "Offline", AstraPalette.Muted)
+        engine == EngineStatus.RUNNING || streaming || state.runningTasks > 0 ||
+            state.llama.isProcessing || state.benchmarkRunning ->
+            AstraHealthState(AstraHealthLevel.Working, "Working", AstraPalette.Accent)
+        protectionUnmet || state.noModelInstalled ->
+            AstraHealthState(AstraHealthLevel.NeedsAttention, "Needs attention", AstraPalette.Amber)
+        else -> AstraHealthState(AstraHealthLevel.Ready, "Ready", AstraPalette.Emerald)
+    }
+}
 
 internal val LocalWideLayout = compositionLocalOf { false }
 
@@ -88,14 +109,19 @@ internal fun AstraCard(modifier: Modifier = Modifier, border: BorderStroke? = nu
 
 @Composable
 internal fun StatusPill(text: String, color: Color) {
-    Surface(color = color.copy(alpha = 0.1f), shape = MaterialTheme.shapes.large) {
+    Surface(
+        modifier = Modifier.height(26.dp),
+        color = color.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, color.copy(alpha = 0.25f)),
+        shape = CircleShape,
+    ) {
         Row(
-            Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+            Modifier.padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Box(Modifier.size(6.dp).background(color, CircleShape))
-            Text(text, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Default, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(text, style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Default, color = color, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -118,7 +144,7 @@ internal fun CollapsibleSection(
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
 ) {
-    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
+    var expanded by rememberSaveable(initiallyExpanded) { mutableStateOf(initiallyExpanded) }
     Column(modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand") {

@@ -167,6 +167,7 @@ data class TaskSummary(
     val createdAt: Double,
     val updatedAt: Double,
     val preview: String,
+    val botId: String = "astra",
 )
 
 data class JobSummary(
@@ -206,10 +207,11 @@ data class Memory(
 
 data class MemoryPage(val items: List<Memory>, val total: Int)
 
-internal fun taskPayload(prompt: String, title: String? = null, incognito: Boolean = false) =
+internal fun taskPayload(prompt: String, title: String? = null, incognito: Boolean = false, botId: String? = null) =
     JSONObject().apply {
         put("prompt", prompt)
         put("incognito", incognito)
+        botId?.let { put("bot_id", it) }
         if (!title.isNullOrBlank()) put("title", title)
     }
 
@@ -225,6 +227,7 @@ data class TaskDetail(
     val events: List<AstraTaskEvent>,
     val metrics: TaskMetrics?,
     val incognito: Boolean = false,
+    val botId: String = "astra",
 )
 
 data class CreatedTask(
@@ -640,6 +643,7 @@ object AstraJsonParser {
                         currentTurn = obj.optInt("current_turn", 1),
                         createdAt = obj.optDouble("created_at", 0.0),
                         updatedAt = obj.optDouble("updated_at", 0.0),
+                        botId = obj.optNullableString("bot_id") ?: "astra",
                         preview = obj.optString("preview", ""),
                     ),
                 )
@@ -688,6 +692,7 @@ object AstraJsonParser {
             currentTurn = obj.optInt("current_turn", 1),
             result = obj.optNullableString("result"),
             error = obj.optNullableString("error"),
+            botId = obj.optNullableString("bot_id") ?: "astra",
             incognito = obj.optBoolean("incognito", false),
             messages = messages,
             events = events,
@@ -931,7 +936,7 @@ class AstraApi(private val prefs: AstraPreferences) {
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val msg = runCatching { JSONObject(raw).optString("error", raw) }.getOrDefault(raw)
-                error("HTTP ${resp.code}: ${msg.ifBlank { resp.message }}")
+                throw HttpError(resp.code, msg.ifBlank { resp.message })
             }
             return if (raw.isBlank()) JSONObject() else JSONObject(raw)
         }
@@ -1122,8 +1127,58 @@ class AstraApi(private val prefs: AstraPreferences) {
         return AstraJsonParser.parseJobSummaryList(json.optJSONArray("jobs") ?: JSONArray())
     }
 
-    fun listTasks(limit: Int = 50): List<TaskSummary> {
-        val json = executeJson(baseRequest("/api/tasks", mapOf("limit" to limit.toString())).get().build())
+    private class HttpError(val code: Int, message: String) : IllegalStateException("HTTP $code: $message")
+
+    private fun <T> withLegacyFallback(fallback: () -> T, request: () -> T): T =
+        try {
+            request()
+        } catch (error: HttpError) {
+            if (error.code != 404 && error.code != 501) throw error
+            fallback()
+        }
+
+    fun listBots(): List<Bot> = withLegacyFallback({ listOf(defaultBotAstra()) }) {
+        val bots = executeJson(baseRequest("/api/bots").build()).getJSONArray("bots")
+        List(bots.length()) { bots.getJSONObject(it).parseBot() }
+    }
+
+    fun listToolProfiles(): List<ToolProfileInfo> = withLegacyFallback(::defaultToolProfiles) {
+        val json = executeJson(baseRequest("/api/bots/tool-profiles").build())
+        val profiles = json.optJSONArray("profiles") ?: json.getJSONArray("tool_profiles")
+        List(profiles.length()) { profiles.getJSONObject(it).parseToolProfileInfo() }
+    }
+
+    private fun botPath(id: String): String {
+        require(id.matches(Regex("[A-Za-z0-9_-]+")))
+        return "/api/bots/$id"
+    }
+
+    private fun executeBot(request: Request): Bot {
+        val json = executeJson(request)
+        return (json.optJSONObject("bot") ?: json).parseBot()
+    }
+
+    fun createBot(req: BotCreateRequest): Bot =
+        executeBot(baseRequest("/api/bots").post(req.toJson().toString().toRequestBody(jsonType)).build())
+
+    fun updateBot(id: String, req: BotUpdateRequest): Bot =
+        executeBot(baseRequest(botPath(id)).patch(req.toJson().toString().toRequestBody(jsonType)).build())
+
+    fun deleteBot(id: String, chats: String = "keep"): Boolean {
+        require(chats == "keep" || chats == "move_to_astra")
+        val json = executeJson(baseRequest(botPath(id), mapOf("chats" to chats)).delete().build())
+        return json.optBoolean("ok", json.optBoolean("deleted", true))
+    }
+
+    fun resetBot(id: String): Bot =
+        executeBot(baseRequest("${botPath(id)}/reset").post("{}".toRequestBody(jsonType)).build())
+
+    fun listTasks(limit: Int): List<TaskSummary> = listTasks(botId = null, limit = limit)
+
+    fun listTasks(botId: String? = null, limit: Int = 50): List<TaskSummary> {
+        val query = mutableMapOf("limit" to limit.toString())
+        if (botId != null) query["bot_id"] = botId
+        val json = executeJson(baseRequest("/api/tasks", query).get().build())
         val arr = json.optJSONArray("tasks") ?: JSONArray()
         return AstraJsonParser.parseTaskSummaryList(arr)
     }
@@ -1149,8 +1204,8 @@ class AstraApi(private val prefs: AstraPreferences) {
         check(executeJson(baseRequest("/api/memory/$id").delete().build()).getBoolean("deleted"))
     }
 
-    fun createTask(prompt: String, title: String? = null, incognito: Boolean = false): CreatedTask {
-        val payload = taskPayload(prompt, title, incognito)
+    fun createTask(prompt: String, title: String? = null, incognito: Boolean = false, botId: String? = null): CreatedTask {
+        val payload = taskPayload(prompt, title, incognito, botId)
         val json =
             executeJson(
                 baseRequest("/api/tasks")

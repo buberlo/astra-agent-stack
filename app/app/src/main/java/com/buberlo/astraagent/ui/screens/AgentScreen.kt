@@ -10,6 +10,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.ui.platform.LocalContext
 import com.buberlo.astraagent.data.DeviceActionProposal
+import com.buberlo.astraagent.data.verb
+import com.buberlo.astraagent.ui.CompanionPane
+import com.buberlo.astraagent.ui.StarterPrompt
+import com.buberlo.astraagent.ui.theme.BotAccentPalette
 import com.buberlo.astraagent.data.DeviceActionType
 import com.buberlo.astraagent.ui.runDeviceAction
 import androidx.compose.animation.AnimatedVisibility
@@ -103,17 +107,26 @@ import com.buberlo.astraagent.voice.appendTranscript
 fun AgentScreen(vm: AstraViewModel) {
     val state by vm.agent.collectAsState()
     val apks by vm.workspaceApks.collectAsState()
+    val unseen by vm.unseenWorkspaceCount.collectAsState()
+    val pane by vm.companionPane.collectAsState()
+    val botId by vm.selectedBotId.collectAsState()
+    val tasks by vm.tasksForSelectedBot.collectAsState()
+    val bots by vm.bots.collectAsState()
+    val selectedBot = bots.firstOrNull { it.id == botId }
     val dashboard by vm.dashboard.collectAsState()
     LaunchedEffect(dashboard.daemonReachable, state.isStreaming) {
         if (dashboard.daemonReachable && !state.isStreaming) vm.loadWorkspaceFiles(state.workspaceListing?.path ?: ".")
     }
-    var prompt by rememberSaveable { mutableStateOf("") }
+    val prompt = vm.getDraft(botId, state.activeTaskId)
     val voice by vm.voiceState.collectAsState()
     LaunchedEffect(vm) {
-        vm.voiceTranscripts.collect { prompt = appendTranscript(prompt, it) }
+        vm.voiceTranscripts.collect { vm.setDraft(appendTranscript(vm.getDraft(), it)) }
     }
     var showTasksSheet by remember { mutableStateOf(false) }
-    var showWorkspaceSheet by remember { mutableStateOf(false) }
+    val showWorkspaceSheet = pane == CompanionPane.Workspace
+    LaunchedEffect(showWorkspaceSheet, state.workspaceListing, apks.apks) {
+        if (showWorkspaceSheet) vm.markWorkspaceSeen()
+    }
     val listState = rememberLazyListState()
 
     LaunchedEffect(state.timeline.size, state.isStreaming) {
@@ -135,14 +148,16 @@ fun AgentScreen(vm: AstraViewModel) {
             Box(Modifier.weight(1f)) {
                 Surface(
                     onClick = {
+                        vm.refreshBots()
                         vm.refreshTasks()
                         showTasksSheet = true
                     },
-                    color = AstraPalette.SurfaceVariant,
+                    color = AstraPalette.SurfaceElevated,
                     shape = CircleShape,
                 ) {
                     Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(state.activeTaskTitle, Modifier.weight(1f, fill = false),
+                        Text(if (bots.size > 1) "${selectedBot?.name ?: botId} · ${state.activeTaskTitle}" else state.activeTaskTitle,
+                            Modifier.weight(1f, fill = false),
                             style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Icon(Icons.Default.ExpandMore, "Task History", Modifier.size(18.dp))
                     }
@@ -173,18 +188,14 @@ fun AgentScreen(vm: AstraViewModel) {
                 )
             }
             IconButton(onClick = {
-                vm.startNewTask(state.incognito)
-                prompt = ""
+                vm.startNewTask()
             }) { Icon(Icons.Default.Add, "New chat") }
             IconButton(onClick = {
-                vm.closeWorkspaceFile()
-                vm.loadWorkspaceFiles()
-                vm.refreshWorkspaceApks()
-                showWorkspaceSheet = true
+                vm.openCompanionPane(CompanionPane.Workspace)
             }) {
                 Box {
                     Icon(Icons.Default.FolderOpen, "Workspace")
-                    if (!state.workspaceListing?.entries.isNullOrEmpty() || apks.featured != null) {
+                    if (unseen > 0) {
                         Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(AstraPalette.Cyan, CircleShape))
                     }
                 }
@@ -213,19 +224,22 @@ fun AgentScreen(vm: AstraViewModel) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
             ) {
-                Text("What can I help you build?", style = MaterialTheme.typography.headlineSmall)
-                Text("Runs privately on this device.", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
+                Text(if (botId == "astra") "What can I help you build?" else selectedBot?.name.orEmpty(),
+                    style = MaterialTheme.typography.displaySmall)
+                Text(selectedBot?.description?.takeIf { it.isNotBlank() } ?: "Runs privately on this device.", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
                 Spacer(Modifier.height(12.dp))
-                starterPrompts.chunked(columns).forEach { prompts ->
+                val suggestions = selectedBot?.starterPrompts.orEmpty().map { StarterPrompt(it, it) }
+                    .ifEmpty { if (botId == "astra") starterPrompts else emptyList() }
+                suggestions.chunked(columns).forEach { prompts ->
                     Row(Modifier.widthIn(max = if (columns == 2) 640.dp else 360.dp).fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         prompts.forEach { starter ->
                             Surface(
-                                onClick = { vm.sendAgentPrompt(starter.prompt) },
+                                onClick = { vm.setDraft(starter.prompt) },
                                 enabled = !state.isStreaming,
                                 modifier = Modifier.weight(1f),
                                 shape = MaterialTheme.shapes.large,
-                                color = AstraPalette.SurfaceVariant,
+                                color = AstraPalette.SurfaceElevated,
                             ) {
                                 Text(starter.label, Modifier.padding(14.dp), style = MaterialTheme.typography.bodyMedium)
                             }
@@ -242,12 +256,32 @@ fun AgentScreen(vm: AstraViewModel) {
                 item { Spacer(Modifier.height(4.dp)) }
                 items(state.timeline, key = { it.itemId }) { item ->
                     when (item) {
-                        is TimelineItem.Confirmation -> if (item.proposal.id !in state.handledActions) {
-                            ConfirmationCard(item.proposal) { vm.handleAction(item.proposal.id) }
+                        is TimelineItem.Confirmation -> {
+                            val key = "${state.activeTaskId}:${item.proposal.id}"
+                            if (key !in state.handledActions) {
+                                ConfirmationCard(item.proposal) { vm.markDeviceActionHandled(key) }
+                            }
                         }
                         is TimelineItem.UserBubble -> UserBubbleView(item)
                         is TimelineItem.AssistantBubble -> AssistantBubbleView(item)
-                        is TimelineItem.ToolCallCard -> ToolCallCardView(item, vm)
+                        is TimelineItem.ToolCallCard -> {
+                            ToolCallCardView(item, vm)
+                            item.builtApkPath?.let { path ->
+                                val apk = apks.apks.firstOrNull { it.path == path }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(apk?.let { "${it.name} · ${formatByteSize(it.sizeBytes)}" } ?: "File unavailable",
+                                        Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                    if (apk != null) TextButton(
+                                        onClick = { vm.installWorkspaceApk(apk) },
+                                        enabled = apks.downloading == null,
+                                    ) { Text("Install") }
+                                    TextButton(onClick = { vm.openCompanionPane(CompanionPane.Workspace) }) {
+                                        Text("Workspace")
+                                    }
+                                }
+                                apks.installError?.let { Text(it, color = AstraPalette.Crimson) }
+                            }
+                        }
                         is TimelineItem.StepChip -> StepChipView(item)
                         is TimelineItem.ErrorCard -> ErrorCardView(item)
                     }
@@ -256,37 +290,23 @@ fun AgentScreen(vm: AstraViewModel) {
             }
         }
 
-        // Reserve room for the composer when the keyboard reduces the available height.
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val reserve = when (voice) {
-                is VoiceInputState.Recording, is VoiceInputState.Error -> 152.dp
-                VoiceInputState.Transcribing -> 120.dp
-                else -> 96.dp
-            }
-            val bannerHeight = (maxHeight - reserve).coerceIn(0.dp, 240.dp)
-            if (bannerHeight >= 48.dp) {
-                Box(Modifier.heightIn(max = bannerHeight).verticalScroll(rememberScrollState())) {
-                    BuiltApksCard(vm)
-                }
-            }
-        }
         VoiceStatus(vm, voice)
         if (voice !is VoiceInputState.Recording) Surface(
-            color = AstraPalette.SurfaceVariant,
+            color = AstraPalette.SurfaceElevated,
             shape = RoundedCornerShape(28.dp),
             modifier = Modifier.fillMaxWidth().padding(12.dp),
         ) {
             Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 TextField(
                     value = prompt,
-                    onValueChange = { prompt = it },
+                    onValueChange = { vm.setDraft(it, botId, state.activeTaskId) },
                     modifier = Modifier.weight(1f),
                     placeholder = {
                         Text(
                             if (state.incognito) {
                                 "Memory paused · Chat history saved"
                             } else if (state.activeTaskId == null) {
-                                "Ask Astra to build or run something…"
+                                "Ask ${selectedBot?.name ?: "Astra"} to build or run something…"
                             } else {
                                 "Send follow-up reply…"
                             },
@@ -299,8 +319,8 @@ fun AgentScreen(vm: AstraViewModel) {
                         TextFieldDefaults.colors(
                             focusedIndicatorColor = Color.Transparent,
                             unfocusedIndicatorColor = Color.Transparent,
-                            focusedContainerColor = AstraPalette.SurfaceVariant,
-                            unfocusedContainerColor = AstraPalette.SurfaceVariant,
+                            focusedContainerColor = AstraPalette.SurfaceElevated,
+                            unfocusedContainerColor = AstraPalette.SurfaceElevated,
                         ),
                 )
                 VoiceMic(vm, voice)
@@ -310,7 +330,6 @@ fun AgentScreen(vm: AstraViewModel) {
                             vm.cancelActiveTask()
                         } else {
                             vm.sendAgentPrompt(prompt)
-                            prompt = ""
                         }
                     },
                     enabled = if (state.isStreaming) state.activeTaskId != null else prompt.isNotBlank(),
@@ -356,7 +375,6 @@ fun AgentScreen(vm: AstraViewModel) {
                     Button(
                         onClick = {
                             vm.startNewTask()
-                            prompt = ""
                             showTasksSheet = false
                         },
                         shape = RoundedCornerShape(10.dp),
@@ -372,7 +390,20 @@ fun AgentScreen(vm: AstraViewModel) {
                     }
                 }
 
-                if (state.tasks.isEmpty()) {
+                val botError by vm.botError.collectAsState()
+                botError?.let { Text(it, color = AstraPalette.Crimson) }
+                if (bots.size > 1) {
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        bots.forEach { bot ->
+                            FilterChip(
+                                selected = bot.id == botId,
+                                onClick = { vm.selectBot(bot.id) },
+                                label = { Text(bot.name, color = BotAccentPalette.parse(bot.accentColor)) },
+                            )
+                        }
+                    }
+                }
+                if (tasks.isEmpty()) {
                     Text(
                         "No saved tasks yet.",
                         color = AstraPalette.Secondary,
@@ -384,7 +415,7 @@ fun AgentScreen(vm: AstraViewModel) {
                         modifier = Modifier.fillMaxWidth().height(340.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(state.tasks, key = { it.id }) { task ->
+                        items(tasks, key = { it.id }) { task ->
                             val selected = task.id == state.activeTaskId
                             val dotColor =
                                 when (task.status) {
@@ -401,7 +432,7 @@ fun AgentScreen(vm: AstraViewModel) {
                                             vm.selectTask(task.id)
                                             showTasksSheet = false
                                         },
-                                color = if (selected) AstraPalette.Cyan.copy(alpha = 0.08f) else AstraPalette.SurfaceVariant,
+                                color = if (selected) AstraPalette.Cyan.copy(alpha = 0.08f) else AstraPalette.SurfaceElevated,
                                 shape = RoundedCornerShape(12.dp),
                             ) {
                                 Row(
@@ -444,11 +475,11 @@ fun AgentScreen(vm: AstraViewModel) {
     // Workspace Inspector Bottom Sheet
     if (showWorkspaceSheet) {
         ModalBottomSheet(
-            onDismissRequest = { showWorkspaceSheet = false },
+            onDismissRequest = { vm.closeCompanionPane() },
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = AstraPalette.Surface,
         ) {
-            WorkspaceInspectorSheetContent(vm = vm, onClose = { showWorkspaceSheet = false })
+            WorkspaceInspectorSheetContent(vm = vm, onClose = { vm.closeCompanionPane() })
         }
     }
 }
@@ -628,7 +659,7 @@ private fun WorkspaceInspectorSheetContent(
                                             if (entry.isDir) vm.loadWorkspaceFiles(entry.relPath)
                                             else vm.openWorkspaceFile(entry.relPath)
                                         },
-                                color = AstraPalette.SurfaceVariant,
+                                color = AstraPalette.SurfaceElevated,
                                 shape = RoundedCornerShape(10.dp),
                             ) {
                                 Row(
@@ -735,7 +766,7 @@ private fun ToolCallCardView(
     }
 
     Column {
-        Surface(color = AstraPalette.SurfaceVariant, shape = CircleShape, onClick = { expanded = !expanded }) {
+        Surface(color = AstraPalette.SurfaceElevated, shape = CircleShape, onClick = { expanded = !expanded }) {
             Row(
                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -907,7 +938,7 @@ private fun ConfirmationCard(action: DeviceActionProposal, onHandled: () -> Unit
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                 TextButton(onClick = onHandled) { Text("Dismiss") }
-                Button(onClick = { if (context.runDeviceAction(action)) onHandled() }) { Text("Run") }
+                Button(onClick = { if (context.runDeviceAction(action)) onHandled() }) { Text(action.type.verb()) }
             }
         }
     }

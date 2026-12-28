@@ -113,3 +113,11 @@ sealed class DeviceActionProposal(val id: String, val type: DeviceActionType) {
         }.getOrNull()
     }
 }
+
+fun DeviceActionType.verb(): String = when (this) {
+    DeviceActionType.COPY_CLIPBOARD -> "Copy"
+    DeviceActionType.SET_ALARM -> "Set alarm"
+    DeviceActionType.CREATE_CALENDAR_EVENT -> "Add to calendar"
+    DeviceActionType.OPEN_URL -> "Open link"
+    DeviceActionType.SHARE_TEXT -> "Share"
+}
