@@ -14,7 +14,7 @@ import aiohttp
 from yarl import URL
 
 from .config import DaemonConfig
-from .system import battery_status, read_meminfo, read_thermal
+from .system import battery_status, read_meminfo, read_thermal, summarize_zones
 
 # Commands with no implicit config files, subprocess hooks or arbitrary code execution.
 COMMANDS = {
@@ -356,7 +356,8 @@ async def device_status(cfg, llama, verbose: bool = False):
     )
     server = await llama.status() if llama else {}
     if not verbose:
-        cpu = [z["temp_c"] for z in thermal["zones"] if z["type"].lower().startswith("cpu")]
+        summary = summarize_zones(thermal["zones"])
+        cpu = [z["temp_c"] for z in summary["cpu_zones"]]
         total = mem.get("MemTotal")
         available = mem.get("MemAvailable", mem.get("MemFree"))
         try:
@@ -364,9 +365,15 @@ async def device_status(cfg, llama, verbose: bool = False):
         except (AttributeError, OSError):
             load = None
         return {
-            "cpu_max_c": max(cpu, default=thermal.get("cpu_c")),
-            "cpu_avg_c": round(sum(cpu) / len(cpu), 1) if cpu else thermal.get("cpu_c"),
-            "max_c": thermal.get("max_c"),
+            "cpu_max_c": round(max(cpu), 1) if cpu else None,
+            "cpu_avg_c": round(sum(cpu) / len(cpu), 1) if cpu else None,
+            "cpu_max_zone": summary["cpu_max_zone"],
+            "cpu_clusters": {
+                key: {k: v for k, v in cluster.items() if k != "zones"}
+                for key, cluster in summary["cpu_clusters"].items()
+            },
+            "skin_c": summary["skin_c"],
+            "max_c": summary["max_c"],
             "battery": {
                 "percent": battery.get("percentage") if battery.get("percentage") is not None else battery.get("capacity"),
                 "temp_c": battery.get("temperature") if battery.get("temperature") is not None else thermal.get("battery_c"),

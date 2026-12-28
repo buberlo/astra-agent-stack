@@ -26,11 +26,12 @@ async def test_device_status(cfg, monkeypatch):
     llama = AsyncMock()
     llama.status.return_value = {"status": "ready", "slots": [{}]}
     summary = await tools.run_tool("device_status", {}, cfg, llama)
-    assert summary == {
-        "cpu_max_c": 50, "cpu_avg_c": 45, "max_c": 60,
-        "battery": {"percent": 70, "temp_c": 31, "status": "CHARGING"},
-        "ram_used_mb": 6, "ram_total_mb": 8, "load_avg": [1, 2, 3], "llama_status": "ready",
-    }
+    assert {k: summary[k] for k in ("cpu_max_c", "cpu_avg_c", "max_c")} == {
+        "cpu_max_c": 50, "cpu_avg_c": 45, "max_c": 60}
+    assert summary["cpu_max_zone"] == "CPU1"
+    assert summary["battery"] == {"percent": 70, "temp_c": 31, "status": "CHARGING"}
+    assert (summary["ram_used_mb"], summary["ram_total_mb"]) == (6, 8)
+    assert summary["load_avg"] == [1, 2, 3] and summary["llama_status"] == "ready"
     full = await tools.run_tool("device_status", {"verbose": True}, cfg, llama)
     assert full["meminfo"] == full["meminfo_kb"] == mem
     assert full["thermal"] == thermal and full["battery"] == battery
