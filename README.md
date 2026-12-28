@@ -54,6 +54,16 @@ Open **Astra Agent**, grant notifications, and use the dashboard to Start/Stop/R
 
 Daemon API: `http://127.0.0.1:8765/api/health` · `llama-server`: `http://127.0.0.1:8080`
 
+## Build and install Android apps on the tablet
+
+With the daemon and a local model running, you can build Java apps entirely on the tablet. No computer or ADB connection is required.
+
+1. Open **Setup → Stack controls → Install Android SDK**. Keep at least 350 MB free and allow the Termux package installation and Android 35 download to finish. Reinstalling refreshes the platform library and keeps the existing signing key.
+2. In **Agent**, try “Create a Java Android app in `hello` with a launcher activity that shows Hello, Astra. Target Android 35. Use `build_android_apk` to compile and sign it.”
+3. In **Built Android APKs** on Agent or Setup, check the project path and tap **Install**. If Android asks, allow **Install unknown apps** for Astra Agent, return and tap **Install** again. Confirm the installation in Android.
+
+The tool expects `AndroidManifest.xml` with a package name, Java files under `src/`, and optional resources under `res/`. The example produces `~/astra-workspace/hello/dist/hello-debug.apk`. This workflow uses the SDK tools directly and does not resolve Gradle dependencies. Keep `~/astra-debug.jks` to update the same app later. Use this local debug key only for development.
+
 ## APK signing and updates
 
 CI signs the debug and release APKs with a stable key, so `adb install -r` updates the app in place across versions. Check a downloaded APK with `apksigner verify --print-certs app-debug.apk`; the signer certificate SHA-256 must be:

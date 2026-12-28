@@ -15,6 +15,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -120,6 +121,15 @@ data class BenchmarkResult(
     val createdAt: Double,
 )
 
+data class AndroidSdkStatus(
+    val installed: Boolean = false,
+    val androidJar: Boolean = false,
+    val keystore: Boolean = false,
+    val tools: Map<String, Boolean> = emptyMap(),
+)
+
+data class WorkspaceApk(val name: String, val path: String, val sizeBytes: Long, val modifiedAt: Double)
+
 data class DaemonStatus(
     val daemonVersion: String = "",
     val llamaServer: LlamaServerStatus = LlamaServerStatus(),
@@ -129,6 +139,7 @@ data class DaemonStatus(
     val lastBenchmark: BenchmarkResult? = null,
     /** True when ~/.termux/termux.properties enables allow-external-apps (daemon >= 1.6.2). */
     val allowExternalApps: Boolean = false,
+    val androidSdk: AndroidSdkStatus = AndroidSdkStatus(),
 )
 
 data class TaskSummary(
@@ -382,7 +393,15 @@ object AstraJsonParser {
         val models = if (modelsArr != null) parseModelsArray(modelsArr) else emptyList()
         val lastBenchObj = json.optJSONObject("last_benchmark")
 
+        val sdk = json.optJSONObject("android_sdk") ?: JSONObject()
+        val tools = sdk.optJSONObject("tools") ?: JSONObject()
         return DaemonStatus(
+            androidSdk = AndroidSdkStatus(
+                installed = sdk.optBoolean("installed"),
+                androidJar = sdk.optBoolean("android_jar"),
+                keystore = sdk.optBoolean("keystore"),
+                tools = tools.keys().asSequence().associateWith { tools.optBoolean(it) },
+            ),
             daemonVersion = daemonObj?.optString("version", "") ?: "",
             llamaServer =
                 LlamaServerStatus(
@@ -509,6 +528,14 @@ object AstraJsonParser {
             thermalDeltaC = obj.optNullableDouble("thermal_delta_c"),
             createdAt = obj.optDouble("created_at", 0.0),
         )
+    }
+
+    fun parseWorkspaceApks(json: JSONObject): List<WorkspaceApk> {
+        val arr = json.optJSONArray("apks") ?: return emptyList()
+        return List(arr.length()) { index ->
+            val apk = arr.getJSONObject(index)
+            WorkspaceApk(apk.getString("name"), apk.getString("path"), apk.getLong("size_bytes"), apk.getDouble("modified_at"))
+        }
     }
 
     fun parseJobSummaryList(arr: JSONArray): List<JobSummary> =
@@ -811,7 +838,11 @@ class AstraApi(private val prefs: AstraPreferences) {
     }
 
     private fun baseRequest(path: String, query: Map<String, String> = emptyMap()): Request.Builder {
-        val builder = Request.Builder().url(buildUrl(path, query))
+        return authenticatedRequest(buildUrl(path, query))
+    }
+
+    private fun authenticatedRequest(url: String): Request.Builder {
+        val builder = Request.Builder().url(url)
         if (prefs.bearerToken.isNotBlank()) {
             builder.header("Authorization", "Bearer ${prefs.bearerToken}")
         }
@@ -935,6 +966,36 @@ class AstraApi(private val prefs: AstraPreferences) {
     fun startSetupBootstrap(): String {
         val json = executeJson(baseRequest("/api/setup/bootstrap").post("{}".toRequestBody(jsonType)).build())
         return json.getString("job_id")
+    }
+
+    fun installAndroidSdk(force: Boolean = false): String {
+        val body = JSONObject().put("force", force).toString().toRequestBody(jsonType)
+        return executeJson(baseRequest("/api/setup/android-sdk").post(body).build()).getString("job_id")
+    }
+
+    fun listWorkspaceApks(): List<WorkspaceApk> =
+        AstraJsonParser.parseWorkspaceApks(executeJson(baseRequest("/api/workspace/apks").build()))
+
+    fun workspaceDownloadUrl(path: String): String = buildUrl("/api/workspace/download", mapOf("path" to path))
+
+    fun downloadWorkspaceApk(apk: WorkspaceApk, cacheDir: File): File {
+        val dir = File(cacheDir, "apks").apply { mkdirs() }
+        val stale = System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1)
+        dir.listFiles()?.filter { it.name.startsWith("workspace-") && it.lastModified() < stale }?.forEach { it.delete() }
+        val file = File.createTempFile("workspace-", ".apk", dir)
+        try {
+            val request = authenticatedRequest(workspaceDownloadUrl(apk.path)).build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw IOException("Download failed (HTTP ${response.code}).")
+                val body = response.body ?: throw IOException("Empty APK response.")
+                val bytes = file.outputStream().use { body.byteStream().copyTo(it) }
+                if (bytes == 0L || bytes != apk.sizeBytes) throw IOException("APK size changed. Refresh and retry.")
+            }
+            return file
+        } catch (e: Exception) {
+            file.delete()
+            throw e
+        }
     }
 
     fun startLlamaBuild(): String {

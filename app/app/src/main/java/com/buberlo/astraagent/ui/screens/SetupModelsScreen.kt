@@ -69,6 +69,7 @@ import com.buberlo.astraagent.data.openFullScreenIntentSettings
 import com.buberlo.astraagent.ui.SetupActionEmphasis
 import com.buberlo.astraagent.ui.SetupActionState
 import com.buberlo.astraagent.ui.SetupBannerState
+import com.buberlo.astraagent.ui.androidSdkActionState
 import com.buberlo.astraagent.ui.bootstrapActionState
 import com.buberlo.astraagent.ui.externalAppsBannerState
 import com.buberlo.astraagent.ui.fullScreenIntentBannerState
@@ -127,6 +128,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
     LaunchedEffect(Unit) {
         vm.refreshTermuxStatus()
         vm.refreshModels()
+        vm.refreshWorkspaceApks()
     }
 
     fun launchAction(action: TermuxAction) {
@@ -312,6 +314,13 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                         busy = running("install-llama"),
                     ),
                 ) { launchAction(TermuxAction.BUILD_LLAMA) }
+                HorizontalDivider()
+                SetupAction(
+                    title = "Android SDK · On-device APK builder",
+                    state = androidSdkActionState(dash.androidSdkInstalled, running("install-android-sdk")),
+                    blocked = !dash.daemonReachable,
+                    onAction = vm::installAndroidSdk,
+                )
 
                 // Fallback clipboard banner if RUN_COMMAND failed
                 setup.fallbackBanner?.let { banner ->
@@ -379,6 +388,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
             }
         }
 
+        BuiltApksCard(vm)
     }, second = {
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

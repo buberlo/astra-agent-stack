@@ -192,7 +192,7 @@ class JobRunner:
             emit("done", status=status, exit_code=code)
 
     def script_for_kind(self, kind):
-        if kind in ("bootstrap", "install-llama", "download-model"):
+        if kind in ("bootstrap", "install-llama", "install-android-sdk", "download-model"):
             for root in (
                 Path(__file__).resolve().parents[2],
                 self.cfg.astra_home / "repo",

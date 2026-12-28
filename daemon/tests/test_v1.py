@@ -12,7 +12,7 @@ from astra_daemon.tools import run_tool, tool_specs
 
 
 async def test_tools(cfg):
-    assert len(tool_specs()) == 8
+    assert len(tool_specs()) == 9
 
     async def tool(name, **kwargs):
         return await run_tool(name, kwargs, cfg)

@@ -21,6 +21,44 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AstraApiTest {
+    @Test
+    fun androidSdkStatusSupportsOldAndCurrentDaemons() {
+        val absent = AstraJsonParser.parseStatus(JSONObject()).androidSdk
+        assertFalse(absent.installed)
+        assertFalse(absent.androidJar)
+        assertFalse(absent.keystore)
+        assertTrue(absent.tools.isEmpty())
+
+        val status = AstraJsonParser.parseStatus(
+            JSONObject(
+                """{"android_sdk":{"installed":true,"android_jar":true,"keystore":true,
+                    "tools":{"javac":true,"aapt2":true,"d8":true,"apksigner":true,"zipalign":false}}}""",
+            ),
+        ).androidSdk
+        assertTrue(status.installed)
+        assertTrue(status.androidJar)
+        assertTrue(status.keystore)
+        assertEquals(setOf("javac", "aapt2", "d8", "apksigner"), status.tools.filterValues { it }.keys)
+        assertEquals(false, status.tools["zipalign"])
+    }
+
+    @Test
+    fun workspaceApksPreserveOrderPathsSizesAndFractionalTimestamps() {
+        assertTrue(AstraJsonParser.parseWorkspaceApks(JSONObject()).isEmpty())
+        val apks = AstraJsonParser.parseWorkspaceApks(
+            JSONObject(
+                """{"apks":[
+                    {"name":"demo #1.apk","path":"demo/dist/demo #1.apk","size_bytes":3000000000,"modified_at":100.5},
+                    {"name":"old.apk","path":"old.apk","size_bytes":500,"modified_at":90}
+                ]}""",
+            ),
+        )
+        assertEquals(listOf("demo #1.apk", "old.apk"), apks.map { it.name })
+        assertEquals("demo/dist/demo #1.apk", apks.first().path)
+        assertEquals(3000000000L, apks.first().sizeBytes)
+        assertEquals(100.5, apks.first().modifiedAt, 0.0)
+    }
+
 
     @Test
     fun sseParser_parsesAllSevenTaskEventTypes_andIgnoresKeepalive() {

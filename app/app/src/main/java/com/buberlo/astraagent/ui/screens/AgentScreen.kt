@@ -79,6 +79,7 @@ import com.buberlo.astraagent.viewmodel.TimelineItem
 @Composable
 fun AgentScreen(vm: AstraViewModel) {
     val state by vm.agent.collectAsState()
+    LaunchedEffect(vm) { vm.refreshWorkspaceApks() }
     var prompt by remember { mutableStateOf("") }
     var showTasksSheet by remember { mutableStateOf(false) }
     var showWorkspaceSheet by remember { mutableStateOf(false) }
@@ -197,7 +198,7 @@ fun AgentScreen(vm: AstraViewModel) {
         // Timeline
         if (state.timeline.isEmpty()) {
             Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(24.dp),
+                modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
@@ -214,6 +215,7 @@ fun AgentScreen(vm: AstraViewModel) {
                         style = MaterialTheme.typography.bodySmall,
                         color = AstraPalette.Secondary,
                     )
+                    BuiltApksCard(vm)
                 }
             }
         } else {
@@ -232,6 +234,7 @@ fun AgentScreen(vm: AstraViewModel) {
                         is TimelineItem.ErrorCard -> ErrorCardView(item)
                     }
                 }
+                item { BuiltApksCard(vm) }
                 item { Spacer(Modifier.height(6.dp)) }
             }
         }
