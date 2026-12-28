@@ -1,3 +1,4 @@
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -21,9 +22,9 @@ printf '%s' "$BODY" >> "${!#}"
 """)
     curl.chmod(0o755)
 
-    def run(body, size=8):
+    def run(body, size=8, sha256=""):
         return subprocess.run(
-            ["bash", str(SCRIPT), "download", "test", "https://example.com/m.gguf"],
+            ["bash", str(SCRIPT), "download", "test", "https://example.com/m.gguf", sha256],
             env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", MODELS_DIR=str(tmp_path),
                      BODY=body, SIZE=str(size)),
             capture_output=True, text=True, timeout=10,
@@ -68,3 +69,27 @@ def test_unknown_size_allows_resume(tmp_path, download):
     result = download("cd", size="")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "test__m.gguf").read_bytes() == b"GGUFabcd"
+
+
+def test_verify_before_install(tmp_path, download):
+    digest = hashlib.sha256(b"GGUFabcd").hexdigest()
+    result = download("GGUFabcd", sha256=digest)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Verifying SHA-256..." in result.stdout
+    assert result.stdout.index("SHA-256 OK") < result.stdout.index("ASTRA_MODEL_PATH")
+    assert (tmp_path / "test__m.gguf").read_bytes() == b"GGUFabcd"
+
+
+@pytest.mark.parametrize("recover", [False, True])
+def test_mismatch_discards_partial(tmp_path, download, recover):
+    partial = tmp_path / "test__m.gguf.part"
+    if recover:
+        partial.write_bytes(b"GGUFabcd")
+    expected = "0" * 64
+    actual = hashlib.sha256(b"GGUFabcd").hexdigest()
+    result = download("GGUFabcd", sha256=expected)
+    assert result.returncode == 4
+    assert f"SHA-256 mismatch: expected {expected} got {actual}" in result.stdout
+    assert "ASTRA_MODEL_PATH" not in result.stdout
+    assert not (tmp_path / "test__m.gguf").exists()
+    assert not partial.exists()

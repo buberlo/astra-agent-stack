@@ -22,7 +22,7 @@ from .jobs import JobRunner
 from .llama import LlamaController
 from .lock import DaemonAlreadyRunning, acquire_singleton_lock
 from .logs import stream_logs
-from .models_catalog import CATALOG
+from .models_catalog import CATALOG, CATALOG_INFO
 from .tasks import AgentWorker
 from .termux_props import allow_external_apps_enabled
 from .tools import Workspace, device_status, limit
@@ -244,7 +244,9 @@ class AstraApp:
         return list(models.values())
 
     async def handle_models_list(self, request):
-        return web.json_response({"models": self._scan_models(), "catalog": CATALOG})
+        return web.json_response(
+            {"models": self._scan_models(), "catalog": CATALOG, "catalog_info": CATALOG_INFO}
+        )
 
     async def handle_models_delete(self, request):
         mid = request.match_info["id"]
@@ -284,7 +286,18 @@ class AstraApp:
             or not url.startswith("https://")
         ):
             raise ValueError("Invalid model ID or URL")
-        return self.launch("download-model", ["download", mid, url], target=mid)
+        sha256 = body.get("sha256")
+        if "sha256" in body and (
+            not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha256)
+        ):
+            raise ValueError("sha256 must be 64 hexadecimal characters")
+        # Android sends the catalog URL back explicitly.
+        if url == CATALOG.get(mid):
+            sha256 = CATALOG_INFO[mid]["sha256"] or sha256
+        args = ["download", mid, url]
+        if sha256:
+            args.append(sha256.lower())
+        return self.launch("download-model", args, target=mid)
 
     async def handle_setup_run(self, request):
         kind = request.match_info["kind"]
