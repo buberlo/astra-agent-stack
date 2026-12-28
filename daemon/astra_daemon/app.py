@@ -86,6 +86,10 @@ class AstraApp:
     async def lifecycle(self, app):
         async with aiohttp.ClientSession() as session:
             self.llama.session = session
+            try:
+                await self.llama.reattach()
+            except Exception:  # never prevent the daemon from starting
+                logger.exception("llama-server re-attach failed")
             yield
             tasks = [*self._bg_tasks, *self.worker.active.values()]
             for task in tasks:
@@ -94,7 +98,24 @@ class AstraApp:
             await self.llama.stop()
 
     async def handle_health(self, request):
-        return web.json_response({"status": "ok", "version": __version__, "pid": os.getpid()})
+        # Report cached tracking state only: /api/health must stay fast because
+        # the sync script and the app probe it with short timeouts.
+        llama = self.llama
+        return web.json_response(
+            {
+                "status": "ok",
+                "version": __version__,
+                "pid": os.getpid(),
+                "llama_server": {
+                    "pid": llama.state.pid,
+                    "running": llama.state.running,
+                    "status": llama.state.status,
+                    "attachment": llama.state.attachment,
+                    "attached": llama.state.attached,
+                    "adopted": llama.state.adopted,
+                },
+            }
+        )
 
     async def handle_status(self, request):
         system = await device_status(self.cfg, self.llama, verbose=True)
