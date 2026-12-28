@@ -1,35 +1,28 @@
 package com.buberlo.astraagent.ui.screens
 
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Thermostat
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -45,21 +38,23 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.buberlo.astraagent.data.BenchmarkResult
-import com.buberlo.astraagent.BuildConfig
 import com.buberlo.astraagent.data.llamaAttachmentLabel
+import com.buberlo.astraagent.service.AstraForegroundService
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
 @Composable
 fun DashboardScreen(vm: AstraViewModel) {
     val state by vm.dashboard.collectAsState()
-    val scroll = rememberScrollState()
+    val context = LocalContext.current
 
     val (healthLabel, healthColor) =
         when {
@@ -70,104 +65,32 @@ fun DashboardScreen(vm: AstraViewModel) {
             else -> "STANDBY" to AstraPalette.Amber
         }
 
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .background(AstraPalette.Background)
-                .verticalScroll(scroll)
-                .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        // Header row: Brand + Health Badge + Backend Chip
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Column {
-                Text(
-                    text = "ASTRA AGENT",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp,
-                    color = AstraPalette.Primary,
-                )
-                Text(
-                    text =
-                        if (state.daemonVersion.isNotBlank() && state.daemonReachable) {
-                            "Daemon v${state.daemonVersion} · App v${BuildConfig.VERSION_NAME} · SM8750"
-                        } else {
-                            "Daemon offline · App v${BuildConfig.VERSION_NAME}"
-                        },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AstraPalette.Muted,
-                )
-            }
-            StatusPill(text = healthLabel, color = healthColor)
-        }
-
-        // Backend & WakeLock strip
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            BackendChip(
-                backend = state.llama.backend,
-                modifier = Modifier.weight(1f),
-            )
-            WakeLockPill(
-                label = "App WL",
-                active = state.appWakeLockHeld,
-            )
-            WakeLockPill(
-                label = "Termux WL",
-                active = state.system.termuxWakeLockActive,
-            )
-        }
-
-        // Inference Hero Card
+    AdaptivePanes(first = {
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    Column {
-                        Text(
-                            text = "INFERENCE THROUGHPUT",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AstraPalette.Muted,
-                            letterSpacing = 0.8.sp,
-                        )
-                        Row(verticalAlignment = Alignment.Bottom) {
-                            Text(
-                                text =
-                                    state.llama.tokPerSec?.let { "%.1f".format(it) }
-                                        ?: if (state.llama.healthy) "0.0" else "--",
-                                fontSize = 38.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                color = AstraPalette.Primary,
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "tok/s",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontFamily = FontFamily.Monospace,
-                                color = AstraPalette.Secondary,
-                                modifier = Modifier.padding(bottom = 6.dp),
-                            )
-                        }
-                    }
-                    Column(horizontalAlignment = Alignment.End) {
-                        MetaChip("CTX ${state.llama.ctxSize}")
-                        Spacer(Modifier.height(4.dp))
-                        MetaChip("KV ${state.llama.kvCache.uppercase()}")
-                    }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("Inference", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    StatusPill(healthLabel, healthColor)
                 }
-
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MetricBox(
+                        "Generation · tok/s",
+                        state.llama.tokPerSec?.let { "%.1f".format(it) } ?: if (state.llama.healthy) "0.0" else "—",
+                        Modifier.weight(1f),
+                        prominent = true,
+                    )
+                    MetricBox(
+                        "Prompt · tok/s",
+                        state.llama.promptTokPerSec?.let { "%.1f".format(it) } ?: "—",
+                        Modifier.weight(1f),
+                        prominent = true,
+                    )
+                }
+                WrapRow {
+                    MetaChip(backendDisplayLabel(state.llama.backend))
+                    MetaChip("CTX ${state.llama.ctxSize}")
+                    MetaChip("KV ${state.llama.kvCache.uppercase()}")
+                }
                 val modelName =
                     state.llama.model
                         ?.substringAfterLast('/')
@@ -184,14 +107,7 @@ fun DashboardScreen(vm: AstraViewModel) {
 
                 if (state.daemonReachable) {
                     llamaAttachmentLabel(state.llama)?.let { label ->
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = AstraPalette.Muted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        StatusPill(label, AstraPalette.Secondary)
                     }
                 }
 
@@ -204,6 +120,7 @@ fun DashboardScreen(vm: AstraViewModel) {
                         onClick = { vm.startServer() },
                         enabled = !state.busy && state.daemonReachable,
                         modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(4.dp),
                         colors =
                             ButtonDefaults.buttonColors(
                                 containerColor = AstraPalette.Primary,
@@ -213,34 +130,61 @@ fun DashboardScreen(vm: AstraViewModel) {
                     ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Start", maxLines = 1)
+                        Text("Start")
                     }
                     OutlinedButton(
                         onClick = { vm.stopServer() },
                         enabled = !state.busy && state.daemonReachable,
                         modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(4.dp),
                         border = BorderStroke(1.dp, AstraPalette.Outline),
                         shape = RoundedCornerShape(10.dp),
                     ) {
                         Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Stop", maxLines = 1)
+                        Text("Stop")
                     }
                     OutlinedButton(
                         onClick = { vm.restartServer() },
                         enabled = !state.busy && state.daemonReachable,
                         modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(4.dp),
                         border = BorderStroke(1.dp, AstraPalette.Outline),
                         shape = RoundedCornerShape(10.dp),
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Restart", maxLines = 1)
+                        Text("Restart")
                     }
                 }
             }
         }
 
+        // Benchmark Card
+        BenchmarkCard(
+            running = state.benchmarkRunning,
+            enabled = state.daemonReachable && state.llama.healthy && !state.benchmarkRunning,
+            result = state.lastBenchmark,
+            onRun = { vm.runBenchmark() },
+        )
+
+        // Error Banner
+        state.error?.let { err ->
+            Surface(
+                color = AstraPalette.Crimson.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, AstraPalette.Crimson.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    text = err,
+                    color = AstraPalette.Crimson,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        }
+    }, second = {
         // Telemetry Cards: RAM / Thermal / Battery
         val ramTotal = state.system.memTotalMb
         val ramUsed = state.system.memUsedMb
@@ -302,11 +246,12 @@ fun DashboardScreen(vm: AstraViewModel) {
                 modifier = Modifier.weight(1f),
                 icon = Icons.Default.Thermostat,
                 iconTint = tempColor,
-                label = "THERMAL",
+                label = if (thermal.cpuC != null) "CPU" else "THERMAL",
                 value = primaryTemp?.let { "${"%.1f".format(it)} °C" } ?: "n/a",
                 valueColor = tempColor,
                 subtitle =
                     buildString {
+                        thermal.skinC?.let { append("Skin ${"%.1f".format(it)}°C  ") }
                         thermal.gpuC?.let { append("GPU ${"%.0f".format(it)}° ") }
                         thermal.maxC?.let { append("Peak ${"%.0f".format(it)}°") }
                     }.ifBlank { "SoC sensors" },
@@ -335,31 +280,42 @@ fun DashboardScreen(vm: AstraViewModel) {
             )
         }
 
-        // Benchmark Card
-        BenchmarkCard(
-            running = state.benchmarkRunning,
-            enabled = state.daemonReachable && state.llama.healthy && !state.benchmarkRunning,
-            result = state.lastBenchmark,
-            onRun = { vm.runBenchmark() },
-        )
-
-        // Error Banner
-        state.error?.let { err ->
-            Surface(
-                color = AstraPalette.Crimson.copy(alpha = 0.14f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, AstraPalette.Crimson.copy(alpha = 0.45f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
+        AstraCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionTitle("Background service")
                 Text(
-                    text = err,
-                    color = AstraPalette.Crimson,
+                    "The foreground service monitors the daemon and holds the app wake lock while running.",
                     style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(12.dp),
+                    color = AstraPalette.Secondary,
                 )
+                WrapRow {
+                    StatusPill(
+                        if (state.appWakeLockHeld) "App lock held" else "App lock off",
+                        if (state.appWakeLockHeld) AstraPalette.Emerald else AstraPalette.Secondary,
+                    )
+                    StatusPill(
+                        when {
+                            !state.daemonReachable -> "Termux lock unknown"
+                            state.system.termuxWakeLockActive -> "Termux lock held"
+                            else -> "Termux lock off"
+                        },
+                        if (state.daemonReachable && state.system.termuxWakeLockActive) AstraPalette.Emerald else AstraPalette.Secondary,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        val intent = Intent(context, AstraForegroundService::class.java)
+                        if (state.appServiceRunning) context.stopService(intent)
+                        else ContextCompat.startForegroundService(context, intent)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Text(if (state.appServiceRunning) "Stop foreground service" else "Start foreground service")
+                }
             }
         }
-    }
+    })
 }
 
 @Composable
@@ -371,46 +327,28 @@ private fun BenchmarkCard(
 ) {
     AstraCard {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Row(
+            SectionTitle("On-device benchmark")
+            Button(
+                onClick = onRun,
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                enabled = enabled,
+                shape = RoundedCornerShape(10.dp),
+                colors =
+                    ButtonDefaults.buttonColors(
+                        containerColor = AstraPalette.Primary,
+                        contentColor = AstraPalette.OnPrimary,
+                    ),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Default.Speed,
-                        contentDescription = null,
-                        tint = AstraPalette.Primary,
-                        modifier = Modifier.size(18.dp),
+                if (running) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = AstraPalette.OnPrimary,
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "ON-DEVICE BENCHMARK",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = AstraPalette.Secondary,
-                    )
-                }
-                Button(
-                    onClick = onRun,
-                    enabled = enabled,
-                    shape = RoundedCornerShape(10.dp),
-                    colors =
-                        ButtonDefaults.buttonColors(
-                            containerColor = AstraPalette.Primary,
-                            contentColor = AstraPalette.OnPrimary,
-                        ),
-                ) {
-                    if (running) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = AstraPalette.OnPrimary,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text("Running…")
-                    } else {
-                        Text("Run Benchmark")
-                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text("Running…")
+                } else {
+                    Text("Run Benchmark")
                 }
             }
 
@@ -460,13 +398,13 @@ private fun BenchmarkCard(
                             "ctx ${result.ctxSize} · kv ${result.kvCache}",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
-                    color = AstraPalette.Muted,
+                    color = AstraPalette.Secondary,
                 )
             } else {
                 Text(
                     text = "Measures prompt eval tok/s, generation tok/s, tool-call latency, RAM usage, and thermal delta.",
                     style = MaterialTheme.typography.bodySmall,
-                    color = AstraPalette.Muted,
+                    color = AstraPalette.Secondary,
                 )
             }
         }
@@ -478,6 +416,7 @@ private fun MetricBox(
     label: String,
     value: String,
     modifier: Modifier = Modifier,
+    prominent: Boolean = false,
 ) {
     Surface(
         modifier = modifier,
@@ -489,18 +428,16 @@ private fun MetricBox(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
-                color = AstraPalette.Muted,
+                color = AstraPalette.Secondary,
                 fontSize = 10.sp,
             )
             Spacer(Modifier.height(2.dp))
             Text(
                 text = value,
-                style = MaterialTheme.typography.bodyMedium,
+                style = if (prominent) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.bodyMedium,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
                 color = AstraPalette.Primary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -532,90 +469,9 @@ private fun TelemetrySmallCard(
             )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = AstraPalette.Muted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun StatusPill(text: String, color: Color) {
-    Surface(
-        color = color.copy(alpha = 0.14f),
-        shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, color.copy(alpha = 0.5f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box(
-                modifier =
-                    Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(color),
-            )
-            Text(
-                text = text,
-                style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = color,
-            )
-        }
-    }
-}
-
-@Composable
-private fun BackendChip(backend: String, modifier: Modifier = Modifier) {
-    Surface(
-        modifier = modifier,
-        color = AstraPalette.Surface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, AstraPalette.Cyan.copy(alpha = 0.4f)),
-    ) {
-        Text(
-            text = backendDisplayLabel(backend),
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = AstraPalette.Cyan,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-        )
-    }
-}
-
-@Composable
-private fun WakeLockPill(label: String, active: Boolean) {
-    val color = if (active) AstraPalette.Emerald else AstraPalette.Muted
-    Surface(
-        color = AstraPalette.Surface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, color.copy(alpha = 0.45f)),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            Icon(
-                Icons.Default.Lock,
-                contentDescription = null,
-                tint = color,
-                modifier = Modifier.size(12.dp),
-            )
-            Text(
-                text = "$label ${if (active) "ON" else "OFF"}",
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                color = color,
-                maxLines = 1,
+                color = AstraPalette.Secondary,
             )
         }
     }
@@ -635,24 +491,6 @@ private fun MetaChip(text: String) {
             color = AstraPalette.Secondary,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
-    }
-}
-
-@Composable
-fun AstraCard(
-    modifier: Modifier = Modifier,
-    content: @Composable () -> Unit,
-) {
-    Card(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = AstraPalette.Surface),
-        border = BorderStroke(1.dp, AstraPalette.Outline),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-    ) {
-        Box(modifier = Modifier.padding(14.dp)) {
-            content()
-        }
     }
 }
 

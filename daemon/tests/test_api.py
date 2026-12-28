@@ -48,3 +48,31 @@ async def test_task_echo(astra_client):
             return
         await __import__("asyncio").sleep(0.05)
     pytest.fail("task did not complete")
+
+
+@pytest.mark.asyncio
+async def test_status_reports_configured_binary_independently_of_health(astra_client, cfg, monkeypatch):
+    async def installed():
+        response = await astra_client.get("/api/status")
+        return (await response.json())["llama_server"]["binary_installed"]
+
+    monkeypatch.delenv("LLAMA_SERVER_BIN", raising=False)
+    assert await installed() is False
+    default = cfg.astra_home / "bin" / "llama-server"
+    default.parent.mkdir(exist_ok=True)
+    default.touch()
+    assert await installed() is True
+    cfg.llama_server_url = "http://127.0.0.1:0"
+    response = await astra_client.get("/api/status")
+    stopped = (await response.json())["llama_server"]
+    assert stopped["healthy"] is False
+    assert stopped["binary_installed"] is True
+
+    override = cfg.astra_home / "custom-server"
+    monkeypatch.setenv("LLAMA_SERVER_BIN", str(override))
+    # A missing override does not hide the installed stack binary a rebuild replaces.
+    assert await installed() is True
+    default.unlink()
+    assert await installed() is False
+    override.touch()
+    assert await installed() is True

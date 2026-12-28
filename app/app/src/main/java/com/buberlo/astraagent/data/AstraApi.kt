@@ -44,6 +44,7 @@ data class LlamaServerStatus(
     val attachment: String? = null,
     val attached: Boolean = false,
     val adopted: Boolean = false,
+    val binaryInstalled: Boolean? = null,
 )
 
 /**
@@ -395,6 +396,7 @@ object AstraJsonParser {
                     attachment = llamaObj.optNullableString("attachment"),
                     attached = llamaObj.optBoolean("attached", false),
                     adopted = llamaObj.optBoolean("adopted", false),
+                    binaryInstalled = llamaObj.opt("binary_installed") as? Boolean,
                 ),
             system =
                 SystemStatus(

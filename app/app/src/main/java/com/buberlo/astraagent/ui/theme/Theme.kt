@@ -1,30 +1,37 @@
 package com.buberlo.astraagent.ui.theme
 
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
 object AstraPalette {
-    val Background = Color(0xFF050506)
-    val Surface = Color(0xFF0D0D10)
-    val SurfaceVariant = Color(0xFF16161B)
-    val SurfaceElevated = Color(0xFF1C1C23)
-    val Outline = Color(0xFF26262E)
-    val Primary = Color(0xFFF4F4F6)
-    val OnPrimary = Color(0xFF050506)
-    val Secondary = Color(0xFF9A9AA6)
-    val Muted = Color(0xFF6E6E7A)
+    val Background = Color(0xFF090A0D)
+    val Surface = Color(0xFF111318)
+    val SurfaceVariant = Color(0xFF181B22)
+    val SurfaceElevated = Color(0xFF181B22)
+    val Outline = Color(0xFF242834)
+    val Primary = Color(0xFFF4F6FA)
+    val OnPrimary = Color(0xFF090A0D)
+    val Secondary = Color(0xFF9AA3B2)
+    val Muted = Color(0xFF6B7385)
 
-    val Emerald = Color(0xFF22C55E)
-    val Amber = Color(0xFFF59E0B)
-    val Crimson = Color(0xFFEF4444)
+    val Emerald = Color(0xFF34D399)
+    val Amber = Color(0xFFFBBF24)
+    val Crimson = Color(0xFFFB7185)
     val Cyan = Color(0xFF38BDF8)
 }
 
 private val AstraDarkColorScheme =
     darkColorScheme(
-        primary = AstraPalette.Primary,
+        primary = AstraPalette.Cyan,
         onPrimary = AstraPalette.OnPrimary,
         primaryContainer = AstraPalette.SurfaceElevated,
         onPrimaryContainer = AstraPalette.Primary,
@@ -37,19 +44,49 @@ private val AstraDarkColorScheme =
         background = AstraPalette.Background,
         onBackground = AstraPalette.Primary,
         surface = AstraPalette.Surface,
+        surfaceContainer = AstraPalette.Surface,
+        surfaceContainerHigh = AstraPalette.SurfaceElevated,
+        surfaceContainerHighest = AstraPalette.SurfaceElevated,
+        surfaceTint = Color.Transparent,
         onSurface = AstraPalette.Primary,
         surfaceVariant = AstraPalette.SurfaceVariant,
         onSurfaceVariant = AstraPalette.Secondary,
         outline = AstraPalette.Outline,
-        outlineVariant = Color(0xFF1E1E26),
+        outlineVariant = Color(0xFF242834),
         error = AstraPalette.Crimson,
         onError = AstraPalette.Primary,
     )
+
+private fun type(size: Int, line: Int, weight: FontWeight = FontWeight.Normal) =
+    TextStyle(fontSize = size.sp, lineHeight = line.sp, fontWeight = weight)
+
+private val astraTypography = Typography(
+    headlineSmall = type(24, 30, FontWeight.Bold),
+    titleLarge = type(22, 28, FontWeight.SemiBold),
+    titleMedium = type(17, 24, FontWeight.SemiBold),
+    titleSmall = type(15, 20, FontWeight.SemiBold),
+    bodyLarge = type(16, 25),
+    bodyMedium = type(14, 21),
+    bodySmall = type(13, 19),
+    labelLarge = type(14, 20, FontWeight.SemiBold),
+    labelMedium = type(12, 17, FontWeight.Medium),
+    labelSmall = type(11, 16, FontWeight.Medium),
+)
+
+private val astraShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(10.dp),
+    medium = RoundedCornerShape(12.dp),
+    large = RoundedCornerShape(16.dp),
+    extraLarge = RoundedCornerShape(24.dp),
+)
 
 @Composable
 fun AstraTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = AstraDarkColorScheme,
+        typography = astraTypography,
+        shapes = astraShapes,
         content = content,
     )
 }
