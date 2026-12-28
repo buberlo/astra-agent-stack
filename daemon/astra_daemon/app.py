@@ -601,6 +601,8 @@ class AstraApp:
     async def handle_tasks_get(self, request):
         task = self.task(request)
         key = task["id"]
+        if task["status"] == "running" and key in self.worker.activity:
+            task["activity"] = self.worker.activity[key].state
         task.update(
             messages=self.store.messages(key),
             events=self.store.events_since(key),

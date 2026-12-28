@@ -41,6 +41,10 @@ import com.buberlo.astraagent.ui.toolLabel
 import com.buberlo.astraagent.viewmodel.AgentUiState
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.TimelineItem
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -96,8 +100,8 @@ fun AgentScreen(vm: AstraViewModel) {
                         Text(it, Modifier.padding(12.dp), color = AstraPalette.Amber, maxLines = 3)
                     }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                        if (state.timeline.isEmpty()) EmptyChat(bot, vm, ime)
-                        else key(botId, state.activeTaskId) { Timeline(vm, state) { workspace(it) } }
+                        if (state.timeline.isEmpty() && !state.isStreaming) EmptyChat(bot, vm, ime)
+                        else key(botId, state.activeTaskId) { Timeline(vm, state, bot.name) { workspace(it) } }
                     }
                     ChatComposer(vm, state, bot.name) { workspace(attach = true) }
                 }
@@ -216,8 +220,12 @@ internal fun groupActivity(timeline: List<TimelineItem>): List<List<TimelineItem
 }
 
 @Composable
-private fun Timeline(vm: AstraViewModel, state: AgentUiState, openBuild: (String) -> Unit) {
-    val groups = remember(state.timeline) { groupActivity(state.timeline) }
+private fun Timeline(vm: AstraViewModel, state: AgentUiState, botName: String, openBuild: (String) -> Unit) {
+    val groups = remember(state.timeline, state.isStreaming) {
+        // The live card replaces ephemeral step chips while the turn is in flight.
+        groupActivity(if (state.isStreaming) state.timeline.filterNot { it is TimelineItem.StepChip } else state.timeline)
+    }
+    val live = state.activity
     val list = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var follow by remember { mutableStateOf(true) }
@@ -234,9 +242,18 @@ private fun Timeline(vm: AstraViewModel, state: AgentUiState, openBuild: (String
         }
     }
     suspend fun latest() {
-        list.scrollToItem(groups.size)
+        list.scrollToItem(groups.size + if (live != null) 1 else 0)
     }
-    LaunchedEffect(state.timeline) { if (follow && !list.isScrollInProgress) latest() }
+    val loading = state.activeTaskStatus == "loading"
+    LaunchedEffect(live != null, loading) {
+        if (live != null && !loading) {
+            list.animateScrollToItem(groups.size + 1)
+            follow = true
+        }
+    }
+    LaunchedEffect(groups, live?.target, live?.tokens == 0) {
+        if (follow && !list.isScrollInProgress) latest()
+    }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize().padding(horizontal = 12.dp), state = list,
             contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -246,15 +263,57 @@ private fun Timeline(vm: AstraViewModel, state: AgentUiState, openBuild: (String
                     is TimelineItem.AssistantBubble -> AssistantBubbleView(item)
                     is TimelineItem.Confirmation -> DeviceActionCard(vm, state, item.proposal)
                     is TimelineItem.ErrorCard -> ErrorCardView(item, vm, state)
-                    else -> AgentActivityGroup(vm, group, state.isStreaming && index == groups.lastIndex, openBuild)
+                    else -> AgentActivityGroup(vm, group, state.isStreaming && index == groups.lastIndex &&
+                        (group.last() as? TimelineItem.ToolCallCard)?.inProgress == true, openBuild)
                 }
             }
+            if (live != null) item(key = "activity") { ActivityBanner(live, botName) }
             // A stable end target also works when the last response is taller than the viewport.
             item(key = "end") { Spacer(Modifier.height(1.dp)) }
         }
         if (!follow && list.canScrollForward) FilledTonalButton(
             onClick = { scope.launch { latest(); follow = true } }, modifier = Modifier.align(Alignment.BottomCenter),
         ) { Text("↓ Latest") }
+    }
+}
+
+@Composable
+private fun ActivityBanner(live: LiveActivity, botName: String) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                now = System.currentTimeMillis()
+                delay(1000)
+            }
+        }
+    }
+    val pulse = rememberInfiniteTransition(label = "Live activity")
+    val opacity by pulse.animateFloat(.35f, 1f,
+        infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "Pulse")
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp), color = AstraPalette.Surface,
+        border = BorderStroke(1.dp, AstraPalette.Accent.copy(alpha = .32f))) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(7.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                Box(Modifier.size(10.dp).drawBehind { drawCircle(AstraPalette.Accent, alpha = opacity) })
+                Surface(shape = CircleShape, color = AstraPalette.Accent.copy(alpha = .12f),
+                    modifier = Modifier.weight(1f, fill = false)) {
+                    Text(botName, Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelMedium, color = AstraPalette.Accent,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.weight(1f))
+                Text(live.elapsed(now), fontFamily = FontFamily.Monospace, color = AstraPalette.Accent)
+            }
+            Text(live.label, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (live.phase == "tool_running" && live.target.isNotBlank()) {
+                Text(live.target, fontFamily = FontFamily.Monospace, color = AstraPalette.Secondary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(live.telemetry, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
+        }
     }
 }
 
@@ -281,11 +340,10 @@ internal fun activitySummary(group: List<TimelineItem>, running: Boolean): Strin
 private fun AgentActivityGroup(vm: AstraViewModel, group: List<TimelineItem>, running: Boolean, openBuild: (String) -> Unit) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     val tools = group.filterIsInstance<TimelineItem.ToolCallCard>()
-    val summary = activitySummary(group, running)
+    val summary = if (running) "Tool details · ${tools.size}" else activitySummary(group, false)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.heightIn(min = 48.dp).clickable { expanded = !expanded },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (running) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
             Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
             Text(summary, color = AstraPalette.Secondary, style = MaterialTheme.typography.bodySmall)
         }

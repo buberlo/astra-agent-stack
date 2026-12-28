@@ -77,6 +77,11 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
         if (voice is VoiceInputState.Error || voice == VoiceInputState.Idle) showDialog = false
     }
     Column(Modifier.fillMaxWidth().padding(10.dp)) {
+        if (state.isStreaming) {
+            LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(2.dp),
+                color = AstraPalette.Accent, trackColor = AstraPalette.Hairline)
+            Spacer(Modifier.height(6.dp))
+        }
         (voice as? VoiceInputState.Error)?.let { VoiceError(it, vm, if (state.isStreaming) null else ::activateMic) }
         Surface(color = AstraPalette.SurfaceElevated, shape = RoundedCornerShape(32.dp), modifier = Modifier.fillMaxWidth()) {
             Crossfade(mode, label = "Voice input") { stage ->
@@ -108,7 +113,8 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
                             }
                             FilledIconButton(
                                 modifier = Modifier.size(48.dp),
-                                enabled = if (state.isStreaming) state.activeTaskId != null else draft.isNotBlank(),
+                                enabled = if (state.isStreaming) state.activity?.stopping == false
+                                    else draft.isNotBlank() && state.activeTaskStatus != "loading",
                                 onClick = { if (state.isStreaming) vm.cancelActiveTask() else vm.sendAgentPrompt(draft) },
                             ) {
                                 if (state.isStreaming) Icon(Icons.Default.StopCircle, "Stop")

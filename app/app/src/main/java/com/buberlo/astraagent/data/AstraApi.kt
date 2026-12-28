@@ -230,6 +230,7 @@ data class TaskDetail(
     val metrics: TaskMetrics?,
     val incognito: Boolean = false,
     val botId: String = "astra",
+    val activity: LiveActivity? = null,
 )
 
 data class CreatedTask(
@@ -271,55 +272,62 @@ data class SseFrame(
 )
 
 sealed interface AstraTaskEvent {
+    val activity: LiveActivity? get() = null
     val seq: Int
+    val turn: Int
 
     data class DeviceAction(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val proposal: DeviceActionProposal,
     ) : AstraTaskEvent
 
     data class Step(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val phase: String,
         val message: String,
+        override val activity: LiveActivity? = null,
     ) : AstraTaskEvent
 
     data class Token(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val delta: String,
         val channel: String,
+        override val activity: LiveActivity? = null,
     ) : AstraTaskEvent
 
     data class ToolCall(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val callId: String,
         val name: String,
         val argumentsJson: String,
+        override val activity: LiveActivity? = null,
     ) : AstraTaskEvent
 
     data class ToolResult(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val callId: String,
         val name: String,
         val ok: Boolean,
         val durationMs: Long,
         val resultJson: String,
+        override val activity: LiveActivity? = null,
     ) : AstraTaskEvent
 
     data class Metrics(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val metrics: TaskMetrics,
+        override val activity: LiveActivity? = null,
     ) : AstraTaskEvent
 
     data class Done(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val status: String,
         val answer: String,
         val totalTurns: Int,
@@ -327,7 +335,7 @@ sealed interface AstraTaskEvent {
 
     data class Error(
         override val seq: Int,
-        val turn: Int,
+        override val turn: Int,
         val code: String,
         val message: String,
     ) : AstraTaskEvent
@@ -690,6 +698,7 @@ object AstraJsonParser {
 
         val metricsObj = obj.optJSONObject("metrics")
         return TaskDetail(
+            activity = obj.liveActivity(),
             id = obj.optString("id", ""),
             title = obj.optString("title", "Untitled"),
             status = obj.optString("status", "unknown"),
@@ -754,6 +763,7 @@ object AstraJsonParser {
             "device_action" -> DeviceActionProposal.parse(payload)?.let { AstraTaskEvent.DeviceAction(seq, turn, it) }
             "step" ->
                 AstraTaskEvent.Step(
+                    activity = payload.liveActivity(),
                     seq = seq,
                     turn = turn,
                     phase = payload.optString("phase", ""),
@@ -761,6 +771,7 @@ object AstraJsonParser {
                 )
             "token" ->
                 AstraTaskEvent.Token(
+                    activity = payload.liveActivity(),
                     seq = seq,
                     turn = turn,
                     delta = payload.optString("delta", ""),
@@ -775,6 +786,7 @@ object AstraJsonParser {
                         else -> argsAny?.toString() ?: "{}"
                     }
                 AstraTaskEvent.ToolCall(
+                    activity = payload.liveActivity(),
                     seq = seq,
                     turn = turn,
                     callId = payload.optString("call_id", "call_$seq"),
@@ -791,6 +803,7 @@ object AstraJsonParser {
                         else -> resAny?.toString() ?: "{}"
                     }
                 AstraTaskEvent.ToolResult(
+                    activity = payload.liveActivity(),
                     seq = seq,
                     turn = turn,
                     callId = payload.optString("call_id", "call_$seq"),
@@ -802,6 +815,7 @@ object AstraJsonParser {
             }
             "metrics" ->
                 AstraTaskEvent.Metrics(
+                    activity = payload.liveActivity(),
                     seq = seq,
                     turn = turn,
                     metrics = parseMetricsObject(payload),

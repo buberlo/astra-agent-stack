@@ -7,6 +7,7 @@ import time
 
 import aiohttp
 
+from .activity import TurnActivity
 from .events import Broker
 from .memory import MemoryStore
 from .tools import resolve_tools, run_tool, tool_specs
@@ -134,6 +135,7 @@ class AgentWorker:
         self.memory = MemoryStore(cfg.memory_db_path)
         self.broker = Broker()
         self.active = {}
+        self.activity = {}
 
     def continue_task(self, task_id, content, **options):
         turn = self.store.continue_task(task_id, content)
@@ -142,15 +144,19 @@ class AgentWorker:
 
     def start(self, task_id, turn, max_turns=8, temperature=None, max_tokens=None):
         seq = self.store.last_seq(task_id)
+        activity = self.activity[task_id] = TurnActivity(seq)
         bot_id = self.store.get_task(task_id)["bot_id"]
 
         def emit(kind, **fields):
             nonlocal seq
             seq += 1
             data = dict(seq=seq, task_id=task_id, bot_id=bot_id, turn=turn, ts=time.time(), **fields)
-            if kind != "token":
+            transient = kind == "token" or bool(fields.get("tool_chunks"))
+            if kind not in ("done", "error"):
+                data["activity"] = activity.update(kind, data)
+            if not transient:
                 self.store.append_event(task_id, kind, data)
-            self.broker.publish(task_id, seq, kind, data, remember=kind == "token")
+            self.broker.publish(task_id, seq, kind, data, remember=transient)
 
         task = asyncio.create_task(self.run_task(task_id, turn, max_turns, temperature, emit, max_tokens))
         self.active[task_id] = task
@@ -158,6 +164,7 @@ class AgentWorker:
         def finish(future):
             if self.active.get(task_id) is future:
                 self.active.pop(task_id)
+                self.activity.pop(task_id)
                 # Also handles cancellation before the coroutine's first instruction.
                 if future.cancelled():
                     emit("done", status="cancelled", answer="", total_turns=turn)
@@ -299,6 +306,8 @@ class AgentWorker:
         usage, timings = {}, {}
         start = time.monotonic()
         first = None
+        tool_chunks = 0
+        last_progress = None
         finished = False
         async with self.llama.session.post(
             url, json=payload, timeout=aiohttp.ClientTimeout(total=600)
@@ -328,6 +337,13 @@ class AgentWorker:
                             msg[field] = msg.get(field, "") + text
                             emit("token", delta=text, channel=channel)
                     parts = delta.get("tool_calls") or []
+                    # Tool arguments can stream for minutes. Send counts only, never partial JSON.
+                    if parts:
+                        tool_chunks += 1
+                        now = time.monotonic()
+                        if last_progress is None or now - last_progress >= 0.5:
+                            emit("step", phase="thinking", message="Preparing tool call", tool_chunks=tool_chunks)
+                            last_progress, tool_chunks = now, 0
                     for part in parts if isinstance(parts, list) else []:
                         if not isinstance(part, dict):
                             continue
@@ -360,6 +376,8 @@ class AgentWorker:
                                 # Some servers send arguments as a JSON value instead of a string.
                                 call["function"][key] = value
                             # Otherwise keep what was already accumulated.
+        if tool_chunks:
+            emit("step", phase="thinking", message="Preparing tool call", tool_chunks=tool_chunks)
         if not finished:
             raise RuntimeError("Completion stream ended prematurely")
         if calls:
