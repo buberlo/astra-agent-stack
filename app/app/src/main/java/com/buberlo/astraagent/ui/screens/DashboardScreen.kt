@@ -34,6 +34,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,9 +49,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.buberlo.astraagent.data.BenchmarkResult
+import com.buberlo.astraagent.data.hasFullScreenIntentAccess
 import com.buberlo.astraagent.data.llamaAttachmentLabel
+import com.buberlo.astraagent.data.openFullScreenIntentSettings
 import com.buberlo.astraagent.service.AstraForegroundService
+import com.buberlo.astraagent.ui.fullScreenIntentBannerState
+import com.buberlo.astraagent.ui.showFullScreenIntentWarning
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
@@ -56,6 +65,10 @@ import com.buberlo.astraagent.viewmodel.AstraViewModel
 fun DashboardScreen(vm: AstraViewModel) {
     val state by vm.dashboard.collectAsState()
     val context = LocalContext.current
+    var granted by remember(context) { mutableStateOf(context.hasFullScreenIntentAccess()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        granted = context.hasFullScreenIntentAccess()
+    }
 
     val (healthLabel, healthColor) =
         when {
@@ -107,6 +120,11 @@ fun DashboardScreen(vm: AstraViewModel) {
                         )
                     }
                     Switch(checked = state.keepScreenAwake, onCheckedChange = vm::setKeepScreenAwake)
+                }
+                if (showFullScreenIntentWarning(state.keepScreenAwake, granted)) {
+                    SetupBanner(fullScreenIntentBannerState(granted)) {
+                        context.openFullScreenIntentSettings()
+                    }
                 }
                 WrapRow {
                     MetaChip(backendDisplayLabel(state.llama.backend))

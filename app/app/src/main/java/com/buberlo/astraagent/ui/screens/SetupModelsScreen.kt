@@ -50,12 +50,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -63,16 +64,21 @@ import com.buberlo.astraagent.data.ModelInfo
 import com.buberlo.astraagent.data.TermuxAction
 import com.buberlo.astraagent.data.TermuxAppTarget
 import com.buberlo.astraagent.data.TermuxCommandHelper
+import com.buberlo.astraagent.data.hasFullScreenIntentAccess
+import com.buberlo.astraagent.data.openFullScreenIntentSettings
 import com.buberlo.astraagent.ui.SetupActionEmphasis
 import com.buberlo.astraagent.ui.SetupActionState
+import com.buberlo.astraagent.ui.SetupBannerState
 import com.buberlo.astraagent.ui.bootstrapActionState
 import com.buberlo.astraagent.ui.externalAppsBannerState
+import com.buberlo.astraagent.ui.fullScreenIntentBannerState
 import com.buberlo.astraagent.ui.hasLiveServer
 import com.buberlo.astraagent.ui.llamaBuildActionState
 import com.buberlo.astraagent.ui.termuxAppActionState
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.JobUiState
+import kotlinx.coroutines.delay
 
 @Composable
 fun SetupModelsScreen(vm: AstraViewModel) {
@@ -102,11 +108,14 @@ fun SetupModelsScreen(vm: AstraViewModel) {
             }
         }
 
+    val context = LocalContext.current
+    var granted by remember(context) { mutableStateOf(context.hasFullScreenIntentAccess()) }
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, context) {
         val observer =
             LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
+                    granted = context.hasFullScreenIntentAccess()
                     vm.refreshTermuxStatus()
                     vm.refreshStatus()
                 }
@@ -265,65 +274,12 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                 // 1-tap Enable allow-external-apps helper banner. Once the daemon reports
                 // allow-external-apps=true it becomes a muted "Enabled" confirmation.
                 val externalApps = externalAppsBannerState(dash.allowExternalApps, externalAppsCopied)
-                val bannerAccent = if (externalApps.warning) AstraPalette.Amber else AstraPalette.Outline
-                Surface(
-                    color = AstraPalette.SurfaceVariant,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, bannerAccent.copy(alpha = if (externalApps.warning) 0.4f else 1f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    externalApps.title,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (externalApps.warning) AstraPalette.Amber else AstraPalette.Secondary,
-                                )
-                                externalApps.statusPill?.let { StatusPill(it, AstraPalette.Emerald) }
-                            }
-                            Text(
-                                externalApps.subtitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AstraPalette.Secondary,
-                            )
-                        }
-                        val buttonColor = if (externalApps.warning) AstraPalette.Amber else AstraPalette.Muted
-                        OutlinedButton(
-                            onClick = {
-                                vm.copyEnableExternalAppsAndOpenTermux()
-                                externalAppsCopied = true
-                            },
-                            enabled = externalApps.buttonEnabled,
-                            shape = RoundedCornerShape(8.dp),
-                            border =
-                                BorderStroke(
-                                    1.dp,
-                                    if (externalApps.buttonEnabled) {
-                                        AstraPalette.Amber.copy(alpha = 0.6f)
-                                    } else {
-                                        AstraPalette.Muted.copy(alpha = 0.4f)
-                                    },
-                                ),
-                        ) {
-                            Icon(
-                                if (externalApps.enabled) Icons.Default.Check else Icons.Default.ContentCopy,
-                                contentDescription = null,
-                                tint = buttonColor,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(externalApps.buttonLabel, color = buttonColor, fontSize = 12.sp)
-                        }
-                    }
+                SetupBanner(externalApps, Icons.Default.ContentCopy) {
+                    vm.copyEnableExternalAppsAndOpenTermux()
+                    externalAppsCopied = true
+                }
+                SetupBanner(fullScreenIntentBannerState(granted)) {
+                    context.openFullScreenIntentSettings()
                 }
             }
         }
@@ -785,6 +741,72 @@ private fun ModelRowCard(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun SetupBanner(
+    state: SetupBannerState,
+    actionIcon: ImageVector = Icons.AutoMirrored.Filled.OpenInNew,
+    onClick: () -> Unit,
+) {
+    val bannerAccent = if (state.warning) AstraPalette.Amber else AstraPalette.Outline
+    Surface(
+        color = AstraPalette.SurfaceVariant,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, bannerAccent.copy(alpha = if (state.warning) 0.4f else 1f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        state.title,
+                        modifier = Modifier.weight(1f, fill = false),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (state.warning) AstraPalette.Amber else AstraPalette.Secondary,
+                    )
+                    state.statusPill?.let { StatusPill(it, AstraPalette.Emerald) }
+                }
+                Text(
+                    state.subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AstraPalette.Secondary,
+                )
+            }
+            val buttonColor = if (state.warning) AstraPalette.Amber else AstraPalette.Muted
+            OutlinedButton(
+                onClick = onClick,
+                enabled = state.buttonEnabled,
+                shape = RoundedCornerShape(8.dp),
+                border =
+                    BorderStroke(
+                        1.dp,
+                        if (state.buttonEnabled) {
+                            AstraPalette.Amber.copy(alpha = 0.6f)
+                        } else {
+                            AstraPalette.Muted.copy(alpha = 0.4f)
+                        },
+                    ),
+            ) {
+                Icon(
+                    if (state.enabled) Icons.Default.Check else actionIcon,
+                    contentDescription = null,
+                    tint = buttonColor,
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(state.buttonLabel, color = buttonColor, fontSize = 12.sp)
             }
         }
     }
