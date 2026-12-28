@@ -197,7 +197,7 @@ enum class SetupStep(val title: String, val action: String, val description: Str
     LOCAL("Local AI Engine", "Build Local AI Engine",
         "Compile the local AI engine on this device. This can take several minutes."),
     FULL_SCREEN("Lock screen access", "Allow full-screen alerts",
-        "Let Astra open the dim awake screen during tasks. You can turn off Keep screen awake in Status."),
+        "Let Astra open the dim awake screen during tasks. You can turn off Keep screen awake in Settings under Power & 24/7."),
 }
 
 data class SetupReadinessSummary(
@@ -238,3 +238,6 @@ fun computeSetupReadiness(
     }?.key
     return SetupReadinessSummary(required, builderInstalled, modelInstalled, next)
 }
+
+fun isSetupConfigured(allRequiredReady: Boolean, modelInstalled: Boolean): Boolean =
+    allRequiredReady && modelInstalled

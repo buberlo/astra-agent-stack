@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,13 +37,18 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.buberlo.astraagent.ui.screens.AgentScreen
 import com.buberlo.astraagent.ui.screens.DashboardScreen
-import com.buberlo.astraagent.ui.screens.EngineStatus
+import com.buberlo.astraagent.ui.screens.AstraHealthLevel
+import com.buberlo.astraagent.ui.screens.AstraHealthState
+import com.buberlo.astraagent.ui.screens.StatusDot
+import com.buberlo.astraagent.ui.screens.rememberProtectionChecklist
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import com.buberlo.astraagent.ui.screens.LocalWideLayout
 import com.buberlo.astraagent.ui.screens.LogsSettingsScreen
 import com.buberlo.astraagent.ui.screens.SectionTitle
 import com.buberlo.astraagent.ui.screens.SetupModelsScreen
 import com.buberlo.astraagent.ui.screens.StatusPill
-import com.buberlo.astraagent.ui.screens.engineStatus
+import com.buberlo.astraagent.ui.screens.deriveAstraHealthState
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import kotlinx.coroutines.delay
@@ -70,7 +76,6 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
 
     LaunchedEffect(Unit) {
         vm.refreshTermuxStatus()
-        vm.refreshTasks()
         while (true) {
             vm.refreshStatus()
             delay(3_000)
@@ -80,6 +85,7 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
     val entry by nav.currentBackStackEntryAsState()
     fun selected(tab: Tab) = entry?.destination?.hierarchy?.any { it.route == tab.route } == true
     fun open(tab: Tab) {
+        if (tab != Tab.Logs) vm.showSettingsList()
         nav.navigate(tab.route) {
             popUpTo(nav.graph.startDestinationId) { saveState = true }
             launchSingleTop = true
@@ -87,6 +93,14 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
         }
     }
 
+    LaunchedEffect(vm) {
+        vm.settingsRequests.collect { open(Tab.Logs) }
+    }
+    val dashboard by vm.dashboard.collectAsState()
+    val streaming by remember(vm) { vm.agent.map { it.isStreaming }.distinctUntilChanged() }
+        .collectAsState(initial = vm.agent.value.isStreaming)
+    val checklist = rememberProtectionChecklist(dashboard)
+    val health = deriveAstraHealthState(dashboard, checklist.unmet.isNotEmpty(), streaming)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 840.dp && maxWidth > maxHeight
         Scaffold(
@@ -118,7 +132,7 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                         windowInsets = WindowInsets(0),
                     ) {
                         Icon(Icons.Default.AutoAwesome, "Astra", Modifier.padding(vertical = 12.dp))
-                        EngineStatusPill(vm, ::open)
+                        EngineStatusPill(health, dashboard.daemonReachable, selected(Tab.Dashboard), ::open)
                         tabs.forEach { tab ->
                             NavigationRailItem(
                                 selected = selected(tab),
@@ -135,11 +149,11 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                     }
                 }
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                    Column(Modifier.widthIn(max = if (wide) 1160.dp else 760.dp).fillMaxSize()) {
+                    Column(Modifier.fillMaxSize()) {
                         // Hide the status header while the keyboard is open so the chat
                         // composer keeps enough height on short landscape screens.
                         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-                        if (!imeVisible && !wide) {
+                        if (!imeVisible && !wide && !selected(Tab.Agent)) {
                             Row(
                                 Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -148,15 +162,23 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                                 Spacer(Modifier.width(8.dp))
                                 SectionTitle("Astra")
                                 Spacer(Modifier.weight(1f))
-                                EngineStatusPill(vm, ::open)
+                                EngineStatusPill(health, dashboard.daemonReachable, selected(Tab.Dashboard), ::open)
                             }
                         }
                         CompositionLocalProvider(LocalWideLayout provides wide) {
                             NavHost(nav, startDestination = Tab.Agent.route, modifier = Modifier.weight(1f)) {
-                                composable(Tab.Dashboard.route) { DashboardScreen(vm) { open(Tab.Setup) } }
+                                composable(Tab.Dashboard.route) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                        Box(Modifier.widthIn(max = 1080.dp)) { DashboardScreen(vm, health, checklist, { open(Tab.Agent) }) { open(Tab.Setup) } }
+                                    }
+                                }
                                 composable(Tab.Agent.route) { AgentScreen(vm) }
-                                composable(Tab.Setup.route) { SetupModelsScreen(vm) }
-                                composable(Tab.Logs.route) { LogsSettingsScreen(vm) }
+                                composable(Tab.Setup.route) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                        Box(Modifier.widthIn(max = 1080.dp)) { SetupModelsScreen(vm) }
+                                    }
+                                }
+                                composable(Tab.Logs.route) { LogsSettingsScreen(vm, checklist) { open(Tab.Setup) } }
                             }
                         }
                     }
@@ -178,13 +200,11 @@ private fun TabIcon(tab: Tab) {
 }
 
 @Composable
-private fun EngineStatusPill(vm: AstraViewModel, open: (Tab) -> Unit) {
-    val state by vm.dashboard.collectAsState()
-    val status = state.engineStatus
-    val label = if (status == EngineStatus.RUNNING) "Starting…" else status.label
-    Box(Modifier.heightIn(min = 48.dp).clickable {
-        open(if (state.daemonReachable) Tab.Dashboard else Tab.Setup)
+private fun EngineStatusPill(status: AstraHealthState, online: Boolean, compact: Boolean, open: (Tab) -> Unit) {
+    Box(Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).clickable {
+        open(if (online) Tab.Dashboard else Tab.Setup)
     }, contentAlignment = Alignment.Center) {
-        StatusPill(label, status.color)
+        val label = if (status.level == AstraHealthLevel.NeedsAttention) "Review" else status.label
+        if (compact) StatusDot(status.color) else StatusPill(label, status.color)
     }
 }

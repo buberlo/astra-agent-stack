@@ -5,6 +5,21 @@ import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.buberlo.astraagent.BuildConfig
+import androidx.compose.runtime.mutableStateMapOf
+import com.buberlo.astraagent.data.Bot
+import com.buberlo.astraagent.data.BotCreateRequest
+import com.buberlo.astraagent.data.BotUpdateRequest
+import com.buberlo.astraagent.data.HttpError
+import com.buberlo.astraagent.data.ToolProfileInfo
+import com.buberlo.astraagent.data.defaultBotAstra
+import com.buberlo.astraagent.ui.CompanionPane
+import com.buberlo.astraagent.ui.SettingsCategory
+import com.buberlo.astraagent.ui.extractBuiltApkPath
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import com.buberlo.astraagent.data.ApkInstallResult
 import com.buberlo.astraagent.data.AppUpdateLogic
 import com.buberlo.astraagent.data.AppUpdater
@@ -37,6 +52,7 @@ import com.buberlo.astraagent.data.WorkspaceApk
 import com.buberlo.astraagent.data.WorkspaceFileContent
 import com.buberlo.astraagent.data.WorkspaceListing
 import com.buberlo.astraagent.service.AstraForegroundService
+import com.buberlo.astraagent.voice.appendTranscript
 import com.buberlo.astraagent.voice.AndroidAudioRecorder
 import com.buberlo.astraagent.voice.ParakeetTranscriber
 import com.buberlo.astraagent.voice.VoiceInputController
@@ -66,6 +82,9 @@ data class DashboardUiState(
     val remoteInfo: RemoteAccessInfo? = null,
     val remoteBusy: Boolean = false,
     val remoteError: String? = null,
+    val statusChecked: Boolean = false,
+    val runningTasks: Int = 0,
+    val noModelInstalled: Boolean = false,
     val daemonReachable: Boolean = false,
     val daemonVersion: String = "",
     val androidSdkInstalled: Boolean = false,
@@ -110,7 +129,11 @@ sealed interface TimelineItem {
         val ok: Boolean? = null,
         val durationMs: Long? = null,
         val inProgress: Boolean = true,
-    ) : TimelineItem
+        val turn: Int = 0,
+    ) : TimelineItem {
+        val builtApkPath: String?
+            get() = extractBuiltApkPath(name, ok == true, resultJson.orEmpty())
+    }
 
     data class Confirmation(val proposal: DeviceActionProposal) : TimelineItem {
         override val itemId = "action_${proposal.id}"
@@ -234,21 +257,28 @@ data class WorkspaceApksState(
     val pending: Pair<WorkspaceApk, File>? = null,
     val listError: String? = null,
     val installError: String? = null,
+    val errorPath: String? = null,
 ) {
-    val featured: WorkspaceApk?
-        get() = pending?.first ?: apks.maxByOrNull { it.modifiedAt }
+    fun resolve(path: String): WorkspaceApk? = apks.firstOrNull { it.path == path }
 }
 
 class AstraViewModel(app: Application) : AndroidViewModel(app) {
-    private val transcripts = Channel<String>(Channel.BUFFERED)
-    val voiceTranscripts = transcripts.receiveAsFlow()
+    private var recordingTarget: Pair<String, String?>? = null
     private val voiceModels = VoiceModelManager(app.filesDir)
     private val voice = VoiceInputController(
         viewModelScope, voiceModels, AndroidAudioRecorder(), ParakeetTranscriber(voiceModels.modelDir),
-    ) { transcripts.trySend(it) }
+    ) { transcript ->
+        recordingTarget?.let { (bot, task) ->
+            setDraft(appendTranscript(getDraft(bot, task), transcript), bot, task)
+        }
+    }
     val voiceState: StateFlow<VoiceInputState> = voice.state
 
-    fun startVoiceRecording() = voice.startRecording()
+    fun startVoiceRecording() {
+        if (voiceState.value != VoiceInputState.Idle || agent.value.isStreaming) return
+        recordingTarget = selectedBotId.value to agent.value.activeTaskId
+        voice.startRecording()
+    }
     fun stopVoiceRecording() = voice.stopRecording()
     fun cancelVoiceRecording() = voice.cancelRecording()
     fun downloadVoiceModel() = voice.downloadModel()
@@ -270,8 +300,113 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     )
     val dashboard: StateFlow<DashboardUiState> = _dashboard.asStateFlow()
 
-    private val _agent = MutableStateFlow(AgentUiState())
+    private val _agent = MutableStateFlow(
+        AgentUiState(incognito = prefs.defaultIncognito, handledActions = prefs.handledDeviceActions),
+    )
     val agent: StateFlow<AgentUiState> = _agent.asStateFlow()
+
+    private val _bots = MutableStateFlow(listOf(defaultBotAstra()))
+    val bots = _bots.asStateFlow()
+    private val latestBotTasks = MutableStateFlow<Map<String, TaskSummary>>(emptyMap())
+    private val pendingByTask = MutableStateFlow<Map<String, String>>(emptyMap())
+    val botStatuses = combine(latestBotTasks, pendingByTask) { latest, pending ->
+        latest.mapValues { it.value.status } + pending.values.associateWith { "waiting" }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
+
+    private fun trackPendingActions(state: AgentUiState) {
+        val task = state.activeTaskId ?: return
+        val pending = state.timeline.any { it is TimelineItem.Confirmation && "$task:${it.proposal.id}" !in state.handledActions }
+        pendingByTask.update { if (pending) it + (task to selectedBotId.value) else it - task }
+    }
+
+    private val _toolProfiles = MutableStateFlow<List<ToolProfileInfo>>(emptyList())
+    val toolProfiles = _toolProfiles.asStateFlow()
+    private val _selectedBotId = MutableStateFlow(prefs.selectedBotId)
+    val selectedBotId = _selectedBotId.asStateFlow()
+    private val _botSidebarExpanded = MutableStateFlow(prefs.botSidebarExpanded)
+    val botSidebarExpanded = _botSidebarExpanded.asStateFlow()
+    private val _defaultIncognito = MutableStateFlow(prefs.defaultIncognito)
+    val defaultIncognito = _defaultIncognito.asStateFlow()
+    private val _companionPane = MutableStateFlow<CompanionPane>(CompanionPane.None)
+    val companionPane = _companionPane.asStateFlow()
+    private val _activeSettingsCategory = MutableStateFlow(SettingsCategory.AI_ENGINE)
+    val activeSettingsCategory = _activeSettingsCategory.asStateFlow()
+    private val _settingsDetailVisible = MutableStateFlow(false)
+    val settingsDetailVisible = _settingsDetailVisible.asStateFlow()
+    fun showSettingsList() { _settingsDetailVisible.value = false }
+
+    private val settingsNavigation = Channel<Unit>(Channel.CONFLATED)
+    val settingsRequests = settingsNavigation.receiveAsFlow()
+    private val _botError = MutableStateFlow<String?>(null)
+    val botError = _botError.asStateFlow()
+    private val drafts = mutableStateMapOf<Pair<String, String>, String>()
+    private var botRefreshJob: Job? = null
+    private var historyJob: Job? = null
+    private var chatRequestJob: Job? = null
+    val tasksForSelectedBot = combine(agent.map { it.tasks }.distinctUntilChanged(), selectedBotId) { tasks, id ->
+        tasks.filter { it.botId == id }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    fun getDraft(botId: String = selectedBotId.value, taskId: String? = agent.value.activeTaskId): String =
+        drafts[botId to (taskId ?: "new")].orEmpty()
+
+    fun setDraft(text: String, botId: String = selectedBotId.value, taskId: String? = agent.value.activeTaskId) {
+        val key = botId to (taskId ?: "new")
+        if (text.isEmpty()) drafts.remove(key) else drafts[key] = text
+    }
+
+    fun setBotSidebarExpanded(expanded: Boolean) {
+        prefs.botSidebarExpanded = expanded
+        _botSidebarExpanded.value = expanded
+    }
+
+    fun setDefaultIncognito(enabled: Boolean) {
+        prefs.defaultIncognito = enabled
+        _defaultIncognito.value = enabled
+        _agent.update { if (it.activeTaskId == null && !it.isStreaming) it.copy(incognito = enabled) else it }
+    }
+
+    fun selectSettingsCategory(category: SettingsCategory) {
+        _activeSettingsCategory.value = category
+        _settingsDetailVisible.value = true
+    }
+
+    fun navigateToSettings(category: SettingsCategory) {
+        selectSettingsCategory(category)
+        settingsNavigation.trySend(Unit)
+    }
+
+    fun openCompanionPane(pane: CompanionPane) {
+        _companionPane.value = pane
+        if (pane == CompanionPane.Workspace) {
+            markWorkspaceSeen()
+            closeWorkspaceFile()
+            loadWorkspaceFiles()
+            refreshWorkspaceApks()
+        }
+    }
+
+    fun closeCompanionPane() = openCompanionPane(CompanionPane.None)
+
+    private val seenPaths = MutableStateFlow(prefs.seenWorkspacePaths)
+
+    fun markWorkspaceSeen() {
+        val paths = workspacePaths(agent.value.workspaceListing, workspaceApks.value.apks)
+        val seen = seenPaths.value + paths
+        if (seen != seenPaths.value) {
+            prefs.seenWorkspacePaths = seen
+            seenPaths.value = seen
+        }
+    }
+
+    fun markDeviceActionHandled(key: String, dismissed: Boolean = false) {
+        val handled = agent.value.handledActions + if (dismissed) setOf(key, "dismissed:$key") else setOf(key)
+        prefs.handledDeviceActions = handled
+        _agent.update { it.copy(handledActions = handled) }
+        trackPendingActions(agent.value)
+    }
+
+    fun isDeviceActionHandled(key: String) = key in agent.value.handledActions
 
     private val _setup = MutableStateFlow(SetupUiState())
     val setup: StateFlow<SetupUiState> = _setup.asStateFlow()
@@ -343,8 +478,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 withContext(Dispatchers.IO) { api.status() }
             }.onSuccess { status ->
+                if (!_dashboard.value.daemonReachable || status.runningTasks != _dashboard.value.runningTasks) {
+                    refreshBots()
+                    if (historyJob?.isActive != true) refreshTasks()
+                }
                 _dashboard.update { cur ->
                     cur.copy(
+                        statusChecked = true,
+                        runningTasks = status.runningTasks,
+                        noModelInstalled = !status.llamaServer.healthy && status.models.isNotEmpty() &&
+                            status.models.none { it.installed },
                         daemonReachable = true,
                         daemonVersion = status.daemonVersion,
                         llama = status.llamaServer,
@@ -360,7 +503,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 refreshWorkspaceApks()
                 reattachRunningJobs()
                 if (status.models.isNotEmpty()) {
-                    _setup.update { it.copy(models = status.models) }
+                    // Status omits catalog metadata. Preserve it only for matching downloads.
+                    _setup.update { setup ->
+                        val catalog = setup.models.associateBy { it.id }
+                        setup.copy(models = status.models.map { model ->
+                            val entry = catalog[model.id]
+                            if (entry == null || model.url == null || entry.url != model.url) model
+                            else model.copy(displayName = entry.displayName, checksumPinned = entry.checksumPinned,
+                                sizeBytes = if (model.installed) model.sizeBytes else entry.sizeBytes)
+                        })
+                    }
                     if (prefs.defaultModelPath.isBlank()) {
                         status.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path?.let {
                             prefs.defaultModelPath = it
@@ -371,6 +523,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 _dashboard.update {
                     it.copy(
                         remoteInfo = null,
+                        statusChecked = true,
+                        runningTasks = 0,
                         daemonReachable = false,
                         llama = LlamaServerStatus(),
                         allowExternalApps = false,
@@ -473,8 +627,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun engineWorking(): Boolean {
+        val state = dashboard.value
+        return state.benchmarkRunning || state.runningTasks > 0 || state.llama.isProcessing ||
+            agent.value.isStreaming || state.llama.status in setOf("loading", "starting")
+    }
+
     fun runBenchmark() {
-        if (_dashboard.value.benchmarkRunning) return
+        if (engineWorking()) return
         benchmarkJob = viewModelScope.launch {
             _dashboard.update { it.copy(benchmarkRunning = true, error = null) }
             runCatching {
@@ -501,12 +661,80 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Agent & Real-Time SSE Streaming ---
 
-    fun refreshTasks() {
-        viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.listTasks() } }
-                .onSuccess { list ->
-                    _agent.update { it.copy(tasks = list) }
+    fun refreshBots() {
+        botRefreshJob?.cancel()
+        botRefreshJob = viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { api.listBots() }
+                _bots.value = list
+                if (list.none { it.id == selectedBotId.value }) selectBot("astra")
+                _toolProfiles.value = withContext(Dispatchers.IO) { api.listToolProfiles() }
+                _botError.value = null
+                val recent = withContext(Dispatchers.IO) { api.listTasks() }
+                latestBotTasks.update { known ->
+                    known + recent.groupBy { it.botId }.mapValues { (_, rows) -> rows.maxBy { it.updatedAt } }
                 }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _botError.value = e.message
+            }
+        }
+    }
+
+    private val _savingBot = MutableStateFlow(false)
+    val savingBot = _savingBot.asStateFlow()
+
+    private fun changeBot(onSuccess: () -> Unit = {}, request: () -> Unit) {
+        if (_savingBot.value) return
+        val source = companionPane.value
+        _savingBot.value = true
+        _botError.value = null
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { request() }
+                if (source === companionPane.value) onSuccess()
+                refreshBots()
+                refreshTasks()
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _botError.value = if (e is HttpError && (e.code == 404 || e.code == 501)) {
+                    "Bot management requires a daemon with multi-bot support."
+                } else e.message ?: "Could not save bot"
+            } finally {
+                _savingBot.value = false
+            }
+        }
+    }
+
+    fun createBot(req: BotCreateRequest, onSuccess: () -> Unit = {}) = changeBot(onSuccess) { api.createBot(req) }
+    fun updateBot(id: String, req: BotUpdateRequest, onSuccess: () -> Unit = {}) = changeBot(onSuccess) { api.updateBot(id, req) }
+    fun deleteBot(id: String, chats: String = "keep", onSuccess: () -> Unit = {}) = changeBot(onSuccess) { check(api.deleteBot(id, chats)) }
+    fun resetBot(id: String, onSuccess: () -> Unit = {}) = changeBot(onSuccess) { api.resetBot(id) }
+
+    fun selectBot(botId: String) {
+        if (botId == selectedBotId.value || bots.value.none { it.id == botId }) return
+        prefs.selectedBotId = botId
+        _selectedBotId.value = botId
+        startNewTask()
+        _agent.update { it.copy(tasks = emptyList()) }
+        loadHistory(openLatest = true)
+    }
+
+    fun refreshTasks() = loadHistory(openLatest = false)
+
+    private fun loadHistory(openLatest: Boolean) {
+        historyJob?.cancel()
+        val id = selectedBotId.value
+        historyJob = viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { api.listTasks(botId = id) }.filter { it.botId == id }
+                list.maxByOrNull { it.updatedAt }?.let { latest -> latestBotTasks.update { it + (id to latest) } }
+                _agent.update { it.copy(tasks = list) }
+                if (openLatest) list.maxByOrNull { it.updatedAt }?.let { selectTask(it.id) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (openLatest) _agent.update { it.copy(error = e.message) }
+            }
         }
     }
 
@@ -518,11 +746,9 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun deleteMemory(id: String) = withContext(Dispatchers.IO) { api.deleteMemory(id) }
 
-    fun handleAction(id: String) {
-        _agent.update { it.copy(handledActions = it.handledActions + id) }
-    }
-
-    fun startNewTask(incognito: Boolean = false) {
+    fun startNewTask(incognito: Boolean = defaultIncognito.value) {
+        historyJob?.cancel()
+        chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
         _agent.update {
@@ -540,12 +766,18 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectTask(taskId: String) {
+        if (agent.value.activeTaskId == taskId && agent.value.isStreaming) return
+        chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
-        viewModelScope.launch {
+        chatRequestJob = viewModelScope.launch {
             _agent.update { it.copy(error = null) }
             runCatching { withContext(Dispatchers.IO) { api.getTask(taskId) } }
                 .onSuccess { detail ->
+                    if (detail.botId != selectedBotId.value) {
+                        _agent.update { it.copy(error = "This chat belongs to another bot.") }
+                        return@launch
+                    }
                     val rebuilt = buildTimelineFromDetail(detail)
                     val maxSeq = detail.events.maxOfOrNull { it.seq } ?: 0
                     val stillRunning = detail.status == "running"
@@ -561,10 +793,12 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                             error = detail.error,
                         )
                     }
+                    trackPendingActions(agent.value)
                     if (stillRunning) {
                         attachTaskStream(detail.id, afterSeq = maxSeq)
                     }
                 }.onFailure { err ->
+                    ensureActive()
                     _agent.update { it.copy(error = "Failed to load task: ${err.message}") }
                 }
         }
@@ -574,8 +808,12 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         val text = input.trim()
         if (text.isEmpty() || _agent.value.isStreaming) return
 
+        historyJob?.cancel()
+        chatRequestJob?.cancel()
+        val botId = selectedBotId.value
         val incognito = _agent.value.incognito
         val existingTaskId = _agent.value.activeTaskId
+        setDraft("")
         val userBubble = TimelineItem.UserBubble(itemId = "user_${UUID.randomUUID()}", text = text)
         _agent.update {
             it.copy(
@@ -586,16 +824,21 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-        viewModelScope.launch {
+        chatRequestJob = viewModelScope.launch {
             runCatching {
                 withContext(Dispatchers.IO) {
                     if (existingTaskId == null) {
-                        api.createTask(prompt = text, incognito = incognito)
+                        api.createTask(prompt = text, incognito = incognito, botId = botId)
                     } else {
                         api.sendTaskMessage(id = existingTaskId, content = text)
                     }
                 }
             }.onSuccess { created ->
+                // Keep text entered while POST /tasks was in flight with the new conversation.
+                if (existingTaskId == null) {
+                    setDraft(getDraft(botId, null), botId, created.taskId)
+                    setDraft("", botId, null)
+                }
                 val afterSeq = if (existingTaskId == null) 0 else _agent.value.lastSeq
                 _agent.update {
                     it.copy(
@@ -608,6 +851,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 refreshTasks()
                 attachTaskStream(created.taskId, afterSeq = afterSeq)
             }.onFailure { err ->
+                ensureActive()
                 _agent.update {
                     it.copy(
                         isStreaming = false,
@@ -648,6 +892,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     try {
                         api.streamTaskEvents(taskId = taskId, afterSeq = cursor).collect { event ->
                             _agent.update { applyTaskEvent(it, event) }
+                            if (event is AstraTaskEvent.DeviceAction) trackPendingActions(agent.value)
                             attempt = 0
                         }
                         lastError = "Task stream ended before done or error"
@@ -721,6 +966,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                             }
                         it.copy(isStreaming = false, timeline = finalized)
                     }
+                    trackPendingActions(agent.value)
                     refreshTasks()
                     refreshWorkspaceApks()
                 }
@@ -729,6 +975,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _workspaceApks = MutableStateFlow(WorkspaceApksState())
     val workspaceApks = _workspaceApks.asStateFlow()
+    val unseenWorkspaceCount = combine(
+        agent.map { it.workspaceListing }.distinctUntilChanged(),
+        workspaceApks.map { it.apks }.distinctUntilChanged(),
+        seenPaths,
+    ) { listing, builds, seen ->
+        workspacePaths(listing, builds).count { it !in seen }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+
     private var apkListJob: Job? = null
 
     fun refreshWorkspaceApks() {
@@ -748,7 +1002,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         if (_workspaceApks.value.downloading != null) return
         viewModelScope.launch {
             val cached = _workspaceApks.value.pending?.takeIf { it.first == apk && it.second.isFile }?.second
-            _workspaceApks.update { it.copy(downloading = apk.path, pending = null, installError = null) }
+            _workspaceApks.update { it.copy(downloading = apk.path, errorPath = apk.path, pending = null, installError = null) }
             try {
                 val file = cached ?: withContext(Dispatchers.IO) {
                     api.downloadWorkspaceApk(apk, getApplication<Application>().cacheDir)
@@ -802,8 +1056,11 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private var previewJob: Job? = null
+
     fun openWorkspaceFile(relPath: String) {
-        viewModelScope.launch {
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch {
             _agent.update { it.copy(workspaceFileLoading = true, workspaceError = null) }
             runCatching {
                 withContext(Dispatchers.IO) { api.readWorkspaceFile(relPath) }
@@ -816,6 +1073,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }.onFailure { err ->
+                ensureActive()
                 _agent.update {
                     it.copy(
                         workspaceFileLoading = false,
@@ -827,7 +1085,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeWorkspaceFile() {
-        _agent.update { it.copy(selectedWorkspaceFile = null) }
+        previewJob?.cancel()
+        _agent.update { it.copy(selectedWorkspaceFile = null, workspaceFileLoading = false, workspaceError = null) }
     }
 
     // --- Setup, Termux Bridge, Jobs & Models ---
@@ -999,12 +1258,17 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         _setup.update { it.copy(fallbackBanner = null) }
     }
 
-    fun refreshModels() {
+    fun refreshModels(useAfterDownload: String? = null) {
         viewModelScope.launch {
             _setup.update { it.copy(modelsLoading = true, error = null) }
             runCatching { withContext(Dispatchers.IO) { api.listModels() } }
                 .onSuccess { list ->
                     _setup.update { it.copy(models = list, modelsLoading = false) }
+                    if (useAfterDownload != null) {
+                        val installed = list.find { it.id == useAfterDownload && it.installed && !it.path.isNullOrBlank() }
+                        if (installed != null && !engineWorking()) loadModel(installed)
+                        else _setup.update { it.copy(statusMessage = "Select Use in GGUF Models when the engine is idle.") }
+                    }
                 }.onFailure { err ->
                     _setup.update {
                         it.copy(
@@ -1016,13 +1280,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun downloadModel(model: ModelInfo) {
+    fun downloadModel(model: ModelInfo, useAfterDownload: Boolean = false) {
         if (_setup.value.downloadingModels.containsKey(model.id)) return
         _setup.update { it.copy(modelErrors = it.modelErrors - model.id) }
         startDaemonJob(
             kind = "download-model",
             title = "Download ${model.displayName}",
             modelId = model.id,
+            useAfterDownload = useAfterDownload,
         ) {
             api.startModelDownload(model.id, model.url)
         }
@@ -1066,6 +1331,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         kind: String,
         title: String,
         modelId: String? = null,
+        useAfterDownload: Boolean = false,
         starter: () -> String,
     ) {
         viewModelScope.launch {
@@ -1088,7 +1354,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                                 },
                         )
                     }
-                    watchJobStream(jobId, modelId)
+                    watchJobStream(jobId, modelId, useAfterDownload)
                 }.onFailure { err ->
                     _setup.update { it.copy(error = "$title failed: ${err.message}") }
                 }
@@ -1126,7 +1392,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             }
     }
 
-    private fun watchJobStream(jobId: String, modelId: String?) {
+    private fun watchJobStream(jobId: String, modelId: String?, useAfterDownload: Boolean = false) {
         jobStreamJobs[jobId]?.cancel()
         jobStreamJobs[jobId] =
             viewModelScope.launch {
@@ -1209,7 +1475,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                                 state
                             }
                         }
-                        refreshModels()
+                        val completed = _setup.value.activeJobs[jobId]?.status == "completed"
+                        refreshModels(modelId.takeIf { completed && useAfterDownload })
                     }
                     refreshStatus()
                     jobStreamJobs.remove(jobId)
@@ -1475,13 +1742,17 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         voice.release()
-        transcripts.close()
         activeTaskStreamJob?.cancel()
         logStreamJob?.cancel()
         jobStreamJobs.values.forEach { it.cancel() }
         jobStreamJobs.clear()
         super.onCleared()
     }
+}
+
+internal fun workspacePaths(listing: WorkspaceListing?, apks: List<WorkspaceApk>): Set<String> = buildSet {
+    listing?.entries?.filterNot { it.isDir }?.forEach { add(it.relPath) }
+    apks.forEach { add(it.path) }
 }
 
 internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
@@ -1496,13 +1767,24 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
                 cards[ev.seq] = TimelineItem.ToolCallCard(
                     itemId = "tool_${ev.callId}_${ev.seq}",
                     callId = ev.callId,
+                    turn = ev.turn,
                     name = ev.name,
                     argumentsJson = ev.argumentsJson,
                     inProgress = detail.status == "running" && ev.turn == detail.currentTurn,
                 )
             }
             is AstraTaskEvent.ToolResult -> {
-                val seq = calls[ev.turn to ev.callId]?.lastOrNull() ?: continue
+                val queue = calls.getOrPut(ev.turn to ev.callId) { ArrayDeque() }
+                val seq = queue.lastOrNull() ?: ev.seq.also {
+                    queue.addLast(it)
+                    cards[it] = TimelineItem.ToolCallCard(
+                        itemId = "tool_res_${ev.callId}_${ev.seq}",
+                        callId = ev.callId,
+                        name = ev.name,
+                        argumentsJson = "{}",
+                        turn = ev.turn,
+                    )
+                }
                 cards[seq] = cards.getValue(seq).copy(
                     resultJson = ev.resultJson,
                     ok = ev.ok,
@@ -1545,10 +1827,12 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
                             ?: TimelineItem.ToolCallCard(
                                 itemId = "tool_msg_${msg.id}",
                                 callId = cid,
+                                turn = msg.turn,
                                 name = msg.name ?: "tool",
                                 argumentsJson = "{}",
                                 resultJson = msg.content,
-                                ok = !msg.content.contains("\"error\""),
+                                // A history message alone does not confirm a successful build.
+                                ok = if (msg.name == "build_android_apk") null else !msg.content.contains("\"error\""),
                                 inProgress = false,
                             )
                     items.add(card)
@@ -1556,6 +1840,9 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
             }
         }
         if (detail.messages.getOrNull(index + 1)?.turn != msg.turn) {
+            // Some batches have results but no persisted tool messages yet.
+            cards.values.filter { it.turn == msg.turn }.forEach { items.add(it) }
+            cards.entries.removeAll { it.value.turn == msg.turn }
             actions.remove(msg.turn)?.forEach { items.add(TimelineItem.Confirmation(it.proposal)) }
         }
     }
@@ -1734,6 +2021,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
                 TimelineItem.ToolCallCard(
                     itemId = "tool_${event.callId}_${event.seq}",
                     callId = event.callId,
+                    turn = event.turn,
                     name = event.name,
                     argumentsJson = event.argumentsJson,
                     inProgress = true,
@@ -1745,7 +2033,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
 
         is AstraTaskEvent.ToolResult -> {
             val idx =
-                list.indexOfLast { it is TimelineItem.ToolCallCard && it.callId == event.callId }
+                list.indexOfLast { it is TimelineItem.ToolCallCard && it.callId == event.callId && it.turn == event.turn }
             if (idx >= 0) {
                 val existing = list[idx] as TimelineItem.ToolCallCard
                 list[idx] =
@@ -1760,6 +2048,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
                     TimelineItem.ToolCallCard(
                         itemId = "tool_res_${event.callId}_${event.seq}",
                         callId = event.callId,
+                        turn = event.turn,
                         name = event.name,
                         argumentsJson = "{}",
                         resultJson = event.resultJson,

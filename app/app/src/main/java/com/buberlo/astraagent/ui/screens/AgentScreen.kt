@@ -1,674 +1,302 @@
 package com.buberlo.astraagent.ui.screens
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.material.icons.filled.Alarm
-import androidx.compose.material.icons.filled.CalendarToday
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
-import androidx.compose.ui.platform.LocalContext
-import com.buberlo.astraagent.data.DeviceActionProposal
-import com.buberlo.astraagent.data.DeviceActionType
-import com.buberlo.astraagent.ui.runDeviceAction
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.*
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Build
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.History
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.StopCircle
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.buberlo.astraagent.ui.starterPrompts
+import com.buberlo.astraagent.data.*
+import com.buberlo.astraagent.ui.CompanionPane
+import com.buberlo.astraagent.ui.runDeviceAction
+import com.buberlo.astraagent.ui.shouldAutoCollapseBotSidebar
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.ui.toolLabel
-import com.buberlo.astraagent.ui.workspaceBreadcrumbs
-import com.buberlo.astraagent.ui.workspaceChildren
+import com.buberlo.astraagent.viewmodel.AgentUiState
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.TimelineItem
-import com.buberlo.astraagent.voice.VoiceInputState
-import com.buberlo.astraagent.voice.appendTranscript
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AgentScreen(vm: AstraViewModel) {
     val state by vm.agent.collectAsState()
-    val apks by vm.workspaceApks.collectAsState()
     val dashboard by vm.dashboard.collectAsState()
+    val bots by vm.bots.collectAsState()
+    val botId by vm.selectedBotId.collectAsState()
+    val bot = bots.find { it.id == botId } ?: defaultBotAstra()
+    val pane by vm.companionPane.collectAsState()
+    val expanded by vm.botSidebarExpanded.collectAsState()
+    val wide = LocalWideLayout.current
+    val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var switcher by rememberSaveable { mutableStateOf(false) }
+    var focusPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var attaching by rememberSaveable { mutableStateOf(false) }
+    fun workspace(path: String? = null, attach: Boolean = false) {
+        focusPath = path
+        attaching = attach
+        vm.openCompanionPane(CompanionPane.Workspace)
+    }
     LaunchedEffect(dashboard.daemonReachable, state.isStreaming) {
         if (dashboard.daemonReachable && !state.isStreaming) vm.loadWorkspaceFiles(state.workspaceListing?.path ?: ".")
     }
-    var prompt by rememberSaveable { mutableStateOf("") }
-    val voice by vm.voiceState.collectAsState()
-    LaunchedEffect(vm) {
-        vm.voiceTranscripts.collect { prompt = appendTranscript(prompt, it) }
-    }
-    var showTasksSheet by remember { mutableStateOf(false) }
-    var showWorkspaceSheet by remember { mutableStateOf(false) }
-    val listState = rememberLazyListState()
-
-    LaunchedEffect(state.timeline.size, state.isStreaming) {
-        if (state.timeline.isNotEmpty()) {
-            listState.animateScrollToItem(state.timeline.size)
+    BackHandler(pane != CompanionPane.None) { vm.closeCompanionPane() }
+    val panel: @Composable () -> Unit = {
+        when (val current = pane) {
+            is CompanionPane.BotEditor -> key(current.botId) { BotEditorSheet(vm, current.botId) }
+            CompanionPane.Workspace -> WorkspacePanel(vm, focusPath, attaching)
+            CompanionPane.None -> Unit
         }
     }
-
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .padding(horizontal = if (LocalWideLayout.current) 48.dp else 0.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(Modifier.weight(1f)) {
-                Surface(
-                    onClick = {
-                        vm.refreshTasks()
-                        showTasksSheet = true
-                    },
-                    color = AstraPalette.SurfaceVariant,
-                    shape = CircleShape,
-                ) {
-                    Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(state.activeTaskTitle, Modifier.weight(1f, fill = false),
-                            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Icon(Icons.Default.ExpandMore, "Task History", Modifier.size(18.dp))
-                    }
-                }
-            }
-            var confirmMode by remember { mutableStateOf(false) }
-            FilterChip(
-                selected = state.incognito,
-                enabled = !state.isStreaming,
-                onClick = {
-                    if (state.activeTaskId == null) vm.startNewTask(!state.incognito) else confirmMode = true
-                },
-                leadingIcon = { Icon(Icons.Default.VisibilityOff, null, Modifier.size(16.dp)) },
-                label = { Text(if (state.incognito) "Incognito · On" else "Incognito") },
-            )
-            if (confirmMode) {
-                AlertDialog(
-                    onDismissRequest = { confirmMode = false },
-                    title = { Text(if (state.incognito) "Resume memory?" else "Pause memory?") },
-                    text = { Text("Switching modes starts a new chat. Your current chat stays in history.") },
-                    confirmButton = {
-                        TextButton(onClick = {
-                            confirmMode = false
-                            vm.startNewTask(!state.incognito)
-                        }) { Text("New chat") }
-                    },
-                    dismissButton = { TextButton(onClick = { confirmMode = false }) { Text("Cancel") } },
-                )
-            }
-            IconButton(onClick = {
-                vm.startNewTask(state.incognito)
-                prompt = ""
-            }) { Icon(Icons.Default.Add, "New chat") }
-            IconButton(onClick = {
-                vm.closeWorkspaceFile()
-                vm.loadWorkspaceFiles()
-                vm.refreshWorkspaceApks()
-                showWorkspaceSheet = true
-            }) {
-                Box {
-                    Icon(Icons.Default.FolderOpen, "Workspace")
-                    if (!state.workspaceListing?.entries.isNullOrEmpty() || apks.featured != null) {
-                        Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(AstraPalette.Cyan, CircleShape))
-                    }
-                }
-            }
+    BoxWithConstraints(Modifier.fillMaxSize().background(AstraPalette.Background)) {
+        val auto = shouldAutoCollapseBotSidebar((maxWidth + 84.dp).value.toInt(), pane != CompanionPane.None, ime)
+        val sidebar = wide && expanded && !auto
+        fun openBots() {
+            vm.refreshBots()
+            vm.refreshTasks()
+            if (wide && !auto && !sidebar) vm.setBotSidebarExpanded(true) else switcher = true
         }
-
-        state.error?.takeUnless { it == (state.timeline.lastOrNull() as? TimelineItem.ErrorCard)?.message }?.let { message ->
-            val reconnecting = message.startsWith("Stream interrupted")
-            val color = if (reconnecting) AstraPalette.Amber else AstraPalette.Crimson
-            Surface(color = color.copy(alpha = 0.12f), modifier = Modifier.fillMaxWidth()) {
-                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (reconnecting) {
-                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = color)
-                        Spacer(Modifier.width(8.dp))
+        Row(Modifier.fillMaxSize()) {
+            if (sidebar) {
+                Row(Modifier.width(272.dp)) {
+                    Box(Modifier.weight(1f)) { BotSidebar(vm, { vm.setBotSidebarExpanded(false) }, {}) }
+                    VerticalDivider(color = AstraPalette.Hairline)
+                }
+            }
+            Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
+                ChatTopBar(vm, state, bot, sidebar, ::openBots, { workspace() })
+                Column(Modifier.widthIn(max = 800.dp).fillMaxSize()) {
+                    state.error?.takeUnless { it == (state.timeline.lastOrNull() as? TimelineItem.ErrorCard)?.message }?.let {
+                        Text(it, Modifier.padding(12.dp), color = AstraPalette.Amber, maxLines = 3)
                     }
-                    Text(message, color = color, style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-
-        // Timeline
-        if (state.timeline.isEmpty()) {
-            val columns = if (LocalWideLayout.current) 2 else 1
-            Column(
-                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
-            ) {
-                Text("What can I help you build?", style = MaterialTheme.typography.headlineSmall)
-                Text("Runs privately on this device.", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
-                Spacer(Modifier.height(12.dp))
-                starterPrompts.chunked(columns).forEach { prompts ->
-                    Row(Modifier.widthIn(max = if (columns == 2) 640.dp else 360.dp).fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        prompts.forEach { starter ->
-                            Surface(
-                                onClick = { vm.sendAgentPrompt(starter.prompt) },
-                                enabled = !state.isStreaming,
-                                modifier = Modifier.weight(1f),
-                                shape = MaterialTheme.shapes.large,
-                                color = AstraPalette.SurfaceVariant,
-                            ) {
-                                Text(starter.label, Modifier.padding(14.dp), style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        if (state.timeline.isEmpty()) EmptyChat(bot, vm, ime)
+                        else key(botId, state.activeTaskId) { Timeline(vm, state) { workspace(it) } }
                     }
+                    ChatComposer(vm, state, bot.name) { workspace(attach = true) }
                 }
             }
-        } else {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                item { Spacer(Modifier.height(4.dp)) }
-                items(state.timeline, key = { it.itemId }) { item ->
-                    when (item) {
-                        is TimelineItem.Confirmation -> if (item.proposal.id !in state.handledActions) {
-                            ConfirmationCard(item.proposal) { vm.handleAction(item.proposal.id) }
-                        }
-                        is TimelineItem.UserBubble -> UserBubbleView(item)
-                        is TimelineItem.AssistantBubble -> AssistantBubbleView(item)
-                        is TimelineItem.ToolCallCard -> ToolCallCardView(item, vm)
-                        is TimelineItem.StepChip -> StepChipView(item)
-                        is TimelineItem.ErrorCard -> ErrorCardView(item)
-                    }
-                }
-                item { Spacer(Modifier.height(6.dp)) }
-            }
-        }
-
-        // Reserve room for the composer when the keyboard reduces the available height.
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val reserve = when (voice) {
-                is VoiceInputState.Recording, is VoiceInputState.Error -> 152.dp
-                VoiceInputState.Transcribing -> 120.dp
-                else -> 96.dp
-            }
-            val bannerHeight = (maxHeight - reserve).coerceIn(0.dp, 240.dp)
-            if (bannerHeight >= 48.dp) {
-                Box(Modifier.heightIn(max = bannerHeight).verticalScroll(rememberScrollState())) {
-                    BuiltApksCard(vm)
-                }
-            }
-        }
-        VoiceStatus(vm, voice)
-        if (voice !is VoiceInputState.Recording) Surface(
-            color = AstraPalette.SurfaceVariant,
-            shape = RoundedCornerShape(28.dp),
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-        ) {
-            Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                TextField(
-                    value = prompt,
-                    onValueChange = { prompt = it },
-                    modifier = Modifier.weight(1f),
-                    placeholder = {
-                        Text(
-                            if (state.incognito) {
-                                "Memory paused · Chat history saved"
-                            } else if (state.activeTaskId == null) {
-                                "Ask Astra to build or run something…"
-                            } else {
-                                "Send follow-up reply…"
-                            },
-                            color = AstraPalette.Secondary,
-                        )
-                    },
-                    maxLines = 4,
-                    shape = RoundedCornerShape(24.dp),
-                    colors =
-                        TextFieldDefaults.colors(
-                            focusedIndicatorColor = Color.Transparent,
-                            unfocusedIndicatorColor = Color.Transparent,
-                            focusedContainerColor = AstraPalette.SurfaceVariant,
-                            unfocusedContainerColor = AstraPalette.SurfaceVariant,
-                        ),
-                )
-                VoiceMic(vm, voice)
-                Button(
-                    onClick = {
-                        if (state.isStreaming) {
-                            vm.cancelActiveTask()
-                        } else {
-                            vm.sendAgentPrompt(prompt)
-                            prompt = ""
-                        }
-                    },
-                    enabled = if (state.isStreaming) state.activeTaskId != null else prompt.isNotBlank(),
-                    shape = CircleShape,
-                    contentPadding = PaddingValues(0.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (state.isStreaming) AstraPalette.Crimson else AstraPalette.Primary,
-                        contentColor = AstraPalette.OnPrimary,
-                    ),
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    if (state.isStreaming) {
-                        Icon(Icons.Default.StopCircle, contentDescription = "Stop task")
-                    } else {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send")
+            if (wide) {
+                val width = if (pane is CompanionPane.BotEditor) 440.dp else 420.dp
+                AnimatedVisibility(pane != CompanionPane.None, enter = expandHorizontally(expandFrom = Alignment.End) +
+                    slideInHorizontally { it }, exit = ExitTransition.None) {
+                    Row(Modifier.width(width).fillMaxHeight().background(AstraPalette.Surface)) {
+                        VerticalDivider(color = AstraPalette.Hairline)
+                        panel()
                     }
                 }
             }
         }
     }
-
-    // Task Switcher Bottom Sheet
-    if (showTasksSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showTasksSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = AstraPalette.Surface,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "Task History",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Button(
-                        onClick = {
-                            vm.startNewTask()
-                            prompt = ""
-                            showTasksSheet = false
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = AstraPalette.Primary,
-                                contentColor = AstraPalette.OnPrimary,
-                            ),
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("New chat")
-                    }
-                }
-
-                if (state.tasks.isEmpty()) {
-                    Text(
-                        "No saved tasks yet.",
-                        color = AstraPalette.Secondary,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(vertical = 16.dp),
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().height(340.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(state.tasks, key = { it.id }) { task ->
-                            val selected = task.id == state.activeTaskId
-                            val dotColor =
-                                when (task.status) {
-                                    "completed" -> AstraPalette.Emerald
-                                    "running" -> AstraPalette.Amber
-                                    "cancelled" -> AstraPalette.Muted
-                                    else -> AstraPalette.Crimson
-                                }
-                            Surface(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            vm.selectTask(task.id)
-                                            showTasksSheet = false
-                                        },
-                                color = if (selected) AstraPalette.Cyan.copy(alpha = 0.08f) else AstraPalette.SurfaceVariant,
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Box(
-                                        modifier =
-                                            Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(dotColor),
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = task.title,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = AstraPalette.Primary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = "${task.status} · turn ${task.currentTurn}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = AstraPalette.Secondary,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(16.dp))
-            }
+    if (switcher) {
+        ModalBottomSheet(onDismissRequest = { switcher = false }, containerColor = AstraPalette.Background,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            BotSidebar(vm, { switcher = false }, { switcher = false })
         }
-    }
-
-    // Workspace Inspector Bottom Sheet
-    if (showWorkspaceSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showWorkspaceSheet = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            containerColor = AstraPalette.Surface,
-        ) {
-            WorkspaceInspectorSheetContent(vm = vm, onClose = { showWorkspaceSheet = false })
-        }
+    } else if (!wide && pane != CompanionPane.None) {
+        ModalBottomSheet(onDismissRequest = vm::closeCompanionPane, containerColor = AstraPalette.Surface,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { panel() }
     }
 }
 
 @Composable
-private fun WorkspaceInspectorSheetContent(
-    vm: AstraViewModel,
-    onClose: () -> Unit,
-) {
-    val state by vm.agent.collectAsState()
-    val selectedFile = state.selectedWorkspaceFile
-    val directory = state.workspaceListing?.path ?: "."
-    val crumbs = workspaceBreadcrumbs(directory)
-    val canGoBack = selectedFile != null || crumbs.size > 1
-    fun goBack() {
-        if (selectedFile != null) vm.closeWorkspaceFile()
-        else if (crumbs.size > 1) vm.loadWorkspaceFiles(crumbs[crumbs.lastIndex - 1].path)
+private fun ChatTopBar(vm: AstraViewModel, state: AgentUiState, bot: Bot, sidebar: Boolean, openBots: () -> Unit, workspace: () -> Unit) {
+    val unseen by vm.unseenWorkspaceCount.collectAsState()
+    var menu by remember { mutableStateOf(false) }
+    var confirm by remember { mutableStateOf<String?>(null) }
+    BoxWithConstraints(Modifier.fillMaxWidth().height(56.dp)) {
+        val compact = maxWidth < 350.dp || (maxWidth < 390.dp && state.incognito)
+        Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+            if (!sidebar) IconButton(onClick = openBots) { Icon(Icons.Default.Menu, "Show bots") }
+            Row(Modifier.weight(1f).height(48.dp).clickable(onClick = openBots).padding(start = 4.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                BotAvatarView(bot)
+                Text(bot.name, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Icon(Icons.Default.ExpandMore, "Switch bot", Modifier.size(18.dp))
+            }
+            if (!compact) IconButton(onClick = { vm.startNewTask() }) { Icon(Icons.Default.Edit, "New chat") }
+            if (state.incognito) {
+                Surface(onClick = { confirm = "mode" }, enabled = !state.isStreaming,
+                    color = AstraPalette.Incognito.copy(alpha = .16f), shape = CircleShape) {
+                    Text("Incognito", Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        style = MaterialTheme.typography.labelMedium, color = AstraPalette.Incognito)
+                }
+            } else IconButton(onClick = { confirm = "mode" }, enabled = !state.isStreaming) {
+                Icon(Icons.Default.VisibilityOff, "Incognito", tint = AstraPalette.Secondary)
+            }
+            IconButton(onClick = workspace) {
+                Box {
+                    Icon(Icons.Default.FolderOpen, "Workspace")
+                    if (unseen > 0) Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(AstraPalette.Accent, CircleShape))
+                }
+            }
+            Box {
+                IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Chat options") }
+                DropdownMenu(menu, { menu = false }) {
+                    if (compact) DropdownMenuItem({ Text("New chat") }, { menu = false; vm.startNewTask() })
+                    DropdownMenuItem({ Text("Bot settings") }, {
+                        menu = false
+                        vm.openCompanionPane(CompanionPane.BotEditor(bot.id))
+                    })
+                    DropdownMenuItem({ Text("Clear chat") }, { menu = false; confirm = "clear" }, enabled = !state.isStreaming)
+                }
+            }
+        }
     }
-    BackHandler(enabled = canGoBack) { goBack() }
+    confirm?.let { action ->
+        val mode = action == "mode"
+        AlertDialog(onDismissRequest = { confirm = null },
+            title = { Text(if (!mode) "Clear chat?" else if (state.incognito) "Resume memory?" else "Start incognito chat?") },
+            text = { Text(if (mode && !state.incognito) "Memory paused · Chat history saved. This starts a new chat."
+                else "Start a new chat? Your current chat stays in history.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = null
+                    if (!mode) vm.setDraft("")
+                    vm.startNewTask(if (mode) !state.incognito else state.incognito)
+                }) { Text("New chat") }
+            }, dismissButton = { TextButton(onClick = { confirm = null }) { Text("Cancel") } })
+    }
+}
 
-    Column(
-        modifier =
-            Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.82f)
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.weight(1f),
-            ) {
-                if (canGoBack) {
-                    IconButton(onClick = ::goBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
-                Column {
-                    Text(
-                        text = selectedFile?.path ?: "Agent Workspace",
-                        fontFamily = if (selectedFile != null) FontFamily.Monospace else FontFamily.Default,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text =
-                            if (selectedFile != null) {
-                                formatByteSize(selectedFile.sizeBytes) +
-                                    if (selectedFile.truncated) " (truncated)" else ""
-                            } else {
-                                state.workspaceListing?.root?.ifBlank { "~/astra-workspace" }
-                                    ?: "~/astra-workspace"
-                            },
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
-                        color = AstraPalette.Secondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            Row {
-                if (selectedFile != null) {
-                    IconButton(
-                        onClick = { vm.termuxBridge.copyToClipboard(selectedFile.path, selectedFile.content) },
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy file")
-                    }
-                } else {
-                    IconButton(onClick = {
-                        vm.loadWorkspaceFiles(directory)
-                        vm.refreshWorkspaceApks()
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Refresh workspace")
-                    }
-                }
-                IconButton(onClick = onClose) {
-                    Icon(Icons.Default.Close, contentDescription = "Close")
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EmptyChat(bot: Bot, vm: AstraViewModel, ime: Boolean) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("What can I help you do?", style = MaterialTheme.typography.headlineSmall)
+        Text(if (bot.id == "astra") "Running on your tablet" else listOf(bot.name, bot.description).filter(String::isNotBlank).joinToString(" · "),
+            Modifier.padding(vertical = 10.dp), color = AstraPalette.Secondary)
+        if (!ime && vm.getDraft().isBlank()) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), maxItemsInEachRow = 2) {
+                bot.starterPrompts.forEach { prompt ->
+                    SuggestionChip(onClick = { vm.setDraft(prompt) }, label = { Text(prompt) })
                 }
             }
         }
+    }
+}
 
-        if (selectedFile == null) {
-            BuiltApksCard(vm, workspace = true)
-            val apkState by vm.workspaceApks.collectAsState()
-            apkState.listError?.let { Text(it, color = AstraPalette.Crimson) }
-        }
-        state.workspaceError?.let { err ->
-            Text(err, color = AstraPalette.Crimson, style = MaterialTheme.typography.bodySmall)
-        }
+internal fun groupActivity(timeline: List<TimelineItem>): List<List<TimelineItem>> {
+    val groups = mutableListOf<MutableList<TimelineItem>>()
+    var activity = false
+    for (item in timeline) {
+        val step = item is TimelineItem.ToolCallCard || item is TimelineItem.StepChip
+        if (step && activity) groups.last().add(item) else groups.add(mutableListOf(item))
+        activity = step
+    }
+    return groups
+}
 
-        when {
-            state.workspaceFileLoading || state.workspaceLoading -> {
-                Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = AstraPalette.Cyan)
+@Composable
+private fun Timeline(vm: AstraViewModel, state: AgentUiState, openBuild: (String) -> Unit) {
+    val groups = remember(state.timeline) { groupActivity(state.timeline) }
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    var follow by remember { mutableStateOf(true) }
+    val threshold = with(LocalDensity.current) { 64.dp.roundToPx() }
+    LaunchedEffect(list, threshold) {
+        snapshotFlow {
+            val info = list.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            val nearEnd = last != null && last.index >= info.totalItemsCount - 2 &&
+                last.offset + last.size <= info.viewportEndOffset + threshold
+            list.isScrollInProgress to nearEnd
+        }.collect { (scrolling, nearEnd) ->
+            if (scrolling || nearEnd) follow = nearEnd
+        }
+    }
+    suspend fun latest() {
+        list.scrollToItem(groups.size)
+    }
+    LaunchedEffect(state.timeline) { if (follow && !list.isScrollInProgress) latest() }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize().padding(horizontal = 12.dp), state = list,
+            contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            itemsIndexed(groups, key = { _, group -> group.first().itemId }) { index, group ->
+                when (val item = group.first()) {
+                    is TimelineItem.UserBubble -> UserBubbleView(item)
+                    is TimelineItem.AssistantBubble -> AssistantBubbleView(item)
+                    is TimelineItem.Confirmation -> DeviceActionCard(vm, state, item.proposal)
+                    is TimelineItem.ErrorCard -> ErrorCardView(item, vm, state)
+                    else -> AgentActivityGroup(vm, group, state.isStreaming && index == groups.lastIndex, openBuild)
                 }
             }
+            // A stable end target also works when the last response is taller than the viewport.
+            item(key = "end") { Spacer(Modifier.height(1.dp)) }
+        }
+        if (!follow && list.canScrollForward) FilledTonalButton(
+            onClick = { scope.launch { latest(); follow = true } }, modifier = Modifier.align(Alignment.BottomCenter),
+        ) { Text("↓ Latest") }
+    }
+}
 
-            selectedFile != null -> {
-                Surface(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    color = AstraPalette.Background,
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    if (selectedFile.isBinary) {
-                        Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
-                            Text(
-                                "Binary file (${formatByteSize(selectedFile.sizeBytes)}) cannot be previewed as text.",
-                                color = AstraPalette.Secondary,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                    } else {
-                        Box(
-                            modifier =
-                                Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .horizontalScroll(rememberScrollState())
-                                    .padding(12.dp),
-                        ) {
-                            Text(
-                                text = selectedFile.content.ifEmpty { "(empty file)" },
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                                color = AstraPalette.Primary,
-                            )
-                        }
-                    }
-                }
-            }
+internal fun activitySummary(group: List<TimelineItem>, running: Boolean): String {
+    val tools = group.filterIsInstance<TimelineItem.ToolCallCard>()
+    val count = tools.size.coerceAtLeast(1)
+    val failures = tools.count { it.ok == false }
+    val writes = tools.count { it.name == "write_file" && it.ok == true }
+    val last = group.lastOrNull()
+    val label = when {
+        last is TimelineItem.StepChip -> last.message.ifBlank { last.phase }
+        last is TimelineItem.ToolCallCard && last.name == "build_android_apk" && last.inProgress -> "Building Android app"
+        last is TimelineItem.ToolCallCard -> toolLabel(last.name, last.ok)
+        else -> "Working"
+    }
+    return if (running) "$label · Step $count" else buildString {
+        append(if (count == 1) "1 step completed" else "$count steps completed")
+        if (failures > 0) append(" · $failures failed")
+        if (writes > 0) append(if (writes == 1) " · 1 file created" else " · $writes files created")
+    }
+}
 
-            else -> {
-                val breadcrumbScroll = rememberScrollState()
-                LaunchedEffect(directory, breadcrumbScroll.maxValue) {
-                    breadcrumbScroll.scrollTo(breadcrumbScroll.maxValue)
-                }
-                Row(Modifier.horizontalScroll(breadcrumbScroll), verticalAlignment = Alignment.CenterVertically) {
-                    crumbs.forEachIndexed { index, crumb ->
-                        if (index > 0) Text("/", color = AstraPalette.Secondary)
-                        TextButton(onClick = { vm.loadWorkspaceFiles(crumb.path) }, enabled = index < crumbs.lastIndex) {
-                            Text(crumb.label, color = if (index == crumbs.lastIndex) AstraPalette.Primary else AstraPalette.Cyan)
-                        }
-                    }
-                }
-                val entries = workspaceChildren(directory, state.workspaceListing?.entries.orEmpty())
-                if (state.workspaceListing?.truncated == true) {
-                    Text("Showing the first ${entries.size} entries.", style = MaterialTheme.typography.labelSmall)
-                }
-                if (entries.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                        Text(
-                            "This folder is empty.",
-                            color = AstraPalette.Secondary,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxWidth().weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        items(entries, key = { it.relPath }) { entry ->
-                            Surface(
-                                modifier =
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (entry.isDir) vm.loadWorkspaceFiles(entry.relPath)
-                                            else vm.openWorkspaceFile(entry.relPath)
-                                        },
-                                color = AstraPalette.SurfaceVariant,
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                ) {
-                                    Icon(
-                                        imageVector =
-                                            if (entry.isDir) Icons.Default.Folder else Icons.Default.Description,
-                                        contentDescription = null,
-                                        tint = if (entry.isDir) AstraPalette.Cyan else AstraPalette.Secondary,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = entry.name,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            color = AstraPalette.Primary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        if (!entry.isDir) {
-                                            Text(
-                                                text = formatByteSize(entry.sizeBytes),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = AstraPalette.Secondary,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+@Composable
+private fun AgentActivityGroup(vm: AstraViewModel, group: List<TimelineItem>, running: Boolean, openBuild: (String) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val tools = group.filterIsInstance<TimelineItem.ToolCallCard>()
+    val summary = activitySummary(group, running)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(Modifier.heightIn(min = 48.dp).clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (running) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+            Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
+            Text(summary, color = AstraPalette.Secondary, style = MaterialTheme.typography.bodySmall)
+        }
+        if (expanded) group.forEach { item ->
+            when (item) {
+                is TimelineItem.ToolCallCard -> ToolCallCardView(item, vm)
+                is TimelineItem.StepChip -> Text(item.message.ifBlank { item.phase })
+                else -> Unit
             }
         }
-        Spacer(Modifier.height(10.dp))
+        tools.forEach { tool -> tool.builtApkPath?.let { ApkResultCard(vm, it, openBuild) } }
     }
 }
 
@@ -693,7 +321,7 @@ private fun AssistantBubbleView(item: TimelineItem.AssistantBubble) {
 
     Column(Modifier.fillMaxWidth().padding(4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (item.reasoning.isNotBlank()) {
-            Row(Modifier.clickable { reasoningExpanded = !reasoningExpanded }.padding(vertical = 6.dp),
+            Row(Modifier.clickable { reasoningExpanded = !reasoningExpanded }.heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("Thought process", style = MaterialTheme.typography.labelMedium, color = AstraPalette.Secondary)
                 Icon(if (reasoningExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null,
@@ -711,12 +339,16 @@ private fun AssistantBubbleView(item: TimelineItem.AssistantBubble) {
         }
         item.metrics?.let { m ->
             var details by rememberSaveable { mutableStateOf(false) }
-            Text(
-                "%.1f tok/s".format(m.genTokPerSec) + if (details) " · ${m.completionTokens} tok · ${m.ttftMs} ms TTFT" else "",
-                Modifier.clickable { details = !details }.padding(vertical = 4.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = AstraPalette.Secondary,
-            )
+            Box(
+                Modifier.clickable { details = !details }.heightIn(min = 48.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    "%.1f tok/s".format(m.genTokPerSec) + if (details) " · ${m.completionTokens} tok · ${m.ttftMs} ms TTFT" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AstraPalette.Secondary,
+                )
+            }
         }
     }
 }
@@ -726,7 +358,7 @@ private fun ToolCallCardView(
     item: TimelineItem.ToolCallCard,
     vm: AstraViewModel,
 ) {
-    var expanded by remember(item.itemId) { mutableStateOf(false) }
+    var expanded by rememberSaveable(item.itemId) { mutableStateOf(false) }
     val (status, accent) = when {
         item.inProgress -> "Running" to AstraPalette.Amber
         item.ok == false -> "Failed" to AstraPalette.Crimson
@@ -735,7 +367,7 @@ private fun ToolCallCardView(
     }
 
     Column {
-        Surface(color = AstraPalette.SurfaceVariant, shape = CircleShape, onClick = { expanded = !expanded }) {
+        Surface(color = AstraPalette.SurfaceElevated, shape = CircleShape, onClick = { expanded = !expanded }) {
             Row(
                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -776,13 +408,12 @@ private fun ToolCallCardView(
                                 "Tool: ${item.name}\nArgs:\n${item.argumentsJson}\nResult:\n${item.resultJson ?: "(running)"}"
                             vm.termuxBridge.copyToClipboard(item.name, combined)
                         },
-                        modifier = Modifier.size(24.dp),
                     ) {
                         Icon(
                             Icons.Default.ContentCopy,
                             contentDescription = "Copy",
                             tint = AstraPalette.Secondary,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }
@@ -832,60 +463,33 @@ private fun formattedJson(raw: String): String {
 }
 
 @Composable
-private fun StepChipView(item: TimelineItem.StepChip) {
-    Surface(
-        color = AstraPalette.Cyan.copy(alpha = 0.08f),
-        shape = CircleShape,
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(12.dp),
-                strokeWidth = 1.5.dp,
-                color = AstraPalette.Cyan,
-            )
-            Text(
-                text = item.message.ifBlank { item.phase },
-                style = MaterialTheme.typography.labelSmall,
-                color = AstraPalette.Secondary,
-            )
+private fun ErrorCardView(item: TimelineItem.ErrorCard, vm: AstraViewModel, state: AgentUiState) {
+    var details by rememberSaveable { mutableStateOf(false) }
+    AstraCard(border = BorderStroke(1.dp, AstraPalette.Crimson.copy(alpha = .28f))) {
+        Column {
+            Text(item.message, style = MaterialTheme.typography.bodyMedium)
+            if (details) Text(item.code, color = AstraPalette.Crimson)
+            Row {
+                TextButton(onClick = { details = !details }) { Text("Details") }
+                val prompt = state.timeline.takeWhile { it != item }.filterIsInstance<TimelineItem.UserBubble>().lastOrNull()
+                if (prompt != null) TextButton(onClick = { vm.setDraft(prompt.text) }, enabled = vm.getDraft().isBlank()) {
+                    Text("Edit prompt")
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ErrorCardView(item: TimelineItem.ErrorCard) {
-    Surface(
-        color = AstraPalette.Crimson.copy(alpha = 0.08f),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, AstraPalette.Crimson.copy(alpha = 0.28f)),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                "ERROR · ${item.code}",
-                style = MaterialTheme.typography.labelSmall,
-                color = AstraPalette.Crimson,
-            )
-            Text(item.message, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Primary)
-        }
-    }
-}
-
-fun formatByteSize(bytes: Long): String =
-    when {
-        bytes >= 1_073_741_824L -> "%.2f GB".format(bytes / 1_073_741_824.0)
-        bytes >= 1_048_576L -> "%.1f MB".format(bytes / 1_048_576.0)
-        bytes >= 1_024L -> "%.1f KB".format(bytes / 1_024.0)
-        else -> "$bytes B"
-    }
-
-@Composable
-private fun ConfirmationCard(action: DeviceActionProposal, onHandled: () -> Unit) {
+private fun DeviceActionCard(vm: AstraViewModel, state: AgentUiState, action: DeviceActionProposal) {
     val context = LocalContext.current
+    val key = "${state.activeTaskId}:${action.id}"
+    if (key in state.handledActions) {
+        if ("dismissed:$key" in state.handledActions) StatusPill("Dismissed", AstraPalette.Secondary)
+        else StatusPill("✓ Done", AstraPalette.Emerald)
+        return
+    }
+    var expanded by rememberSaveable(key) { mutableStateOf(false) }
     val icon = when (action.type) {
         DeviceActionType.COPY_CLIPBOARD -> Icons.Default.ContentCopy
         DeviceActionType.SET_ALARM -> Icons.Default.Alarm
@@ -893,21 +497,23 @@ private fun ConfirmationCard(action: DeviceActionProposal, onHandled: () -> Unit
         DeviceActionType.OPEN_URL -> Icons.Default.Link
         DeviceActionType.SHARE_TEXT -> Icons.Default.Share
     }
-    AstraCard(border = BorderStroke(1.dp, AstraPalette.Cyan.copy(alpha = 0.4f))) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(icon, null, tint = AstraPalette.Cyan)
-                Text(action.summary, style = MaterialTheme.typography.titleSmall)
+    Surface(color = AstraPalette.Surface, shape = MaterialTheme.shapes.medium) {
+        Column(Modifier.fillMaxWidth().drawBehind {
+            drawRect(AstraPalette.Accent, size = Size(3.dp.toPx(), size.height))
+        }.padding(12.dp)) {
+            Row(Modifier.heightIn(min = 48.dp).clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(icon, null, tint = AstraPalette.Accent)
+                Text(action.summary, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, "Details")
             }
-            if (action.details.isNotBlank()) {
-                Text(
-                    action.details, Modifier.heightIn(max = 144.dp).verticalScroll(rememberScrollState()),
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
+            if (expanded) Text(listOf(action.summary, action.details).filter { it.isNotBlank() }.joinToString("\n"),
+                Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodySmall)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                TextButton(onClick = onHandled) { Text("Dismiss") }
-                Button(onClick = { if (context.runDeviceAction(action)) onHandled() }) { Text("Run") }
+                TextButton(onClick = { vm.markDeviceActionHandled(key, dismissed = true) }) { Text("Dismiss") }
+                Button(onClick = {
+                    if (!vm.isDeviceActionHandled(key) && context.runDeviceAction(action)) vm.markDeviceActionHandled(key)
+                }) { Text(action.type.verb()) }
             }
         }
     }

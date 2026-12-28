@@ -1,9 +1,10 @@
 package com.buberlo.astraagent.ui.screens
 
 import android.app.NotificationManager
-import android.content.Intent
 import android.os.PowerManager
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,30 +18,22 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -48,11 +41,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import com.buberlo.astraagent.data.BenchmarkResult
 import com.buberlo.astraagent.data.SystemStatus
+import com.buberlo.astraagent.data.RemoteAccessInfo
 import com.buberlo.astraagent.data.hasFullScreenIntentAccess
 import com.buberlo.astraagent.data.llamaAttachmentLabel
 import com.buberlo.astraagent.data.openFullScreenIntentSettings
@@ -66,17 +59,16 @@ import com.buberlo.astraagent.ui.BackgroundSurvivalChecklist.Setting
 import com.buberlo.astraagent.viewmodel.DashboardUiState
 import java.text.DateFormat
 import java.util.Date
-import com.buberlo.astraagent.ui.modelDisplayLabel
+import com.buberlo.astraagent.ui.friendlyModelName
 import com.buberlo.astraagent.ui.theme.AstraPalette
+import com.buberlo.astraagent.ui.SettingsCategory
+import com.buberlo.astraagent.ui.RamPressureLevel
+import com.buberlo.astraagent.ui.ramPressureLevel
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
 @Composable
-fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
-    val state by vm.dashboard.collectAsState()
+internal fun rememberProtectionChecklist(state: DashboardUiState): BackgroundSurvivalChecklist {
     val context = LocalContext.current
-    val wifiHeld by AstraForegroundService.wifiLockHeld.collectAsState()
-    val restarts by AstraForegroundService.watchdogRestartCount.collectAsState()
-    val recovered by AstraForegroundService.watchdogLastRecoveryMs.collectAsState()
     fun isBatteryUnrestricted() =
         context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == true
     fun areNotificationsAllowed() =
@@ -88,184 +80,269 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
         granted = context.hasFullScreenIntentAccess()
         battery = isBatteryUnrestricted()
         notifications = areNotificationsAllowed()
-        vm.refreshStatus()
     }
-    val checklist = BackgroundSurvivalChecklist(battery, notifications, granted, state.allowExternalApps)
+    return BackgroundSurvivalChecklist(battery, notifications, granted, state.allowExternalApps,
+        state.daemonReachable, state.keepScreenAwake && android.os.Build.VERSION.SDK_INT >= 34)
+}
 
+@Composable
+fun DashboardScreen(
+    vm: AstraViewModel,
+    status: AstraHealthState,
+    checklist: BackgroundSurvivalChecklist,
+    openChat: () -> Unit,
+    openSetup: () -> Unit,
+) {
+    val state by vm.dashboard.collectAsState()
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { vm.refreshStatus() }
+    val gap = Arrangement.spacedBy(16.dp)
+    val working = status.level == AstraHealthLevel.Working
+    val power = { vm.navigateToSettings(SettingsCategory.POWER_24_7) }
+    val engine: @Composable () -> Unit = {
+        EngineCard(state, vm)
+        PerformanceCard(state, working, power)
+    }
+    val background: @Composable () -> Unit = {
+        BackgroundHealthCard(state, checklist, power)
+        RemoteSummary(state, vm)
+    }
+    val protection: @Composable () -> Unit = {
+        if (checklist.unmet.isNotEmpty()) AstraCard {
+            SurvivalChecklist(checklist, openSetup, unmetOnly = true)
+        }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = gap) {
+        HealthHeader(state, status, vm, openChat, openSetup, power)
+        if (LocalWideLayout.current) {
+            Row(horizontalArrangement = gap) {
+                Column(Modifier.weight(.54f), verticalArrangement = gap) {
+                    engine()
+                    EngineDetails(state, working, vm)
+                }
+                Column(Modifier.weight(.46f), verticalArrangement = gap) {
+                    protection()
+                    background()
+                }
+            }
+        } else {
+            protection()
+            engine()
+            background()
+            EngineDetails(state, working, vm)
+        }
+    }
+}
+
+@Composable
+private fun HealthHeader(state: DashboardUiState, health: AstraHealthState, vm: AstraViewModel,
+    chat: () -> Unit, setup: () -> Unit, power: () -> Unit) {
+    val (message, action, click) = when {
+        health.level == null -> Triple("Checking the local engine", "Refresh", vm::refreshStatus)
+        !state.daemonReachable -> Triple("Background engine unavailable", "Open Setup", setup)
+        state.noModelInstalled || (state.llama.binaryInstalled == false && state.engineStatus == EngineStatus.STANDBY) ->
+            Triple("Finish setting up local AI", "Open Setup", setup)
+        health.level == AstraHealthLevel.Offline -> Triple("Local AI engine stopped", "Start Engine", vm::startServer)
+        health.level == AstraHealthLevel.Working -> Triple(
+            when {
+                state.benchmarkRunning -> "Benchmark in progress"
+                !state.llama.healthy -> "Loading the local model"
+                else -> "Processing a request locally"
+            }, "View task", chat)
+        health.level == AstraHealthLevel.NeedsAttention -> Triple("Review background protection", "Review", power)
+        else -> Triple("Running locally and ready for your next task", "Open Chat", chat)
+    }
+    AstraCard {
+        Column {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                StatusDot(health.color)
+                Text(health.label, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                if (LocalWideLayout.current) Button(click, Modifier.heightIn(min = 48.dp), enabled = !state.busy) { Text(action) }
+            }
+            Text(message, color = AstraPalette.Secondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium)
+            if (!LocalWideLayout.current) Button(click, Modifier.padding(top = 12.dp).fillMaxWidth().heightIn(min = 48.dp),
+                enabled = !state.busy) { Text(action) }
+        }
+    }
+}
+
+@Composable
+private fun EngineCard(state: DashboardUiState, vm: AstraViewModel) {
     val llama = state.llama
-    val online = state.daemonReachable
-    val status = state.engineStatus
-    var confirmStop by remember { mutableStateOf(false) }
-    if (confirmStop) {
-        AlertDialog(
-            onDismissRequest = { confirmStop = false },
-            title = { Text("Stop all engines?") },
-            text = { Text("This stops the local AI and background engines. Running tasks may be interrupted. Restart the background engine in Setup.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmStop = false
-                    vm.stopAll()
-                }) { Text("Stop all") }
-            },
-            dismissButton = { TextButton(onClick = { confirmStop = false }) { Text("Cancel") } },
-        )
-    }
-
-    AdaptivePanes(first = {
-        AstraCard {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    StatusDot(status.color)
-                    Text(status.label, style = MaterialTheme.typography.headlineSmall)
-                }
-                val model = modelDisplayLabel(llama.model.orEmpty().ifBlank { vm.prefs.defaultModelPath })
-                Text(model, color = AstraPalette.Secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                when {
-                    !online -> Button(onClick = openSetup, modifier = Modifier.fillMaxWidth()) { Text("Open Setup") }
-                    status == EngineStatus.STANDBY -> Button(onClick = vm::startServer, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
-                        Text("Start AI Engine")
-                    }
-                    else -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        FilledTonalButton(onClick = vm::stopServer, enabled = !state.busy, modifier = Modifier.weight(1f)) {
-                            Text("Stop Engine")
-                        }
-                        IconButton(onClick = vm::restartServer, enabled = !state.busy) {
-                            Icon(Icons.Default.Refresh, "Restart engine")
-                        }
-                    }
-                }
-                state.error?.let { error ->
-                    if (online) Text(error, color = AstraPalette.Crimson)
-                    else CollapsibleSection("Connection details") { Text(error, color = AstraPalette.Secondary) }
-                }
+    val confirmInterruption = rememberWorkConfirmation(vm)
+    AstraCard {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                SectionTitle("AI Engine")
+                Spacer(Modifier.weight(1f))
+                StatusPill(backendDisplayLabel(llama.backend), AstraPalette.Accent)
             }
-        }
-        if (online) state.system.throttledCpuRatio?.let { ratio ->
-            Surface(color = AstraPalette.Amber.copy(alpha = 0.12f), shape = MaterialTheme.shapes.medium) {
-                CollapsibleSection("CPU capped at ${"%.0f".format(ratio * 100)}%", modifier = Modifier.padding(horizontal = 12.dp)) {
-                    Text("Screen-off power limits can make generation about five times slower. Keep the screen on for full speed.",
-                        Modifier.padding(bottom = 12.dp), color = AstraPalette.Amber)
-                }
-            }
-        }
-        // Avoid presenting stale sensor readings after a disconnect.
-        val system = if (online) state.system else SystemStatus()
-        val total = system.memTotalMb
-        val used = system.memUsedMb
-        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            MetricBox("Speed", llama.tokPerSec?.let { "%.1f tok/s".format(it) } ?: "—", Modifier.weight(1f),
-                subtitle = llama.promptTokPerSec?.let { "Prompt %.1f tok/s".format(it) } ?: "Prompt —")
-            MetricBox("Memory", if (total > 0) "%.1f / %.1f GB".format(used / 1024.0, total / 1024.0) else "—",
-                Modifier.weight(1f), progress = if (total > 0) (used.toFloat() / total).coerceIn(0f, 1f) else 0f)
-        }
-        Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            val thermal = system.thermal
-            val primaryTemp = thermal.cpuC ?: thermal.maxC
-            val tempColor =
-                when {
-                    primaryTemp == null -> AstraPalette.Secondary
-                    primaryTemp >= 80.0 -> AstraPalette.Crimson
-                    primaryTemp >= 65.0 -> AstraPalette.Amber
-                    else -> AstraPalette.Emerald
-                }
-            MetricBox(
-                modifier = Modifier.weight(1f),
-                label = "Temperature",
-                value = primaryTemp?.let { "${"%.1f".format(it)} °C" } ?: "n/a",
-                valueColor = tempColor,
-                subtitle =
-                    buildString {
-                        thermal.skinC?.let { append("Skin ${"%.1f".format(it)}°C  ") }
-                        thermal.gpuC?.let { append("GPU ${"%.0f".format(it)}° ") }
-                        thermal.maxC?.let { append("Peak ${"%.0f".format(it)}°") }
-                    }.ifBlank { "SoC sensors" },
-            )
-
-            val bat = system.battery
-            MetricBox(
-                modifier = Modifier.weight(1f),
-                label = "Battery",
-                value = bat.percentage?.let { "$it%" } ?: "n/a",
-                valueColor = AstraPalette.Primary,
-                subtitle =
-                    buildString {
-                        append(bat.status.lowercase().replaceFirstChar { it.uppercase() })
-                        bat.temperatureC?.let { append(" · ${"%.1f".format(it)}°C") }
-                    },
-            )
-        }
-
-    }, second = {
-        AstraCard {
-            CollapsibleSection("Power & Background", checklist.summary) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("Keep screen awake while tasks run", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Screen-off power limits can slow inference. If Astra is in the background, tap Keep awake in the notification to open a dim screen.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = AstraPalette.Secondary,
-                        )
-                    }
-                    Switch(checked = state.keepScreenAwake, onCheckedChange = vm::setKeepScreenAwake)
-                }
-                BackgroundToggles(state, vm)
-                SectionTitle("Background service")
-                val lastRecovery = recovered?.let { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it)) }
-                Text(
-                    "Watchdog restarts: $restarts · Last recovery: ${lastRecovery ?: "None"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AstraPalette.Secondary,
-                )
-                WrapRow {
-                    StatusPill(
-                        if (state.appWakeLockHeld) "App lock held" else "App lock off",
-                        if (state.appWakeLockHeld) AstraPalette.Emerald else AstraPalette.Secondary,
-                    )
-                    StatusPill(
-                        if (wifiHeld) "Wi-Fi lock held" else "Wi-Fi lock off",
-                        if (wifiHeld) AstraPalette.Emerald else AstraPalette.Secondary,
-                    )
-                    StatusPill(
-                        when {
-                            !state.daemonReachable -> "Termux lock unknown"
-                            state.system.termuxWakeLockActive -> "Termux lock held"
-                            else -> "Termux lock off"
+            // Keep the model slot read-only until the switcher is available.
+            Text(friendlyModelName(llama.model.orEmpty().ifBlank { vm.prefs.defaultModelPath }),
+                style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (state.engineStatus in listOf(EngineStatus.READY, EngineStatus.RUNNING)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("Stop", "Restart").forEach { action ->
+                        FilledTonalButton(onClick = {
+                            confirmInterruption(action) {
+                                if (action == "Restart") vm.restartServer() else vm.stopServer()
+                            }
                         },
-                        if (state.daemonReachable && state.system.termuxWakeLockActive) AstraPalette.Emerald else AstraPalette.Secondary,
-                    )
+                            enabled = !state.busy, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) { Text(action) }
+                    }
                 }
-                OutlinedButton(
-                    onClick = {
-                        val intent = Intent(context, AstraForegroundService::class.java)
-                        if (state.appServiceRunning) context.stopService(intent)
-                        else ContextCompat.startForegroundService(context, intent)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                ) {
-                    Text(if (state.appServiceRunning) "Stop foreground service" else "Start foreground service")
-                }
+            }
+        }
+    }
+}
 
-                TextButton(onClick = { confirmStop = true }, enabled = online && !state.busy) { Text("Stop all") }
-                SurvivalChecklist(checklist, openSetup)
+@Composable
+private fun EngineDetails(state: DashboardUiState, working: Boolean, vm: AstraViewModel) {
+    val llama = state.llama
+    AstraCard {
+        CollapsibleSection("Engine details & benchmark", if (state.benchmarkRunning) "Benchmark running…" else null) {
+            Text("Backend ${backendDisplayLabel(llama.backend)} · Context ${llama.ctxSize} · KV cache ${llama.kvCache.uppercase()}")
+            Text(llama.model ?: vm.prefs.defaultModelPath.ifBlank { "No model selected" },
+                fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            if (state.daemonReachable) llamaAttachmentLabel(llama)?.let { Text(it, color = AstraPalette.Secondary) }
+            state.error?.let { Text(it, color = AstraPalette.Secondary) }
+            BenchmarkCard(state.benchmarkRunning, state.daemonReachable && llama.healthy && !working && !state.busy,
+                state.lastBenchmark, vm::runBenchmark)
+        }
+    }
+}
+
+@Composable
+private fun PerformanceCard(state: DashboardUiState, working: Boolean, power: () -> Unit) {
+    val online = state.daemonReachable
+    val llama = state.llama
+    val system = if (online) state.system else SystemStatus()
+    val total = system.memTotalMb.takeIf { system.memAvailableKb in 0..system.memTotalKb } ?: 0L
+    val used = system.memUsedMb
+    val speed = llama.tokPerSec?.takeIf { online && it.isFinite() && it > 0 }
+    val active = working && llama.healthy
+    AstraCard {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            SectionTitle("Performance")
+            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricBox("Generation", when {
+                    !online -> "—"
+                    active -> speed?.let { "%.1f tok/s".format(it) } ?: "Working"
+                    else -> "Idle"
+                }, Modifier.weight(1f), subtitle = if (active)
+                    llama.promptTokPerSec?.takeIf { it.isFinite() }?.let { "Prompt %.1f".format(it) }
+                    else speed?.let { "Last %.1f tok/s".format(it) })
+                MetricBox("RAM", if (total > 0) "%.1f GB free".format(system.memAvailableMb / 1024.0) else "—",
+                    Modifier.weight(1f), subtitle = if (total > 0) "%.1f / %.1f GB".format(used / 1024.0, total / 1024.0) else null,
+                    progress = if (total > 0) (used.toFloat() / total).coerceIn(0f, 1f) else null,
+                    progressColor = when (ramPressureLevel(used * 1048576L, total * 1048576L, llama.healthy)) {
+                        RamPressureLevel.Calm -> AstraPalette.Accent
+                        RamPressureLevel.Amber -> AstraPalette.Amber
+                        RamPressureLevel.Crimson -> AstraPalette.Crimson
+                    })
+            }
+            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val cpu = system.thermal.cpuC?.takeIf { it.isFinite() }
+                val temp = cpu ?: system.thermal.maxC?.takeIf { it.isFinite() }
+                MetricBox(if (cpu == null && temp != null) "Hottest sensor" else "CPU temperature",
+                    temp?.let { "%.1f °C".format(it) } ?: "—", Modifier.weight(1f),
+                    valueColor = when {
+                        temp == null -> AstraPalette.Secondary
+                        temp >= 80 -> AstraPalette.Crimson
+                        temp >= 65 -> AstraPalette.Amber
+                        else -> AstraPalette.Primary
+                    })
+                val battery = system.battery
+                MetricBox("Battery", battery.percentage?.let { "$it%" } ?: "—", Modifier.weight(1f),
+                    subtitle = battery.status.takeIf { online && it.isNotBlank() })
+            }
+            if (system.throttledCpuRatio != null) {
+                Text("Performance limited · screen-off power saving", color = AstraPalette.Amber)
+                TextButton(power) { Text("Manage keep-awake ›") }
             }
         }
-        AstraCard {
-            CollapsibleSection("Engine Details & Benchmark", if (state.benchmarkRunning) "Benchmark running…" else null) {
-                Text("${backendDisplayLabel(llama.backend)} · CTX ${llama.ctxSize} · KV ${llama.kvCache.uppercase()}")
-                llama.model?.let {
-                    Text(
-                        it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
+    }
+}
+
+@Composable
+private fun BackgroundHealthCard(state: DashboardUiState, checks: BackgroundSurvivalChecklist, power: () -> Unit) {
+    val wifiHeld by AstraForegroundService.wifiLockHeld.collectAsState()
+    val recovering by AstraForegroundService.recovering.collectAsState()
+    val restarts by AstraForegroundService.watchdogRestartCount.collectAsState()
+    val recovered by AstraForegroundService.watchdogLastRecoveryMs.collectAsState()
+    val service = state.appServiceRunning
+    AstraCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SectionTitle("Background")
+            if (checks.allReady) Text("✓ Background protection: OK", color = AstraPalette.Emerald)
+            else if (checks.unmet.isEmpty()) Text("Termux protection unknown", color = AstraPalette.Secondary)
+            val armed = service && state.daemonReachable && state.keepScreenAwake && checks.unmet.none {
+                it.setting == Setting.FULL_SCREEN || it.setting == Setting.NOTIFICATIONS
+            }
+            listOf(
+                "Service" to if (service) "Running" else "Stopped",
+                "Watchdog" to when {
+                    !state.watchdogEnabled -> "Off"
+                    !service -> "Inactive"
+                    recovering -> "Recovering…"
+                    else -> "Active"
+                },
+                "Start on boot" to if (state.autoStartOnBoot) "On" else "Off",
+                "Wi-Fi lock" to if (wifiHeld) "Held" else "Released",
+                "Keep awake" to if (state.keepScreenAwake) "During tasks" else "Off",
+                "Remote wake" to if (armed) "Armed" else "Inactive",
+            ).forEach { (label, value) ->
+                Row {
+                    Text(label, Modifier.weight(1f), color = AstraPalette.Secondary)
+                    Text(value)
                 }
-                if (online) llamaAttachmentLabel(llama)?.let { Text(it, color = AstraPalette.Secondary) }
-                BenchmarkCard(state.benchmarkRunning, online && llama.healthy && !state.benchmarkRunning,
-                    state.lastBenchmark, vm::runBenchmark)
+            }
+            CollapsibleSection("Background details") {
+                val last = recovered?.let { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it)) }
+                Text("Watchdog restarts: $restarts · Last recovery: ${last ?: "None"}")
+            }
+            TextButton(power, Modifier.fillMaxWidth().heightIn(min = 48.dp)) { Text("Manage background ›") }
+        }
+    }
+}
+
+// Status only needs the origin. Never surface credentials, query strings or tokenized paths.
+internal fun RemoteAccessInfo.preferredLanUrl(): String? {
+    if (!enabled) return null
+    return urls.firstNotNullOfOrNull { url ->
+        runCatching {
+            val uri = java.net.URI(url)
+            if (uri.scheme !in listOf("http", "https") || uri.host == null) return@runCatching null
+            java.net.URI(uri.scheme, null, uri.host, uri.port, null, null, null).toString()
+        }.getOrNull()
+    }
+}
+
+@Composable
+private fun RemoteSummary(state: DashboardUiState, vm: AstraViewModel) {
+    val info = state.remoteInfo?.takeIf { state.daemonReachable }
+    val url = info?.preferredLanUrl()
+    AstraCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            SectionTitle("Remote access")
+            Text(when {
+                info == null -> "Unavailable"
+                state.remoteBusy && !info.enabled -> "Enabling…"
+                !info.enabled -> "Off"
+                url != null -> "Enabled · LAN address available"
+                else -> "Enabled · No network address"
+            }, color = AstraPalette.Secondary)
+            if (url != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(url, Modifier.weight(1f), fontFamily = FontFamily.Monospace)
+                TextButton({ vm.termuxBridge.copyToClipboard("LAN", url) }, Modifier.size(width = 72.dp, height = 48.dp)) {
+                    Text("Copy")
+                }
+            }
+            TextButton({ vm.navigateToSettings(SettingsCategory.REMOTE_ACCESS) }, Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text("Manage access ›")
             }
         }
-    })
+    }
 }
 
 @Composable
@@ -367,6 +444,7 @@ private fun MetricBox(
     subtitle: String? = null,
     valueColor: Color = AstraPalette.Primary,
     progress: Float? = null,
+    progressColor: Color = AstraPalette.Accent,
 ) {
     Surface(modifier.fillMaxHeight(), color = AstraPalette.SurfaceVariant, shape = MaterialTheme.shapes.medium) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -377,7 +455,7 @@ private fun MetricBox(
                 LinearProgressIndicator(
                     progress = { it },
                     modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp).height(4.dp),
-                    color = if (it > 0.85f) AstraPalette.Crimson else AstraPalette.Cyan,
+                    color = progressColor,
                     trackColor = AstraPalette.Background,
                 )
             }
@@ -387,54 +465,57 @@ private fun MetricBox(
 
 fun backendDisplayLabel(backend: String): String =
     when (backend.lowercase()) {
-        "hexagon" -> "Hexagon v79"
+        "hexagon" -> "Hexagon"
         "vulkan" -> "Vulkan"
         "cpu" -> "CPU"
         else -> backend.ifBlank { "Unknown" }
     }
 
 @Composable
-internal fun BackgroundToggles(state: DashboardUiState, vm: AstraViewModel) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("Auto-start on boot", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-        Switch(checked = state.autoStartOnBoot, onCheckedChange = vm::setAutoStartOnBoot)
-    }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text("Self-healing watchdog", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-        Switch(checked = state.watchdogEnabled, onCheckedChange = vm::setWatchdogEnabled)
-    }
-}
-
-@Composable
-private fun SurvivalChecklist(checklist: BackgroundSurvivalChecklist, openSetup: () -> Unit) {
+internal fun SurvivalChecklist(checklist: BackgroundSurvivalChecklist, openSetup: () -> Unit, unmetOnly: Boolean = false) {
     val context = LocalContext.current
     Column {
-        SectionTitle("Background checklist · ${checklist.summary}")
-        checklist.items.forEach { item ->
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+        SectionTitle(if (unmetOnly) "Background protection" else "Background checklist · ${checklist.summary}")
+        (if (unmetOnly) checklist.unmet else checklist.items).forEach { item ->
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(item.setting.label, style = MaterialTheme.typography.bodyMedium)
+                    if (!unmetOnly) Text(item.status, style = MaterialTheme.typography.labelSmall,
+                        color = if (item.ready) AstraPalette.Emerald else AstraPalette.Secondary)
+                }
+                if (item in checklist.unmet) TextButton(onClick = {
                     when (item.setting) {
                         Setting.BATTERY -> context.openBatterySettings()
                         Setting.NOTIFICATIONS -> context.openNotificationSettings()
                         Setting.FULL_SCREEN -> context.openFullScreenIntentSettings()
                         Setting.TERMUX -> openSetup()
                     }
-                },
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(item.setting.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                StatusPill(item.status, if (item.ready) AstraPalette.Emerald else AstraPalette.Amber)
+                }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open") }
             }
         }
-        Text("RedMagicOS 11", style = MaterialTheme.typography.titleSmall)
-        Text(
-            "Lock Astra & Termux in Recents and allow Auto-Start in App Info",
-            style = MaterialTheme.typography.bodySmall,
-            color = AstraPalette.Secondary,
-        )
-        WrapRow {
-            TextButton(onClick = { context.openAppInfo() }) { Text("Astra App Info") }
-            TextButton(onClick = { context.openAppInfo(TermuxCommandHelper.TERMUX_PACKAGE) }) { Text("Termux App Info") }
+        if (!unmetOnly) CollapsibleSection("RedMagicOS 11 guidance") {
+            Text("Lock Astra and Termux in Recents and allow Auto-Start in App Info.")
+            WrapRow {
+                TextButton(onClick = { context.openAppInfo() }) { Text("Astra App Info") }
+                TextButton(onClick = { context.openAppInfo(TermuxCommandHelper.TERMUX_PACKAGE) }) { Text("Termux App Info") }
+            }
         }
+    }
+}
+
+@Composable
+internal fun rememberWorkConfirmation(vm: AstraViewModel): (String, () -> Unit) -> Unit {
+    var pending by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
+    pending?.let { (label, action) ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("$label?") },
+            text = { Text("This will interrupt active work.") },
+            confirmButton = { TextButton({ pending = null; action() }) { Text(label) } },
+            dismissButton = { TextButton({ pending = null }) { Text("Cancel") } },
+        )
+    }
+    return { label, action ->
+        if (vm.engineWorking()) pending = label to action else action()
     }
 }

@@ -32,6 +32,26 @@ enum class InferencePreset(
 class AstraPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("astra_prefs", Context.MODE_PRIVATE)
 
+    var selectedBotId: String
+        get() = prefs.getString("selected_bot_id", "astra") ?: "astra"
+        set(value) = prefs.edit().putString("selected_bot_id", value).apply()
+
+    var botSidebarExpanded: Boolean
+        get() = prefs.getBoolean("bot_sidebar_expanded", true)
+        set(value) = prefs.edit().putBoolean("bot_sidebar_expanded", value).apply()
+
+    var defaultIncognito: Boolean
+        get() = prefs.getBoolean("default_incognito", false)
+        set(value) = prefs.edit().putBoolean("default_incognito", value).apply()
+
+    var handledDeviceActions: Set<String>
+        get() = prefs.getStringSet("handled_device_actions", emptySet()).orEmpty().toSet()
+        set(value) = prefs.edit().putStringSet("handled_device_actions", value).apply()
+
+    var seenWorkspacePaths: Set<String>
+        get() = prefs.getStringSet("seen_workspace_paths", emptySet()).orEmpty().toSet()
+        set(value) = prefs.edit().putStringSet("seen_workspace_paths", value).apply()
+
     var watchdogEnabled: Boolean
         get() = prefs.getBoolean("watchdog_enabled", true)
         set(value) = prefs.edit().putBoolean("watchdog_enabled", value).apply()

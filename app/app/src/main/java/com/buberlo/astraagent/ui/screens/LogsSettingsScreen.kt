@@ -1,6 +1,12 @@
 package com.buberlo.astraagent.ui.screens
 
+import android.content.Intent
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalContext
+import com.buberlo.astraagent.service.AstraForegroundService
+import com.buberlo.astraagent.viewmodel.DashboardUiState
 import androidx.compose.foundation.BorderStroke
+import com.buberlo.astraagent.ui.SettingsCategory
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +32,6 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.rememberCoroutineScope
 import com.buberlo.astraagent.data.MemoryPage
 import kotlinx.coroutines.CancellationException
@@ -42,19 +47,16 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconToggleButton
+import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -76,8 +78,24 @@ import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.LogSource
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.material3.VerticalDivider
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.buberlo.astraagent.BuildConfig
+import com.buberlo.astraagent.ui.BackgroundSurvivalChecklist
+
 @Composable
-fun LogsSettingsScreen(vm: AstraViewModel) {
+fun LogsSettingsScreen(vm: AstraViewModel, checklist: BackgroundSurvivalChecklist, openSetup: () -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        SettingsContent(vm, checklist, maxWidth >= 840.dp, openSetup)
+    }
+}
+
+@Composable
+private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChecklist, wide: Boolean, openSetup: () -> Unit) {
+    val confirmInterruption = rememberWorkConfirmation(vm)
     val logsState by vm.logs.collectAsState()
     val logListState = rememberLazyListState()
 
@@ -93,9 +111,6 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     }
     var editedBackend by remember { mutableStateOf<String?>(null) }
     val backend = editedBackend ?: initialHardwareSelection(liveBackend, vm.prefs.defaultBackend)
-    LaunchedEffect(liveBackend) {
-        if (liveBackend != null && liveBackend == editedBackend) editedBackend = null
-    }
     var modelPath by remember { mutableStateOf(vm.prefs.defaultModelPath) }
     var ctxSizeText by remember { mutableStateOf(vm.prefs.ctxSize.toString()) }
     var kvCache by remember { mutableStateOf(vm.prefs.kvCache) }
@@ -107,12 +122,24 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     LaunchedEffect(backend, modelPath, ctxSizeText, kvCache, selectedPreset, baseUrl, bearerToken) {
         savedBanner = null
     }
-    val wide = LocalWideLayout.current
-    var showLogs by rememberSaveable { mutableStateOf(false) }
-    DisposableEffect(vm) {
-        vm.startLogStream()
-        onDispose { vm.stopLogStream() }
+    val category by vm.activeSettingsCategory.collectAsState()
+    val detail by vm.settingsDetailVisible.collectAsState()
+    val showLogs = (wide || detail) && category == SettingsCategory.LIVE_LOGS
+    BackHandler(!wide && detail) { vm.showSettingsList() }
+    androidx.lifecycle.compose.LifecycleEventEffect(androidx.lifecycle.Lifecycle.Event.ON_RESUME) { vm.refreshStatus() }
+    LifecycleResumeEffect(vm, showLogs) {
+        if (showLogs) vm.startLogStream()
+        onPauseOrDispose { if (showLogs) vm.stopLogStream() }
     }
+    val updates by vm.appUpdate.collectAsState()
+    val incognito by vm.defaultIncognito.collectAsState()
+    var savedBackend by remember { mutableStateOf(initialHardwareSelection(liveBackend, vm.prefs.defaultBackend)) }
+    LaunchedEffect(liveBackend) {
+        if (liveBackend != null && liveBackend == editedBackend) editedBackend = null
+        if (editedBackend == null) savedBackend = initialHardwareSelection(liveBackend, vm.prefs.defaultBackend)
+    }
+    val dirty = backend != savedBackend || selectedPreset.id != vm.prefs.inferencePreset ||
+        ctxSizeText != vm.prefs.ctxSize.toString() || kvCache != vm.prefs.kvCache || modelPath != vm.prefs.defaultModelPath
 
     val filteredLines =
         remember(logsState.lines, logsState.filterText) {
@@ -127,7 +154,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
         }
 
     LaunchedEffect(filteredLines, logsState.autoScroll, showLogs, wide) {
-        if ((wide || showLogs) && logsState.autoScroll && filteredLines.isNotEmpty()) {
+        if (showLogs && logsState.autoScroll && filteredLines.isNotEmpty()) {
             logListState.scrollToItem(filteredLines.lastIndex)
         }
     }
@@ -158,6 +185,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                     horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     LogSource.entries.forEach { src ->
                         FilterChip(
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                             border = null,
                             selected = logsState.source == src,
                             onClick = { vm.setLogSource(src) },
@@ -171,7 +199,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                                 ),
                         )
                     }
-                    IconToggleButton(checked = logsState.autoScroll, onCheckedChange = { vm.toggleLogAutoScroll() }) {
+                    IconToggleButton(modifier = Modifier.size(48.dp), checked = logsState.autoScroll, onCheckedChange = { vm.toggleLogAutoScroll() }) {
                         Icon(Icons.Default.VerticalAlignBottom, "Auto-scroll",
                             tint = if (logsState.autoScroll) AstraPalette.Cyan else AstraPalette.Secondary)
                     }
@@ -180,13 +208,13 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                             val text = filteredLines.joinToString("\n") { "[${it.source}] ${it.line}" }
                             vm.termuxBridge.copyToClipboard("astra-logs", text)
                         },
-                        modifier = Modifier.size(32.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy logs", modifier = Modifier.size(16.dp))
                     }
                     IconButton(
                         onClick = { vm.clearLogs() },
-                        modifier = Modifier.size(32.dp),
+                        modifier = Modifier.size(48.dp),
                     ) {
                         Icon(Icons.Default.DeleteSweep, contentDescription = "Clear logs", modifier = Modifier.size(16.dp))
                     }
@@ -256,19 +284,20 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
         val ctx = (ctxSizeText.toIntOrNull() ?: 8192).coerceIn(512, 131072)
         ctxSizeText = ctx.toString()
         vm.saveSettingsAndRestart(baseUrl, bearerToken, backend, modelPath, ctx, kvCache, selectedPreset, restart)
+        savedBackend = backend
         savedBanner = if (restart) "Settings saved. Restart requested." else "Saved without restarting."
     }
 
     val settings: @Composable () -> Unit = {
-        MemoryManager(vm)
-        AstraCard {
+        if (category == SettingsCategory.AI_ENGINE) AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionTitle("AI Engine & Performance")
+                SectionTitle("Context & performance")
 
                 // Preset chips
                 WrapRow {
                     InferencePreset.entries.forEach { preset ->
                         FilterChip(
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                             border = null,
                             selected = selectedPreset == preset,
                             onClick = {
@@ -303,6 +332,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 WrapRow {
                     hardware.forEach { (id, label) ->
                         FilterChip(
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                             border = null,
                             selected = backend == id,
                             onClick = { editedBackend = id },
@@ -322,7 +352,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                     Text("Selected ${backendDisplayLabel(backend)}. Tap Apply & Restart to switch.",
                         style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
                 }
-                Button(onClick = { save(true) }, enabled = !dashboard.busy && dashboard.daemonReachable,
+                Button(onClick = { confirmInterruption("Apply & Restart") { save(true) } }, enabled = dirty && !dashboard.busy && dashboard.daemonReachable,
                     modifier = Modifier.fillMaxWidth()) { Text("Apply & Restart") }
                 if (!dashboard.daemonReachable) {
                     Text("Engine offline. Save without restarting in Advanced.", color = AstraPalette.Secondary)
@@ -330,22 +360,30 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
             }
         }
-        RemoteAccessCard(vm)
-        AstraCard {
+        if (category == SettingsCategory.MEMORY_PRIVACY) MemoryManager(vm, Modifier)
+        if (category == SettingsCategory.REMOTE_ACCESS) RemoteAccessCard(vm, Modifier)
+        if (category == SettingsCategory.POWER_24_7) AstraCard {
             Column {
                 SectionTitle("Power & Background")
                 BackgroundToggles(dashboard, vm)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Keep screen awake during tasks", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    Switch(checked = dashboard.keepScreenAwake, onCheckedChange = vm::setKeepScreenAwake)
+                }
+                SurvivalChecklist(checklist, openSetup)
+                BackgroundServiceControls(dashboard, vm)
             }
         }
-        AstraCard {
+        if (category == SettingsCategory.UPDATES_ABOUT) AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionTitle("Updates & About")
                 DaemonSyncCard(vm)
                 AppUpdateCard(vm)
             }
         }
-        AstraCard {
-            CollapsibleSection("Advanced", "Context, model, connection and daemon sources") {
+        if (category == SettingsCategory.ADVANCED) AstraCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionTitle("Advanced")
                 // Context Size & KV Cache Quantization
                 OutlinedTextField(
                     value = ctxSizeText,
@@ -369,6 +407,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 WrapRow {
                     listOf("q8_0", "q4_0", "f16").forEach { kv ->
                         FilterChip(
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
                             border = null,
                             selected = kvCache == kv,
                             onClick = {
@@ -399,6 +438,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 )
 
                 SectionTitle("Daemon connection")
+                Text("Use the local daemon token here. Remote Access has a separate token.", color = AstraPalette.Secondary)
 
                 OutlinedTextField(
                     value = baseUrl,
@@ -420,7 +460,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                     },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    label = { Text("Bearer Token (optional)") },
+                    label = { Text("Local daemon bearer token (optional)") },
                     visualTransformation =
                         if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
@@ -475,25 +515,56 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
         }
     }
 
-    if (wide) {
-        AdaptivePanes(first = settings, second = logs)
-    } else {
-        val settingsScroll = rememberScrollState()
-        val logsScroll = rememberScrollState()
-        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                listOf("Settings", "Logs").forEachIndexed { index, label ->
-                    SegmentedButton(
-                        selected = showLogs == (index == 1),
-                        onClick = { showLogs = index == 1 },
-                        shape = SegmentedButtonDefaults.itemShape(index, 2),
-                    ) { Text(label) }
+    val titles = mapOf(
+        SettingsCategory.AI_ENGINE to "AI Engine",
+        SettingsCategory.MEMORY_PRIVACY to "Memory & Privacy",
+        SettingsCategory.REMOTE_ACCESS to "Remote Access",
+        SettingsCategory.POWER_24_7 to "Power & 24/7",
+        SettingsCategory.UPDATES_ABOUT to "Updates & About",
+        SettingsCategory.LIVE_LOGS to "Live Logs",
+        SettingsCategory.ADVANCED to "Advanced",
+    )
+    val remote = dashboard.remoteInfo?.takeIf { dashboard.daemonReachable }
+    Row(Modifier.fillMaxSize()) {
+        if (wide || !detail) {
+            Column((if (wide) Modifier.width(260.dp) else Modifier.fillMaxWidth())
+                .verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Settings", Modifier.padding(12.dp), style = MaterialTheme.typography.titleLarge)
+                titles.forEach { (section, title) ->
+                    val subtitle = when (section) {
+                        SettingsCategory.AI_ENGINE -> "${selectedPreset.label} · ${backendDisplayLabel(backend)}"
+                        SettingsCategory.MEMORY_PRIVACY -> if (incognito) "Incognito by default" else "Memory enabled by default"
+                        SettingsCategory.REMOTE_ACCESS -> when {
+                            remote == null -> "Unavailable"
+                            !remote.enabled -> "Off"
+                            remote.urls.isNotEmpty() -> "On · LAN"
+                            remote.tailscaleUrls.isNotEmpty() -> "On · Tailscale"
+                            else -> "On · No address"
+                        }
+                        SettingsCategory.POWER_24_7 -> if (checklist.allReady) "Protection OK" else checklist.summary
+                        SettingsCategory.UPDATES_ABOUT -> "v${BuildConfig.VERSION_NAME}" + when {
+                            updates.updateAvailable -> " · Update available"
+                            updates.checking -> " · Checking…"
+                            updates.latestVersion != null -> " · Latest"
+                            else -> ""
+                        }
+                        SettingsCategory.LIVE_LOGS -> "${logsState.source.label} · ${logsState.lines.size} lines"
+                        SettingsCategory.ADVANCED -> "$ctxSizeText tokens · ${kvCache.uppercase()}"
+                    }
+                    NavigationDrawerItem(label = {
+                        Column {
+                            Text(title)
+                            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary, maxLines = 1)
+                        }
+                    }, selected = wide && category == section, onClick = { vm.selectSettingsCategory(section) })
                 }
             }
-            Column(
-                Modifier.weight(1f).verticalScroll(if (showLogs) logsScroll else settingsScroll).padding(vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
+        }
+        if (wide) VerticalDivider(color = AstraPalette.Hairline)
+        if (wide || detail) androidx.compose.runtime.key(category) {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (!wide) TextButton(vm::showSettingsList, Modifier.heightIn(min = 48.dp)) { Text("‹ Back to Settings") }
                 if (showLogs) logs() else settings()
             }
         }
@@ -501,8 +572,8 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
 }
 
 @Composable
-private fun MemoryManager(vm: AstraViewModel) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+private fun MemoryManager(vm: AstraViewModel, modifier: Modifier) {
+    var expanded by rememberSaveable { mutableStateOf(true) }
     var adding by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var page by remember { mutableStateOf<MemoryPage?>(null) }
@@ -528,11 +599,16 @@ private fun MemoryManager(vm: AstraViewModel) {
         }
     }
 
-    AstraCard {
+    AstraCard(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { SectionTitle("Personal memory") }
                 TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Close" else "Manage") }
+            }
+            val defaultIncognito by vm.defaultIncognito.collectAsState()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Default to Incognito", Modifier.weight(1f))
+                Switch(checked = defaultIncognito, onCheckedChange = vm::setDefaultIncognito)
             }
             if (expanded) {
                 LaunchedEffect(query, refresh, limit) {
@@ -632,12 +708,12 @@ private fun MemoryManager(vm: AstraViewModel) {
 }
 
 @Composable
-private fun RemoteAccessCard(vm: AstraViewModel) {
+private fun RemoteAccessCard(vm: AstraViewModel, modifier: Modifier) {
     val state by vm.dashboard.collectAsState()
     val info = state.remoteInfo
     val ready = state.daemonReachable && !state.remoteBusy
     var visible by remember(info?.token) { mutableStateOf(false) }
-    AstraCard {
+    AstraCard(modifier) {
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             SectionTitle("Remote Web Access")
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -683,4 +759,37 @@ private fun RemoteAccessCard(vm: AstraViewModel) {
                 style = MaterialTheme.typography.bodySmall)
         }
     }
+}
+
+@Composable
+internal fun BackgroundToggles(state: DashboardUiState, vm: AstraViewModel) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Auto-start on boot", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Switch(checked = state.autoStartOnBoot, onCheckedChange = vm::setAutoStartOnBoot)
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Self-healing watchdog", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Switch(checked = state.watchdogEnabled, onCheckedChange = vm::setWatchdogEnabled)
+    }
+}
+
+@Composable
+internal fun BackgroundServiceControls(state: DashboardUiState, vm: AstraViewModel) {
+    val context = LocalContext.current
+    var confirmStop by remember { mutableStateOf(false) }
+    OutlinedButton(onClick = {
+        val intent = Intent(context, AstraForegroundService::class.java)
+        if (state.appServiceRunning) context.stopService(intent)
+        else ContextCompat.startForegroundService(context, intent)
+    }, modifier = Modifier.fillMaxWidth()) {
+        Text(if (state.appServiceRunning) "Stop foreground service" else "Start foreground service")
+    }
+    TextButton(onClick = { confirmStop = true }, enabled = state.daemonReachable && !state.busy) { Text("Stop all") }
+    if (confirmStop) AlertDialog(
+        onDismissRequest = { confirmStop = false },
+        title = { Text("Stop all engines?") },
+        text = { Text("Running tasks may be interrupted. Restart the background engine in Setup.") },
+        confirmButton = { TextButton({ confirmStop = false; vm.stopAll() }) { Text("Stop all") } },
+        dismissButton = { TextButton({ confirmStop = false }) { Text("Cancel") } },
+    )
 }

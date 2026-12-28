@@ -11,3 +11,8 @@ fun initialHardwareSelection(liveBackend: String?, savedBackend: String): String
         "cpu", "vulkan", "hexagon" -> liveBackend
         else -> savedBackend
     }
+
+fun friendlyModelName(raw: String?): String =
+    modelDisplayLabel(raw)
+        .replace(Regex("(?i)[-_]Q[0-9]+(?:_[A-Z0-9]+)*$"), "")
+        .replace('-', ' ')

@@ -7,78 +7,47 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.*
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.buberlo.astraagent.ui.theme.AstraPalette
+import com.buberlo.astraagent.viewmodel.AgentUiState
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.voice.VoiceInputState
 import kotlin.math.roundToInt
 
-@Composable
-internal fun VoiceMic(vm: AstraViewModel, state: VoiceInputState) {
-    var showDialog by rememberSaveable { mutableStateOf(false) }
-    val context = LocalContext.current
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) vm.startVoiceRecording() else vm.voicePermissionDenied()
-    }
-    LaunchedEffect(state is VoiceInputState.Error, state == VoiceInputState.Idle) {
-        if (state is VoiceInputState.Error || state == VoiceInputState.Idle) showDialog = false
-    }
-    IconButton(
-        enabled = state !is VoiceInputState.Error && state != VoiceInputState.Transcribing,
-        onClick = {
-            when {
-                state != VoiceInputState.Idle -> showDialog = true
-                context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ->
-                    vm.startVoiceRecording()
-                else -> permission.launch(Manifest.permission.RECORD_AUDIO)
-            }
-        },
-    ) { Icon(Icons.Rounded.Mic, "Voice input") }
-    if (showDialog && (state == VoiceInputState.ModelMissing || state is VoiceInputState.Downloading)) {
-        AlertDialog(
-            onDismissRequest = { showDialog = false },
-            title = { Text("Parakeet TDT v3") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("100% offline speech recognition (DE, EN & 23 more languages, ~672 MB).")
-                    if (state is VoiceInputState.Downloading) DownloadProgress(state)
-                }
-            },
-            confirmButton = {
-                if (state is VoiceInputState.Downloading) {
-                    TextButton(onClick = { showDialog = false }) { Text("Hide") }
-                } else {
-                    Button(onClick = vm::downloadVoiceModel) { Text("Download") }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    if (state is VoiceInputState.Downloading) vm.cancelVoiceModelDownload()
-                    showDialog = false
-                }) { Text("Cancel") }
-            },
-        )
-    }
-}
+private enum class ComposerMode { Draft, Recording, Transcribing }
 
 @Composable
-internal fun VoiceStatus(vm: AstraViewModel, state: VoiceInputState) {
+internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: String, onAttach: () -> Unit) {
+    val voice by vm.voiceState.collectAsState()
+    val draft = vm.getDraft()
+    val mode = when (voice) {
+        is VoiceInputState.Recording -> ComposerMode.Recording
+        VoiceInputState.Transcribing -> ComposerMode.Transcribing
+        else -> ComposerMode.Draft
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, vm) {
         val observer = LifecycleEventObserver { _, event ->
@@ -90,50 +59,125 @@ internal fun VoiceStatus(vm: AstraViewModel, state: VoiceInputState) {
             vm.cancelVoiceRecording()
         }
     }
-    when (state) {
-        is VoiceInputState.Recording -> RecordingBar(vm, state)
-        VoiceInputState.Transcribing -> Row(
-            Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-            Text("Transcribing…", style = MaterialTheme.typography.bodySmall)
-        }
-        is VoiceInputState.Error -> VoiceError(state, vm)
-        else -> Unit
-    }
-}
-
-@Composable
-private fun RecordingBar(vm: AstraViewModel, state: VoiceInputState.Recording) {
-    val pulse by rememberInfiniteTransition(label = "Recording").animateFloat(
-        0.35f, 1f, infiniteRepeatable(tween(600), RepeatMode.Reverse), label = "Microphone pulse",
-    )
-    val level by animateFloatAsState((state.level * 6).coerceAtMost(1f), tween(100), label = "Audio level")
-    val seconds = state.durationMs / 1000
-    Surface(Modifier.fillMaxWidth().padding(12.dp), shape = MaterialTheme.shapes.large, color = AstraPalette.SurfaceVariant) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Box(Modifier.size(10.dp).alpha(pulse).background(AstraPalette.Crimson, CircleShape))
-                Text("${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}")
-                LinearProgressIndicator(progress = { level }, modifier = Modifier.weight(1f), color = AstraPalette.Cyan)
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(onClick = vm::cancelVoiceRecording) { Text("Cancel") }
-                Button(onClick = vm::stopVoiceRecording) { Text("Stop & Transcribe") }
-            }
-        }
-    }
-}
-
-@Composable
-private fun VoiceError(error: VoiceInputState.Error, vm: AstraViewModel) {
+    var showDialog by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) vm.startVoiceRecording() else vm.voicePermissionDenied()
+    }
+    fun activateMic() {
+        vm.dismissVoiceError()
+        when {
+            vm.voiceState.value != VoiceInputState.Idle -> showDialog = true
+            context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED ->
+                vm.startVoiceRecording()
+            else -> permission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+    LaunchedEffect(voice is VoiceInputState.Error, voice == VoiceInputState.Idle) {
+        if (voice is VoiceInputState.Error || voice == VoiceInputState.Idle) showDialog = false
+    }
+    Column(Modifier.fillMaxWidth().padding(10.dp)) {
+        (voice as? VoiceInputState.Error)?.let { VoiceError(it, vm, if (state.isStreaming) null else ::activateMic) }
+        Surface(color = AstraPalette.SurfaceElevated, shape = RoundedCornerShape(32.dp), modifier = Modifier.fillMaxWidth()) {
+            Crossfade(mode, label = "Voice input") { stage ->
+                Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                    when (stage) {
+                        ComposerMode.Recording -> (voice as? VoiceInputState.Recording)?.let { RecordingBar(vm, it) }
+                        ComposerMode.Transcribing -> {
+                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Transcribing…", Modifier.padding(start = 10.dp))
+                        }
+                        ComposerMode.Draft -> {
+                            IconButton(onClick = onAttach) { Icon(Icons.Default.Add, "Attach Workspace file") }
+                            TextField(
+                                value = draft, onValueChange = { vm.setDraft(it) }, modifier = Modifier.weight(1f),
+                                placeholder = { Text("Message $botName…", maxLines = 1) }, maxLines = 4,
+                                colors = TextFieldDefaults.colors(
+                                    focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent,
+                                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                                ),
+                            )
+                            IconButton(onClick = ::activateMic, enabled = !state.isStreaming && voice !is VoiceInputState.Error) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.Mic, "Voice input")
+                                    (voice as? VoiceInputState.Downloading)?.let {
+                                        CircularProgressIndicator({ it.progress }, Modifier.size(36.dp), strokeWidth = 2.dp)
+                                    }
+                                }
+                            }
+                            FilledIconButton(
+                                modifier = Modifier.size(48.dp),
+                                enabled = if (state.isStreaming) state.activeTaskId != null else draft.isNotBlank(),
+                                onClick = { if (state.isStreaming) vm.cancelActiveTask() else vm.sendAgentPrompt(draft) },
+                            ) {
+                                if (state.isStreaming) Icon(Icons.Default.StopCircle, "Stop")
+                                else Icon(Icons.AutoMirrored.Filled.Send, "Send")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    val current = voice
+    if (showDialog && (voice == VoiceInputState.ModelMissing || current is VoiceInputState.Downloading)) {
+        AlertDialog(
+            onDismissRequest = { showDialog = false },
+            title = { Text("Enable offline voice") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("100% offline speech recognition (DE, EN & 23 more languages, ~672 MB).")
+                    if (current is VoiceInputState.Downloading) DownloadProgress(current)
+                }
+            },
+            confirmButton = {
+                if (current is VoiceInputState.Downloading) {
+                    TextButton(onClick = { showDialog = false }) { Text("Hide") }
+                } else {
+                    Button(onClick = vm::downloadVoiceModel) { Text("Download") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    if (current is VoiceInputState.Downloading) vm.cancelVoiceModelDownload()
+                    showDialog = false
+                }) { Text(if (current is VoiceInputState.Downloading) "Cancel" else "Later") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun RowScope.RecordingBar(vm: AstraViewModel, state: VoiceInputState.Recording) {
+    val levels = remember { mutableStateListOf<Float>() }
+    LaunchedEffect(state.durationMs) {
+        if (levels.size >= 100) levels.removeAt(0)
+        levels.add((state.level * 6).coerceIn(.08f, 1f))
+    }
+    val seconds = state.durationMs / 1000
+    TextButton(onClick = vm::cancelVoiceRecording) { Text("Cancel") }
+    Box(Modifier.size(8.dp).background(AstraPalette.Crimson, CircleShape))
+    Text("${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}", Modifier.padding(start = 6.dp))
+    Canvas(Modifier.weight(1f).padding(horizontal = 8.dp).height(32.dp)) {
+        val step = 5.dp.toPx()
+        repeat((size.width / step).toInt()) { i ->
+            val x = size.width - (i + .5f) * step
+            val h = (levels.getOrNull(levels.lastIndex - i) ?: .06f) * size.height * .45f
+            drawLine(AstraPalette.Accent, Offset(x, center.y - h), Offset(x, center.y + h), 3.dp.toPx(), StrokeCap.Round)
+        }
+    }
+    TextButton(onClick = vm::stopVoiceRecording) { Text("Done") }
+}
+
+@Composable
+private fun VoiceError(error: VoiceInputState.Error, vm: AstraViewModel, retry: (() -> Unit)? = null) {
+    val context = LocalContext.current
+    Column(Modifier.fillMaxWidth().background(AstraPalette.Amber.copy(alpha = .09f), MaterialTheme.shapes.medium).padding(8.dp)) {
         Text(error.message, color = AstraPalette.Amber, style = MaterialTheme.typography.bodySmall)
         Row(Modifier.align(Alignment.End)) {
             TextButton(onClick = vm::dismissVoiceError) { Text("Dismiss") }
+            if (error.canRetry && retry != null) TextButton(onClick = retry) { Text("Retry") }
             if (error.openSettings) {
                 TextButton(onClick = {
                     val uri = Uri.fromParts("package", context.packageName, null)
@@ -162,7 +206,7 @@ internal fun VoiceModelCard(vm: AstraViewModel) {
     val voice by vm.voiceState.collectAsState()
     AstraCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionTitle("Voice Recognition (Parakeet v3)")
+            SectionTitle("Parakeet TDT v3 Voice")
             Text("Optional · ~672 MB · DE, EN & 23 more languages offline",
                 style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
             when (val state = voice) {
