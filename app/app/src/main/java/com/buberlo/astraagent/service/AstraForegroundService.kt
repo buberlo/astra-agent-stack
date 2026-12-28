@@ -13,6 +13,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import com.buberlo.astraagent.InferenceAwakeActivity
 import com.buberlo.astraagent.MainActivity
 import com.buberlo.astraagent.R
 import com.buberlo.astraagent.data.AstraApi
@@ -34,7 +35,6 @@ class AstraForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
-    private var screenLock: PowerManager.WakeLock? = null
     private lateinit var prefs: AstraPreferences
     private lateinit var stopObserving: () -> Unit
     private lateinit var api: AstraApi
@@ -44,12 +44,13 @@ class AstraForegroundService : Service() {
         prefs = AstraPreferences(this)
         api = AstraApi(prefs)
         stopObserving = prefs.observeKeepScreenAwake { enabled ->
-            if (!enabled) releaseScreenLock()
+            if (!enabled) InferenceAwake.update(null)
         }
         acquireWakeLock()
         createChannel()
         startForegroundSpecialUse(buildNotification("Supervising local Astra daemon…"))
         _isRunning.value = true
+        scope.launch(Dispatchers.Main.immediate) { observeAwakeWindows() }
         scope.launch { pollStatusLoop() }
         DaemonSyncManager.autoSyncOnStart(this)
     }
@@ -102,11 +103,13 @@ class AstraForegroundService : Service() {
         while (scope.isActive) {
             val status = runCatching { api.status() }.getOrNull()
             val summary = status?.let(api::statusSummary) ?: "Daemon unreachable"
-            val busy = prefs.keepScreenAwake && status != null &&
-                (status.benchmarkRunning || hasRunningTasksOrJobs())
-            // Serialize acquisition with preference changes and service shutdown.
+            val work = when {
+                !prefs.keepScreenAwake || status == null -> null
+                status.benchmarkRunning -> "Benchmark running"
+                else -> runningTaskOrJob()
+            }
             withContext(Dispatchers.Main.immediate) {
-                if (busy && prefs.keepScreenAwake) renewScreenLock() else releaseScreenLock()
+                InferenceAwake.update(work.takeIf { prefs.keepScreenAwake })
             }
             _wakeLockHeld.value = wakeLock?.isHeld == true
             runCatching { nm.notify(NOTIFICATION_ID, buildNotification(summary)) }
@@ -114,30 +117,47 @@ class AstraForegroundService : Service() {
         }
     }
 
-    private fun hasRunningTasksOrJobs(): Boolean {
+    private fun runningTaskOrJob(): String? {
         // Chat turns run as daemon tasks. Throughput can reflect a previous generation.
-        return runCatching { api.listTasks().any { it.status == "running" } }.getOrDefault(false) ||
-            runCatching { api.listJobs(status = "running").isNotEmpty() }.getOrDefault(false)
+        if (runCatching { api.listTasks().any { it.status == "running" } }.getOrDefault(false)) {
+            return "Task running"
+        }
+        return if (runCatching { api.listJobs(status = "running").isNotEmpty() }.getOrDefault(false)) {
+            "Job running"
+        } else null
     }
 
-    @Suppress("DEPRECATION")
-    private fun renewScreenLock() {
-        runCatching {
-            val lock = screenLock ?: getSystemService(PowerManager::class.java).newWakeLock(
-                PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
-                "AstraAgent::TaskScreen",
-            ).apply {
-                // Each poll replaces the timeout and a single release ends the hold.
-                setReferenceCounted(false)
-                screenLock = this
+    private suspend fun observeAwakeWindows() {
+        val manager = getSystemService(NotificationManager::class.java)
+        // Let Android decide whether to launch or present a heads-up notification.
+        InferenceAwake.notificationNeeded.collect { needed ->
+            if (needed) {
+                val fullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
+                    manager.canUseFullScreenIntent()
+                manager.notify(AWAKE_NOTIFICATION_ID, awakeNotification(fullScreen))
+            } else {
+                manager.cancel(AWAKE_NOTIFICATION_ID)
             }
-            lock.acquire(10 * 60 * 1_000L)
         }
     }
 
-    private fun releaseScreenLock() {
-        runCatching { screenLock?.let { if (it.isHeld) it.release() } }
-        screenLock = null
+    private fun awakeNotification(fullScreen: Boolean): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            3,
+            Intent(this, InferenceAwakeActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, AWAKE_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("Inference running")
+            .setContentText("Tap to keep the screen dim and awake.")
+            .setContentIntent(open)
+            .addAction(0, "Keep awake", open)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOnlyAlertOnce(true)
+            .apply { if (fullScreen) setFullScreenIntent(open, true) }
+            .build()
     }
 
     private fun acquireWakeLock() {
@@ -159,7 +179,8 @@ class AstraForegroundService : Service() {
 
     private fun stopSupervision() {
         scope.cancel()
-        releaseScreenLock()
+        getSystemService(NotificationManager::class.java).cancel(AWAKE_NOTIFICATION_ID)
+        InferenceAwake.update(null)
         runCatching {
             wakeLock?.let { if (it.isHeld) it.release() }
         }
@@ -176,7 +197,12 @@ class AstraForegroundService : Service() {
             ).apply {
                 description = getString(R.string.channel_desc)
             }
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        val awake = NotificationChannel(
+            AWAKE_CHANNEL_ID,
+            "Keep screen awake during inference",
+            NotificationManager.IMPORTANCE_HIGH,
+        )
+        getSystemService(NotificationManager::class.java).createNotificationChannels(listOf(channel, awake))
     }
 
     private fun buildNotification(body: String): Notification {
@@ -217,6 +243,8 @@ class AstraForegroundService : Service() {
     }
 
     companion object {
+        private const val AWAKE_CHANNEL_ID = "astra_inference_awake"
+        private const val AWAKE_NOTIFICATION_ID = 43
         const val CHANNEL_ID = "astra_agent_service"
         const val NOTIFICATION_ID = 42
         const val WAKE_LOCK_TAG = "AstraAgent::SupervisorWakeLock"
