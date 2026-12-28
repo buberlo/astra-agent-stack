@@ -56,6 +56,7 @@ data class DashboardUiState(
     val daemonVersion: String = "",
     val llama: LlamaServerStatus = LlamaServerStatus(),
     val system: SystemStatus = SystemStatus(),
+    val keepScreenAwake: Boolean = true,
     val appServiceRunning: Boolean = false,
     val appWakeLockHeld: Boolean = false,
     val benchmarkRunning: Boolean = false,
@@ -208,7 +209,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     val termuxBridge = TermuxBridge(app)
     private val api = AstraApi(prefs)
 
-    private val _dashboard = MutableStateFlow(DashboardUiState())
+    private val _dashboard = MutableStateFlow(DashboardUiState(keepScreenAwake = prefs.keepScreenAwake))
     val dashboard: StateFlow<DashboardUiState> = _dashboard.asStateFlow()
 
     private val _agent = MutableStateFlow(AgentUiState())
@@ -263,6 +264,11 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // --- Dashboard & Server Controls ---
+
+    fun setKeepScreenAwake(enabled: Boolean) {
+        prefs.keepScreenAwake = enabled
+        _dashboard.update { it.copy(keepScreenAwake = enabled) }
+    }
 
     fun refreshStatus() {
         viewModelScope.launch {

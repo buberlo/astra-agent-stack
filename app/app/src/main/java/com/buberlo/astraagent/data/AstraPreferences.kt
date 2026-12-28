@@ -1,6 +1,7 @@
 package com.buberlo.astraagent.data
 
 import android.content.Context
+import android.content.SharedPreferences
 
 enum class InferencePreset(
     val id: String,
@@ -30,6 +31,18 @@ enum class InferencePreset(
 
 class AstraPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("astra_prefs", Context.MODE_PRIVATE)
+
+    var keepScreenAwake: Boolean
+        get() = prefs.getBoolean(KEEP_SCREEN_AWAKE, true)
+        set(value) = prefs.edit().putBoolean(KEEP_SCREEN_AWAKE, value).apply()
+
+    fun observeKeepScreenAwake(onChange: (Boolean) -> Unit): () -> Unit {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == KEEP_SCREEN_AWAKE) onChange(keepScreenAwake)
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        return { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }
 
     var baseUrl: String
         get() = prefs.getString("base_url", DEFAULT_BASE_URL) ?: DEFAULT_BASE_URL
@@ -68,6 +81,7 @@ class AstraPreferences(context: Context) {
     }
 
     companion object {
+        private const val KEEP_SCREEN_AWAKE = "keep_screen_awake"
         const val DEFAULT_BASE_URL = "http://127.0.0.1:8765"
 
         fun normalizeBaseUrl(raw: String): String {

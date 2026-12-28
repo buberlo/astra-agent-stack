@@ -852,8 +852,7 @@ class AstraApi(private val prefs: AstraPreferences) {
         return AstraJsonParser.parseStatus(json)
     }
 
-    fun fetchStatusSummary(): String {
-        val st = status()
+    fun statusSummary(st: DaemonStatus): String {
         val llama = st.llamaServer
         return when {
             llama.healthy -> {

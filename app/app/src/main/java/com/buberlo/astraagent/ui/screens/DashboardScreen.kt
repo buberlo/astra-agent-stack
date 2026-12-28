@@ -29,6 +29,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -95,6 +96,17 @@ fun DashboardScreen(vm: AstraViewModel) {
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("Keep screen awake while tasks run", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Screen-off power policy caps CPU to ~30%; keeping the screen dimly on keeps full inference speed.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AstraPalette.Secondary,
+                        )
+                    }
+                    Switch(checked = state.keepScreenAwake, onCheckedChange = vm::setKeepScreenAwake)
                 }
                 WrapRow {
                     MetaChip(backendDisplayLabel(state.llama.backend))
