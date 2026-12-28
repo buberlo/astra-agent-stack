@@ -30,7 +30,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.buberlo.astraagent.data.AppUpdateLogic
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
@@ -39,8 +38,8 @@ internal fun BuiltApksCard(vm: AstraViewModel, workspace: Boolean = false) {
     val state by vm.workspaceApks.collectAsState()
     val featured = state.featured ?: return
     var expanded by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = if (workspace) 0.dp else 12.dp)) {
+        if (!workspace) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Default.Android, null, Modifier.size(20.dp), tint = AstraPalette.Emerald)
             Text(
                 "Ready to install: ${featured.name}",
@@ -49,9 +48,9 @@ internal fun BuiltApksCard(vm: AstraViewModel, workspace: Boolean = false) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (state.apks.size > 1 || workspace) {
+            if (state.apks.size > 1) {
                 TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "Hide" else if (state.apks.size > 1) "All (${state.apks.size})" else "Details")
+                    Text(if (expanded) "Hide" else "All (${state.apks.size})")
                 }
             }
             FilledTonalButton(onClick = { vm.installWorkspaceApk(featured) }, enabled = state.downloading == null) {
@@ -64,17 +63,18 @@ internal fun BuiltApksCard(vm: AstraViewModel, workspace: Boolean = false) {
                 style = MaterialTheme.typography.bodySmall, color = AstraPalette.Amber)
         }
         state.installError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Crimson) }
-        if (expanded && (workspace || state.apks.size > 1)) {
+        if (workspace || (expanded && state.apks.size > 1)) {
             Column(Modifier.heightIn(max = 160.dp).verticalScroll(rememberScrollState())) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     SectionTitle("Built APKs")
-                    IconButton(onClick = vm::refreshWorkspaceApks) { Icon(Icons.Default.Refresh, "Refresh APKs") }
+                    if (!workspace) IconButton(onClick = vm::refreshWorkspaceApks) { Icon(Icons.Default.Refresh, "Refresh APKs") }
                 }
                 state.apks.forEach { apk ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(apk.path, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
-                            Text(AppUpdateLogic.formatBytes(apk.sizeBytes), style = MaterialTheme.typography.labelSmall)
+                            Text(apk.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(apk.path, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(formatByteSize(apk.sizeBytes), style = MaterialTheme.typography.labelSmall)
                         }
                         TextButton(onClick = { vm.installWorkspaceApk(apk) }, enabled = state.downloading == null) {
                             Text(if (state.downloading == apk.path) "Installing…" else "Install")

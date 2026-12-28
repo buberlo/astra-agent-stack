@@ -42,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -53,6 +54,7 @@ import com.buberlo.astraagent.data.llamaAttachmentLabel
 import com.buberlo.astraagent.data.openFullScreenIntentSettings
 import com.buberlo.astraagent.service.AstraForegroundService
 import com.buberlo.astraagent.ui.fullScreenIntentBannerState
+import com.buberlo.astraagent.ui.modelDisplayLabel
 import com.buberlo.astraagent.ui.showFullScreenIntentWarning
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
@@ -92,8 +94,8 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
                     StatusDot(status.color)
                     Text(status.label, style = MaterialTheme.typography.headlineSmall)
                 }
-                val model = llama.model.orEmpty().ifBlank { vm.prefs.defaultModelPath }.substringAfterLast('/')
-                Text(model.ifBlank { "No model selected" }, color = AstraPalette.Secondary)
+                val model = modelDisplayLabel(llama.model.orEmpty().ifBlank { vm.prefs.defaultModelPath })
+                Text(model, color = AstraPalette.Secondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 when {
                     !online -> Button(onClick = openSetup, modifier = Modifier.fillMaxWidth()) { Text("Open Setup") }
                     status == EngineStatus.STANDBY -> Button(onClick = vm::startServer, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
@@ -227,7 +229,12 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
         AstraCard {
             CollapsibleSection("Engine Details & Benchmark", if (state.benchmarkRunning) "Benchmark running…" else null) {
                 Text("${backendDisplayLabel(llama.backend)} · CTX ${llama.ctxSize} · KV ${llama.kvCache.uppercase()}")
-                llama.model?.let { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+                llama.model?.let {
+                    Text(
+                        it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (online) llamaAttachmentLabel(llama)?.let { Text(it, color = AstraPalette.Secondary) }
                 BenchmarkCard(state.benchmarkRunning, online && llama.healthy && !state.benchmarkRunning,
                     state.lastBenchmark, vm::runBenchmark)

@@ -665,11 +665,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Workspace Inspector ---
 
+    private var workspaceListingJob: Job? = null
+
     fun loadWorkspaceFiles(path: String = "") {
-        viewModelScope.launch {
+        workspaceListingJob?.cancel()
+        workspaceListingJob = viewModelScope.launch {
             _agent.update { it.copy(workspaceLoading = true, workspaceError = null) }
             runCatching {
-                withContext(Dispatchers.IO) { api.listWorkspaceFiles(path = path, recursive = true) }
+                withContext(Dispatchers.IO) { api.listWorkspaceFiles(path = path, recursive = false) }
             }.onSuccess { listing ->
                 _agent.update {
                     it.copy(
@@ -679,6 +682,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
             }.onFailure { err ->
+                ensureActive()
                 _agent.update {
                     it.copy(
                         workspaceLoading = false,

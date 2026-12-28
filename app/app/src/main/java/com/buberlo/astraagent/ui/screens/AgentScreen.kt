@@ -1,5 +1,6 @@
 package com.buberlo.astraagent.ui.screens
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
@@ -55,6 +56,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -78,6 +80,8 @@ import androidx.compose.ui.unit.sp
 import com.buberlo.astraagent.ui.starterPrompts
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.ui.toolLabel
+import com.buberlo.astraagent.ui.workspaceBreadcrumbs
+import com.buberlo.astraagent.ui.workspaceChildren
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.TimelineItem
 
@@ -88,7 +92,7 @@ fun AgentScreen(vm: AstraViewModel) {
     val apks by vm.workspaceApks.collectAsState()
     val dashboard by vm.dashboard.collectAsState()
     LaunchedEffect(dashboard.daemonReachable, state.isStreaming) {
-        if (dashboard.daemonReachable && !state.isStreaming) vm.loadWorkspaceFiles()
+        if (dashboard.daemonReachable && !state.isStreaming) vm.loadWorkspaceFiles(state.workspaceListing?.path ?: ".")
     }
     var prompt by rememberSaveable { mutableStateOf("") }
     var showTasksSheet by remember { mutableStateOf(false) }
@@ -403,6 +407,14 @@ private fun WorkspaceInspectorSheetContent(
 ) {
     val state by vm.agent.collectAsState()
     val selectedFile = state.selectedWorkspaceFile
+    val directory = state.workspaceListing?.path ?: "."
+    val crumbs = workspaceBreadcrumbs(directory)
+    val canGoBack = selectedFile != null || crumbs.size > 1
+    fun goBack() {
+        if (selectedFile != null) vm.closeWorkspaceFile()
+        else if (crumbs.size > 1) vm.loadWorkspaceFiles(crumbs[crumbs.lastIndex - 1].path)
+    }
+    BackHandler(enabled = canGoBack) { goBack() }
 
     Column(
         modifier =
@@ -421,8 +433,8 @@ private fun WorkspaceInspectorSheetContent(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.weight(1f),
             ) {
-                if (selectedFile != null) {
-                    IconButton(onClick = { vm.closeWorkspaceFile() }) {
+                if (canGoBack) {
+                    IconButton(onClick = ::goBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 }
@@ -438,7 +450,7 @@ private fun WorkspaceInspectorSheetContent(
                     Text(
                         text =
                             if (selectedFile != null) {
-                                "${selectedFile.sizeBytes} bytes" +
+                                formatByteSize(selectedFile.sizeBytes) +
                                     if (selectedFile.truncated) " (truncated)" else ""
                             } else {
                                 state.workspaceListing?.root?.ifBlank { "~/astra-workspace" }
@@ -461,7 +473,7 @@ private fun WorkspaceInspectorSheetContent(
                     }
                 } else {
                     IconButton(onClick = {
-                        vm.loadWorkspaceFiles()
+                        vm.loadWorkspaceFiles(directory)
                         vm.refreshWorkspaceApks()
                     }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh workspace")
@@ -498,7 +510,7 @@ private fun WorkspaceInspectorSheetContent(
                     if (selectedFile.isBinary) {
                         Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
                             Text(
-                                "Binary file (${selectedFile.sizeBytes} bytes) cannot be previewed as text.",
+                                "Binary file (${formatByteSize(selectedFile.sizeBytes)}) cannot be previewed as text.",
                                 color = AstraPalette.Secondary,
                                 style = MaterialTheme.typography.bodySmall,
                             )
@@ -525,11 +537,26 @@ private fun WorkspaceInspectorSheetContent(
             }
 
             else -> {
-                val entries = state.workspaceListing?.entries.orEmpty()
+                val breadcrumbScroll = rememberScrollState()
+                LaunchedEffect(directory, breadcrumbScroll.maxValue) {
+                    breadcrumbScroll.scrollTo(breadcrumbScroll.maxValue)
+                }
+                Row(Modifier.horizontalScroll(breadcrumbScroll), verticalAlignment = Alignment.CenterVertically) {
+                    crumbs.forEachIndexed { index, crumb ->
+                        if (index > 0) Text("/", color = AstraPalette.Secondary)
+                        TextButton(onClick = { vm.loadWorkspaceFiles(crumb.path) }, enabled = index < crumbs.lastIndex) {
+                            Text(crumb.label, color = if (index == crumbs.lastIndex) AstraPalette.Primary else AstraPalette.Cyan)
+                        }
+                    }
+                }
+                val entries = workspaceChildren(directory, state.workspaceListing?.entries.orEmpty())
+                if (state.workspaceListing?.truncated == true) {
+                    Text("Showing the first ${entries.size} entries.", style = MaterialTheme.typography.labelSmall)
+                }
                 if (entries.isEmpty()) {
                     Box(modifier = Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
                         Text(
-                            "Workspace is empty. Ask Astra to create files or build an app!",
+                            "This folder is empty.",
                             color = AstraPalette.Secondary,
                             style = MaterialTheme.typography.bodySmall,
                         )
@@ -544,8 +571,9 @@ private fun WorkspaceInspectorSheetContent(
                                 modifier =
                                     Modifier
                                         .fillMaxWidth()
-                                        .clickable(enabled = !entry.isDir) {
-                                            vm.openWorkspaceFile(entry.relPath)
+                                        .clickable {
+                                            if (entry.isDir) vm.loadWorkspaceFiles(entry.relPath)
+                                            else vm.openWorkspaceFile(entry.relPath)
                                         },
                                 color = AstraPalette.SurfaceVariant,
                                 shape = RoundedCornerShape(10.dp),
@@ -564,7 +592,7 @@ private fun WorkspaceInspectorSheetContent(
                                     )
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = entry.relPath,
+                                            text = entry.name,
                                             style = MaterialTheme.typography.bodySmall,
                                             fontFamily = FontFamily.Monospace,
                                             color = AstraPalette.Primary,
