@@ -356,4 +356,25 @@ class AstraApiTest {
         assertEquals(false, cards.first().ok)
         assertTrue(cards.last().inProgress)
     }
+
+    @Test
+    fun jsonParser_parsesTermuxAllowExternalApps() {
+        val enabled =
+            AstraJsonParser.parseStatus(
+                JSONObject("""{"daemon":{"version":"1.6.2"},"termux":{"allow_external_apps":true}}"""),
+            )
+        assertTrue(enabled.allowExternalApps)
+
+        val disabled =
+            AstraJsonParser.parseStatus(
+                JSONObject("""{"daemon":{"version":"1.6.2"},"termux":{"allow_external_apps":false}}"""),
+            )
+        assertFalse(disabled.allowExternalApps)
+    }
+
+    @Test
+    fun jsonParser_defaultsAllowExternalAppsForOlderDaemons() {
+        val legacy = AstraJsonParser.parseStatus(JSONObject("""{"daemon":{"version":"1.6.1"}}"""))
+        assertFalse(legacy.allowExternalApps)
+    }
 }
