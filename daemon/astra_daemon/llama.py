@@ -18,6 +18,14 @@ from typing import Any
 import aiohttp
 
 from .config import DaemonConfig
+from .procfs import (
+    ProcInfo,
+    ProcTable,
+    cmdline_fingerprint,
+    cmdline_model,
+    cmdline_port,
+    port_of_url,
+)
 from .system import read_meminfo, read_thermal
 from .tools import tool_specs
 
@@ -54,6 +62,12 @@ class LlamaServerState:
     prompt_tok_per_sec: float | None = None
     status: str = "stopped"
     slots: list[dict[str, Any]] = field(default_factory=list)
+    # How this daemon knows the process: "owned" (started by this daemon),
+    # "attached" (re-attached from the persisted state file after a daemon
+    # restart), "adopted" (found via /health + /proc scan), or None.
+    attachment: str | None = None
+    attached: bool = False
+    adopted: bool = False
 
 
 class LlamaController:
@@ -64,6 +78,15 @@ class LlamaController:
         self.state = LlamaServerState(backend=self.backend(cfg.default_backend))
         self._proc: asyncio.subprocess.Process | None = None
         self._log_path = cfg.astra_home / "logs" / "llama-server.log"
+        self._state_path = cfg.astra_home / "state" / "llama-server.json"
+        self.proc_root = Path(os.environ.get("ASTRA_PROC_ROOT", "/proc"))
+        self.procs = ProcTable(self.proc_root)
+        self._external_pid: int | None = None
+        self._external_starttime: str | None = None
+        # Serializes start/stop/re-attach so a concurrent health poll cannot
+        # re-adopt a server that stop() is terminating.
+        self._op_lock = asyncio.Lock()
+        self.stop_timeout = float(os.environ.get("ASTRA_LLAMA_STOP_TIMEOUT", "10"))
 
     def _server_bin(self) -> Path:
         custom = os.environ.get("LLAMA_SERVER_BIN")
@@ -79,6 +102,16 @@ class LlamaController:
         return self.cfg.astra_home / "run-llama-server.sh"
 
     async def start(
+        self,
+        model: str,
+        backend: str | None = None,
+        ctx_size: int | None = None,
+        kv_cache: str | None = None,
+    ) -> LlamaServerState:
+        async with self._op_lock:
+            return await self._start_locked(model, backend, ctx_size, kv_cache)
+
+    async def _start_locked(
         self,
         model: str,
         backend: str | None = None,
@@ -121,6 +154,8 @@ class LlamaController:
                 str(ctx_size),
                 "--kv-cache",
                 kv_cache,
+                "--port",
+                str(port_of_url(self.cfg.llama_server_url)),
             ]
         else:
             bin_path = self._server_bin()
@@ -132,7 +167,7 @@ class LlamaController:
                 "--host",
                 "127.0.0.1",
                 "--port",
-                "8080",
+                str(port_of_url(self.cfg.llama_server_url)),
                 "-m",
                 str(model_path),
                 "--ctx-size",
@@ -162,7 +197,7 @@ class LlamaController:
                 cmd.extend(["--reasoning-budget", budget])
 
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
-        await self.stop()
+        await self._stop_locked()
         with self._log_path.open("a", encoding="utf-8") as logf:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -171,6 +206,8 @@ class LlamaController:
                 env=env,
                 start_new_session=True,
             )
+        self._external_pid = None
+        self._external_starttime = None
         self.state = LlamaServerState(
             running=True,
             status="starting",
@@ -180,18 +217,31 @@ class LlamaController:
             ctx_size=ctx_size,
             kv_cache=kv_cache,
         )
+        self._set_attachment("owned")
+        await asyncio.to_thread(self._persist_state, self._proc.pid, port_of_url(self.cfg.llama_server_url))
         return self.state
 
     async def stop(self) -> None:
+        async with self._op_lock:
+            await self._stop_locked()
+
+    async def _stop_locked(self) -> None:
         if self._proc and self._proc.returncode is None:
             with suppress(ProcessLookupError):
                 os.killpg(self._proc.pid, signal.SIGTERM)
             try:
-                await asyncio.wait_for(self._proc.wait(), 2)
+                await asyncio.wait_for(self._proc.wait(), self.stop_timeout)
             except TimeoutError:
                 with suppress(ProcessLookupError):
                     os.killpg(self._proc.pid, signal.SIGKILL)
                 await self._proc.wait()
+        elif self._external_pid is not None:
+            if not await self._stop_external(self._external_pid):
+                raise RuntimeError(f"llama-server pid {self._external_pid} did not exit")
+        self._external_pid = None
+        self._external_starttime = None
+        self._clear_state_file()
+        self._set_attachment(None)
         self.state.tok_per_sec = None
         self.state.prompt_tok_per_sec = None
         self.state.slots = []
@@ -199,6 +249,231 @@ class LlamaController:
         self._proc = None
         self.state.running = False
         self.state.pid = None
+
+
+    # ---- persistence and re-attach -------------------------------------
+
+    def _set_attachment(self, kind: str | None) -> None:
+        self.state.attachment = kind
+        self.state.attached = kind == "attached"
+        self.state.adopted = kind == "adopted"
+
+    def _clear_state_file(self) -> None:
+        with suppress(OSError):
+            self._state_path.unlink()
+
+    def _forget_external(self) -> None:
+        self._external_pid = None
+        self._external_starttime = None
+        self._clear_state_file()
+        self._set_attachment(None)
+        self.state.pid = None
+        self.state.running = False
+
+    def _persist_state(self, pid: int, port: int) -> None:
+        info = self.procs.info(pid)
+        cmdline = info.cmdline if info else []
+        data = {
+            "pid": pid,
+            "port": port,
+            "model": self.state.model or cmdline_model(cmdline),
+            "backend": self.state.backend,
+            "ctx_size": self.state.ctx_size,
+            "kv_cache": self.state.kv_cache,
+            "cmdline": cmdline,
+            "cmdline_fingerprint": cmdline_fingerprint(cmdline) if cmdline else None,
+            "proc_starttime": info.starttime if info else None,
+            "start_time": time.time(),
+            "attachment": self.state.attachment,
+        }
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2))
+            os.replace(tmp, self._state_path)
+        except OSError as exc:
+            logger.warning("Cannot persist llama-server state: %s", exc)
+
+    def _refresh_owned_state(self) -> None:
+        proc = self._proc
+        if proc is None:
+            return
+        info = self.procs.alive_llama(proc.pid)
+        if info is None:
+            return
+        saved = self._load_state_file()
+        fingerprint = cmdline_fingerprint(info.cmdline)
+        if saved is None or saved.get("pid") != proc.pid or saved.get("cmdline_fingerprint") != fingerprint:
+            self._persist_state(proc.pid, port_of_url(self.cfg.llama_server_url))
+
+    def _load_state_file(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self._state_path.read_text())
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            logger.warning("Removing unreadable llama-server state file %s", self._state_path)
+            self._clear_state_file()
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("pid"), int):
+            self._clear_state_file()
+            return None
+        return data
+
+    def _verify_saved(self, saved: dict[str, Any]) -> ProcInfo | None:
+        """Return process info if the saved pid is still the same llama-server."""
+        info = self.procs.alive_llama(saved["pid"])
+        if info is None:
+            return None
+        saved_start = saved.get("proc_starttime")
+        if saved_start and info.starttime and str(saved_start) != str(info.starttime):
+            return None  # pid reused by another llama-server
+        port = saved.get("port")
+        cmd_port = cmdline_port(info.cmdline)
+        if isinstance(port, int) and cmd_port is not None and cmd_port != port:
+            return None
+        fingerprint = saved.get("cmdline_fingerprint")
+        if fingerprint and fingerprint != cmdline_fingerprint(info.cmdline):
+            # The launcher (bash run-llama-server.sh) execs llama-server, so the
+            # cmdline may legitimately change once. Accept that only when the
+            # kernel start time proves it is the same process.
+            starttime_verified = bool(saved_start and info.starttime and str(saved_start) == str(info.starttime))
+            if not starttime_verified:
+                logger.info("llama-server pid %s cmdline fingerprint changed; not attaching", info.pid)
+                return None
+        return info
+
+    def _external_alive(self) -> bool:
+        pid = self._external_pid
+        if pid is None:
+            return False
+        info = self.procs.info(pid)
+        if info is None:
+            return False
+        # A process that is exiting clears its cmdline before it is gone; keep
+        # treating it as alive (start time checked below) so stop() waits for
+        # the actual exit and the port to be released.
+        if info.cmdline and self.procs.alive_llama(pid) is None:
+            return False
+        if self._external_starttime and info.starttime and info.starttime != self._external_starttime:
+            return False
+        return True
+
+    def _adopt(self, info: ProcInfo, kind: str, saved: dict[str, Any] | None = None) -> None:
+        saved = saved or {}
+        port = port_of_url(self.cfg.llama_server_url)
+        self._external_pid = info.pid
+        self._external_starttime = info.starttime
+        model = cmdline_model(info.cmdline) or saved.get("model")
+        self.state.pid = info.pid
+        self.state.running = True
+        if model:
+            self.state.model = str(model)
+        for key in ("backend", "kv_cache"):
+            if isinstance(saved.get(key), str):
+                setattr(self.state, key, saved[key])
+        if isinstance(saved.get("ctx_size"), int):
+            self.state.ctx_size = saved["ctx_size"]
+        self._set_attachment(kind)
+        self._persist_state(info.pid, cmdline_port(info.cmdline) or port)
+        logger.info("llama-server pid %s %s after daemon start", info.pid, kind)
+
+    async def _probe_health(self) -> bool:
+        """True if something speaking llama-server's /health answers on the configured URL."""
+        try:
+            async with (
+                self.client() as client,
+                client.get(
+                    self.cfg.llama_server_url + "/health",
+                    timeout=aiohttp.ClientTimeout(total=2),
+                    allow_redirects=False,
+                ) as resp,
+            ):
+                if resp.status not in (200, 503):
+                    return False
+                body = (await resp.text()).strip()
+                if resp.status == 503:
+                    return True  # llama-server reports "Loading model" with 503
+                return body == "ok" or (body.startswith("{") and json.loads(body).get("status") == "ok")
+        except ValueError:
+            return False
+        except (aiohttp.ClientError, TimeoutError):
+            return False
+
+    async def reattach(self) -> str | None:
+        """Re-attach to a llama-server that survived a daemon restart.
+
+        1. Persisted state file: pid alive, cmdline is llama-server, start time matches.
+        2. Otherwise: llama-server /health answers on the configured port and a
+           /proc scan finds the llama-server listening there.
+        Stale state files are removed.
+        """
+        if self._op_lock.locked():
+            # A start/stop/re-attach is in progress; do not interfere with it.
+            return self.state.attachment
+        async with self._op_lock:
+            return await self._reattach_locked()
+
+    async def _reattach_locked(self) -> str | None:
+        if self._proc is not None and self._proc.returncode is None:
+            return self.state.attachment
+        if self._external_pid is not None and await asyncio.to_thread(self._external_alive):
+            return self.state.attachment
+        if True:
+            if self._external_pid is not None and await asyncio.to_thread(self._external_alive):
+                return self.state.attachment
+            saved = await asyncio.to_thread(self._load_state_file)
+            if saved is not None:
+                info = await asyncio.to_thread(self._verify_saved, saved)
+                if info is not None:
+                    await asyncio.to_thread(self._adopt, info, "attached", saved)
+                    return "attached"
+                logger.info("Removing stale llama-server state (pid %s)", saved.get("pid"))
+                await asyncio.to_thread(self._clear_state_file)
+            if await self._probe_health():
+                port = port_of_url(self.cfg.llama_server_url)
+                info = await asyncio.to_thread(self.procs.find_llama_on_port, port)
+                if info is not None:
+                    await asyncio.to_thread(self._adopt, info, "adopted", None)
+                    return "adopted"
+                logger.warning("Port %s answers llama-server /health but no llama-server pid was found", port)
+            return None
+
+    def _signal_external(self, pid: int, sig: int) -> None:
+        # Signal the whole process group when the adopted server leads its own
+        # group (it was started with start_new_session=True), else just the pid.
+        try:
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, sig)
+                return
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        with suppress(ProcessLookupError):
+            os.kill(pid, sig)
+
+    async def _stop_external(self, pid: int) -> bool:
+        if not await asyncio.to_thread(self._external_alive):
+            return True
+        logger.info("Stopping attached llama-server pid %s", pid)
+        self._signal_external(pid, signal.SIGTERM)
+        deadline = time.monotonic() + self.stop_timeout
+        while time.monotonic() < deadline:
+            if not await asyncio.to_thread(self._external_alive):
+                return True
+            await asyncio.sleep(0.1)
+        logger.warning("llama-server pid %s did not exit after SIGTERM; sending SIGKILL", pid)
+        if not await asyncio.to_thread(self._external_alive):
+            return True
+        self._signal_external(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if not await asyncio.to_thread(self._external_alive):
+                return True
+            await asyncio.sleep(0.1)
+        logger.error("llama-server pid %s still alive after SIGKILL", pid)
+        return False
 
     def backend(self, requested):
         try:
@@ -223,6 +498,20 @@ class LlamaController:
         alive = self._proc is not None and self._proc.returncode is None
         if self._proc and not alive:
             self.state.pid = None
+            self._clear_state_file()
+            self._set_attachment(None)
+        if not alive and self._external_pid is not None:
+            alive = await asyncio.to_thread(self._external_alive)
+            if not alive:
+                logger.info("Attached llama-server pid %s is gone", self._external_pid)
+                self._forget_external()
+        if self._proc is not None and not alive:
+            self._proc = None
+        if not alive and self._proc is None:
+            await self.reattach()
+            alive = self._external_pid is not None
+        elif alive and self._proc is not None and self.state.attachment == "owned":
+            await asyncio.to_thread(self._refresh_owned_state)
         status = "starting" if alive else "stopped"
         try:
             async with (

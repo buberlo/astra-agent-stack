@@ -57,7 +57,8 @@ def free_port():
 
 
 def run_sync(home, tar, expected=None, port=8765):
-    env = dict(os.environ, TMUX_TMPDIR=str(home.parent), HOME=str(home), ASTRA_HOME=str(home / ".astra-agent-stack"),
+    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    env.update(TMUX_TMPDIR=str(home.parent), HOME=str(home), ASTRA_HOME=str(home / ".astra-agent-stack"),
                ASTRA_HEALTH_URL=f"http://127.0.0.1:{port}/api/health", ASTRA_TEST_PORT=str(port))
     args = ["bash", str(SCRIPT), str(tar)] + ([expected] if expected else [])
     return subprocess.run(args, env=env, capture_output=True, text=True, timeout=120)
@@ -72,7 +73,19 @@ def install_old(home, version):
 
 
 def tmux_cleanup(home):
-    subprocess.run(["tmux", "kill-session", "-t", "astra-daemon"], capture_output=True)
+    # The sync script runs tmux on an isolated server (TMUX_TMPDIR=tmp_path).
+    # Kill that whole server; without TMUX_TMPDIR this would target the default
+    # server and leave the isolated one (and its daemon) running.
+    env = {k: v for k, v in os.environ.items() if k != "TMUX"}
+    env["TMUX_TMPDIR"] = str(home.parent)
+    subprocess.run(["tmux", "kill-server"], env=env, capture_output=True)
+
+
+@pytest.fixture(autouse=True)
+def isolated_tmux_cleanup(tmp_path):
+    """Tear down any tmux server a test started under its own TMUX_TMPDIR."""
+    yield
+    tmux_cleanup(tmp_path / "home")
 
 
 def test_sync_installs_backs_up_and_restarts(tmp_path):
