@@ -9,6 +9,8 @@ __pycache__/
 app/.gradle/
 app/**/build/
 app/local.properties
+/app/app/libs/*.aar
+/app/app/libs/sherpa-*.part
 *.apk
 *.dex
 

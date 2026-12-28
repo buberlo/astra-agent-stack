@@ -3,19 +3,17 @@ package com.buberlo.astraagent.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.buberlo.astraagent.data.ApkInstallResult
 import com.buberlo.astraagent.BuildConfig
+import com.buberlo.astraagent.data.ApkInstallResult
 import com.buberlo.astraagent.data.AppUpdateLogic
 import com.buberlo.astraagent.data.AppUpdater
-import com.buberlo.astraagent.data.UpdateCheckResult
-import com.buberlo.astraagent.data.UpdateDownloadResult
 import com.buberlo.astraagent.data.AstraApi
-import com.buberlo.astraagent.data.DaemonSyncManager
 import com.buberlo.astraagent.data.AstraJobEvent
 import com.buberlo.astraagent.data.AstraLogEvent
 import com.buberlo.astraagent.data.AstraPreferences
 import com.buberlo.astraagent.data.AstraTaskEvent
 import com.buberlo.astraagent.data.BenchmarkResult
+import com.buberlo.astraagent.data.DaemonSyncManager
 import com.buberlo.astraagent.data.InferencePreset
 import com.buberlo.astraagent.data.JobSummary
 import com.buberlo.astraagent.data.LlamaServerStatus
@@ -30,25 +28,34 @@ import com.buberlo.astraagent.data.TermuxBridge
 import com.buberlo.astraagent.data.TermuxCommandHelper
 import com.buberlo.astraagent.data.TermuxCommandResult
 import com.buberlo.astraagent.data.TermuxPackageStatus
-import com.buberlo.astraagent.data.WorkspaceFileContent
+import com.buberlo.astraagent.data.UpdateCheckResult
+import com.buberlo.astraagent.data.UpdateDownloadResult
 import com.buberlo.astraagent.data.WorkspaceApk
+import com.buberlo.astraagent.data.WorkspaceFileContent
 import com.buberlo.astraagent.data.WorkspaceListing
 import com.buberlo.astraagent.service.AstraForegroundService
+import com.buberlo.astraagent.voice.AndroidAudioRecorder
+import com.buberlo.astraagent.voice.ParakeetTranscriber
+import com.buberlo.astraagent.voice.VoiceInputController
+import com.buberlo.astraagent.voice.VoiceInputState
+import com.buberlo.astraagent.voice.VoiceModelManager
+import java.io.File
+import java.io.IOException
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.IOException
-import java.util.UUID
 
 // --- Dashboard State ---
 
@@ -219,6 +226,23 @@ data class WorkspaceApksState(
 }
 
 class AstraViewModel(app: Application) : AndroidViewModel(app) {
+    private val transcripts = Channel<String>(Channel.BUFFERED)
+    val voiceTranscripts = transcripts.receiveAsFlow()
+    private val voiceModels = VoiceModelManager(app.filesDir)
+    private val voice = VoiceInputController(
+        viewModelScope, voiceModels, AndroidAudioRecorder(), ParakeetTranscriber(voiceModels.modelDir),
+    ) { transcripts.trySend(it) }
+    val voiceState: StateFlow<VoiceInputState> = voice.state
+
+    fun startVoiceRecording() = voice.startRecording()
+    fun stopVoiceRecording() = voice.stopRecording()
+    fun cancelVoiceRecording() = voice.cancelRecording()
+    fun downloadVoiceModel() = voice.downloadModel()
+    fun cancelVoiceModelDownload() = voice.cancelDownload()
+    fun deleteVoiceModel() = voice.deleteModel()
+    fun dismissVoiceError() = voice.dismissError()
+    fun voicePermissionDenied() = voice.permissionDenied()
+
     val prefs = AstraPreferences(app)
     val termuxBridge = TermuxBridge(app)
     private val api = AstraApi(prefs)
@@ -1362,6 +1386,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        voice.release()
+        transcripts.close()
         activeTaskStreamJob?.cancel()
         logStreamJob?.cancel()
         jobStreamJobs.values.forEach { it.cancel() }

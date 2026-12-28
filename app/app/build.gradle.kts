@@ -1,3 +1,8 @@
+import java.net.URI
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -32,8 +37,9 @@ android {
         applicationId = "com.buberlo.astraagent"
         minSdk = 29
         targetSdk = 35
-        versionCode = 115
-        versionName = "1.7.2"
+        versionCode = 116
+        versionName = "1.8.0"
+        ndk { abiFilters += listOf("arm64-v8a") }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
     }
@@ -81,7 +87,42 @@ android {
     packaging { resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" } }
 }
 
+fun File.sha256(): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    inputStream().buffered().use { input ->
+        val buffer = ByteArray(65536)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            digest.update(buffer, 0, count)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+fun ensureSherpaOnnx(target: File) {
+    val expected = "0a8a733aeec4da28f0a22375606ee1c7d8b9c7125babd707a9a0d4e3a3975087"
+    if (target.isFile && target.sha256() == expected) return
+    target.parentFile.mkdirs()
+    val temp = File.createTempFile("sherpa-", ".part", target.parentFile)
+    try {
+        val url = URI("https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/${target.name}")
+        url.toURL().openConnection().apply {
+            connectTimeout = 30_000
+            readTimeout = 120_000
+        }.getInputStream().use { input -> temp.outputStream().use { input.copyTo(it) } }
+        if (temp.sha256() != expected) throw GradleException("SHA-256 mismatch for ${target.name}")
+        Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        temp.delete()
+    }
+}
+
+val sherpaOnnxAarFile = file("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar")
+ensureSherpaOnnx(sherpaOnnxAarFile)
+
 dependencies {
+    implementation(files(sherpaOnnxAarFile))
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
     androidTestImplementation(composeBom)
