@@ -9,7 +9,7 @@ import aiohttp
 
 from .events import Broker
 from .memory import MemoryStore
-from .tools import run_tool, tool_specs
+from .tools import resolve_tools, run_tool, tool_specs
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +119,15 @@ def normalize_stored_tool_call(call, name, call_id, shown):
     fn["arguments"] = json.dumps(shown, allow_nan=False)
 
 
+class Conversation(list):
+    """Messages and the immutable tool policy for one turn, including all retries."""
+
+    def __init__(self, system, allowed, memory_enabled):
+        super().__init__([{"role": "system", "content": system}])
+        self.allowed = allowed
+        self.memory_enabled = memory_enabled
+
+
 class AgentWorker:
     def __init__(self, cfg, store, llama):
         self.cfg, self.store, self.llama = cfg, store, llama
@@ -131,13 +140,14 @@ class AgentWorker:
         self.start(task_id, turn, **options)
         return turn
 
-    def start(self, task_id, turn, max_turns=8, temperature=0.3, max_tokens=None):
+    def start(self, task_id, turn, max_turns=8, temperature=None, max_tokens=None):
         seq = self.store.last_seq(task_id)
+        bot_id = self.store.get_task(task_id)["bot_id"]
 
         def emit(kind, **fields):
             nonlocal seq
             seq += 1
-            data = dict(seq=seq, task_id=task_id, turn=turn, ts=time.time(), **fields)
+            data = dict(seq=seq, task_id=task_id, bot_id=bot_id, turn=turn, ts=time.time(), **fields)
             if kind != "token":
                 self.store.append_event(task_id, kind, data)
             self.broker.publish(task_id, seq, kind, data, remember=kind == "token")
@@ -161,14 +171,20 @@ class AgentWorker:
         await asyncio.gather(task, return_exceptions=True)
         return True
 
-    def history(self, task_id):
-        system = (
-            self.store.get_task(task_id)["system_prompt"]
-            or "You are Astra, an on-device assistant. Use tools when needed. Be concise."
-            " Use build_android_apk(project_dir) to compile and sign native Android APKs on-device."
-            " Create AndroidManifest.xml (package, targetSdkVersion 35), src/ Java files and optional res/ first."
-        )
-        messages = [{"role": "system", "content": system}]
+    def history(self, task_id, task=None, bot=None):
+        task = task or self.store.get_task(task_id)
+        bot = bot or self.store.bots.get(task["bot_id"], for_turn=True)
+        memory_enabled = self.memory is not None and not task["incognito"] and bot["memory_mode"] != "off"
+        allowed = resolve_tools(bot["tool_profile"], bot["allowed_tools"], memory_enabled)
+        system = bot["system_prompt"] or "You are Astra, an on-device assistant. Use tools when needed. Be concise."
+        if task["system_prompt"]:
+            system += "\n" + task["system_prompt"]
+        if "build_android_apk" in allowed:
+            system += (
+                "\nUse build_android_apk(project_dir) to compile and sign native Android APKs on-device."
+                " Create AndroidManifest.xml (package, targetSdkVersion 35), src/ Java files and optional res/ first."
+            )
+        messages = Conversation(system, allowed, memory_enabled)
         for row in self.store.messages(task_id):
             msg = {"role": row["role"], "content": row["content"]}
             for field in ("tool_calls", "tool_call_id", "name"):
@@ -179,11 +195,17 @@ class AgentWorker:
 
     async def run_task(self, task_id, turn, max_turns, temperature, emit, max_tokens=None):
         try:
-            messages = self.history(task_id)
-            incognito = self.store.get_task(task_id)["incognito"]
+            task = self.store.get_task(task_id)
+            bot = self.store.bots.get(task["bot_id"], for_turn=True)
+            messages = self.history(task_id, task, bot)
+            if temperature is None:
+                temperature = bot["temperature"] if bot["temperature"] is not None else 0.3
+            if max_tokens is None:
+                max_tokens = bot["max_tokens"] if bot["max_tokens"] is not None else self.cfg.default_max_tokens
+            incognito = task["incognito"]
             if incognito:
                 messages[0]["content"] += "\nIncognito mode: personal memory tools are disabled."
-            else:
+            elif messages.memory_enabled:
                 recalled = await asyncio.to_thread(self.memory.search, messages[-1]["content"])
                 if recalled["items"]:
                     facts = [[m["category"], m["content"]] for m in recalled["items"]]
@@ -218,6 +240,11 @@ class AgentWorker:
                     start = time.monotonic()
                     if arg_error:
                         result = {"error": arg_error}
+                    elif name not in messages.allowed:
+                        reason = f"Tool {name} is not allowed for this bot"
+                        if incognito and name.startswith("memory_"):
+                            reason = "Personal memory is disabled in incognito mode"
+                        result = {"error": reason}
                     else:
                         result = await run_tool(
                             name, args, self.cfg, self.llama, memory=self.memory, incognito=incognito, emit=emit
@@ -254,12 +281,14 @@ class AgentWorker:
         payload = {
             "model": "local",
             "messages": messages,
-            "tools": tool_specs(),
             "stream": True,
             "stream_options": {"include_usage": True},
             "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": self.cfg.enable_thinking},
         }
+        specs = tool_specs(messages.allowed if isinstance(messages, Conversation) else None)
+        if specs:
+            payload["tools"] = specs
         if max_tokens is None:
             max_tokens = self.cfg.default_max_tokens
         if max_tokens:

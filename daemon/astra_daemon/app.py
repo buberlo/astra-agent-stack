@@ -17,6 +17,7 @@ from aiohttp.helpers import content_disposition_header
 
 from . import __version__, remote
 from .android_sdk import android_sdk_status
+from .bots import BotError
 from .config import DaemonConfig
 from .db import TaskStore
 from .events import stream
@@ -27,7 +28,7 @@ from .logs import stream_logs
 from .models_catalog import CATALOG, CATALOG_INFO
 from .tasks import AgentWorker
 from .termux_props import allow_external_apps_enabled
-from .tools import Workspace, device_status, limit
+from .tools import PROFILES, SPECS, Workspace, device_status, limit, resolve_tools
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,14 @@ class AstraApp:
             web.get("/api/memory", self.list_memories),
             web.post("/api/memory", self.save_memory),
             web.delete("/api/memory/{id}", self.delete_memory),
+            web.get("/api/bots", self.list_bots),
+            web.post("/api/bots", self.create_bot),
+            web.get("/api/bots/tool-profiles", self.tool_profiles),
+            web.post("/api/bots/reorder", self.reorder_bots),
+            web.get("/api/bots/{id}", self.get_bot),
+            web.patch("/api/bots/{id}", self.patch_bot),
+            web.delete("/api/bots/{id}", self.delete_bot),
+            web.post("/api/bots/{id}/reset", self.reset_bot),
             web.post("/api/tasks", self.handle_tasks_create),
             web.get("/api/tasks", self.handle_tasks_list),
             web.get("/api/tasks/{task_id}", self.handle_tasks_get),
@@ -132,6 +141,8 @@ class AstraApp:
             self.remote_connections.add(transport)
         try:
             return await handler(request)
+        except BotError as exc:
+            return web.json_response({"error": exc.code, "message": str(exc)}, status=exc.status)
         except PermissionError as exc:
             return web.json_response({"error": str(exc)}, status=403)
         except FileNotFoundError as exc:
@@ -527,6 +538,33 @@ class AstraApp:
         result = await asyncio.to_thread(self.worker.memory.forget, request.match_info["id"])
         return web.json_response(result, status=200 if result["deleted"] else 404)
 
+    async def list_bots(self, request):
+        return web.json_response({"bots": self.store.bots.list(archived=request.query.get("archived") == "1")})
+
+    async def create_bot(self, request):
+        return web.json_response(self.store.bots.save(await body_json(request)), status=201)
+
+    async def tool_profiles(self, request):
+        profiles = [{"id": name, "tools": sorted(resolve_tools(name))} for name in PROFILES]
+        return web.json_response({"profiles": profiles, "tools": sorted(SPECS)})
+
+    async def reorder_bots(self, request):
+        self.store.bots.reorder((await body_json(request)).get("ids"))
+        return web.json_response({"bots": self.store.bots.list()})
+
+    async def get_bot(self, request):
+        return web.json_response(self.store.bots.get(request.match_info["id"]))
+
+    async def patch_bot(self, request):
+        return web.json_response(self.store.bots.save(await body_json(request), request.match_info["id"]))
+
+    async def delete_bot(self, request):
+        self.store.bots.delete(request.match_info["id"], request.query.get("chats", "keep"))
+        return web.json_response({"deleted": True, "id": request.match_info["id"]})
+
+    async def reset_bot(self, request):
+        return web.json_response(self.store.bots.save({}, request.match_info["id"], reset=True))
+
     async def handle_tasks_create(self, request):
         body = await body_json(request)
         prompt = required(body, "prompt")
@@ -537,9 +575,10 @@ class AstraApp:
         incognito = body.get("incognito", False)
         if not isinstance(incognito, bool):
             raise ValueError("incognito must be a boolean")
-        key = self.store.create_task(prompt, body.get("title"), body.get("system_prompt"), incognito)
+        bot_id = body.get("bot_id", "astra")
+        key = self.store.create_task(prompt, body.get("title"), body.get("system_prompt"), incognito, bot_id)
         self.worker.start(key, 1, **options)
-        return web.json_response({"task_id": key, "turn": 1, "status": "running"}, status=201)
+        return web.json_response({"task_id": key, "bot_id": bot_id, "turn": 1, "status": "running"}, status=201)
 
     def task(self, request):
         task = self.store.get_task(request.match_info["task_id"])
@@ -553,10 +592,11 @@ class AstraApp:
         if task["status"] == "running":
             raise web.HTTPConflict()
         turn = self.worker.continue_task(task["id"], required(body, "content"), **turn_options(body))
-        return web.json_response({"task_id": task["id"], "turn": turn, "status": "running"}, status=202)
+        return web.json_response({"task_id": task["id"], "bot_id": task["bot_id"], "turn": turn, "status": "running"}, status=202)
 
     async def handle_tasks_list(self, request):
-        return web.json_response({"tasks": self.store.list_tasks(limit(request.query.get("limit", 50), 500))})
+        tasks = self.store.list_tasks(limit(request.query.get("limit", 50), 500), request.query.get("bot_id"))
+        return web.json_response({"tasks": tasks})
 
     async def handle_tasks_get(self, request):
         task = self.task(request)
@@ -685,7 +725,7 @@ def turn_options(body):
     return {
         "max_tokens": limit(body["max_tokens"], 131072) if body.get("max_tokens") is not None else None,
         "max_turns": limit(body.get("max_turns", 8), 32),
-        "temperature": float(body.get("temperature", 0.3)),
+        "temperature": float(body["temperature"]) if body.get("temperature") is not None else None,
     }
 
 

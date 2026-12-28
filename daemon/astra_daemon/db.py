@@ -8,12 +8,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from .bots import BotError, BotStore, seed_bots
+
 
 class TaskStore:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
+        self.bots = BotStore(self._connect)
 
     @contextmanager
     def _connect(self):
@@ -32,6 +35,28 @@ class TaskStore:
             conn.executescript(
                 """
                 PRAGMA journal_mode=WAL;
+                CREATE TABLE IF NOT EXISTS bots (
+                  id                TEXT PRIMARY KEY,
+                  name              TEXT NOT NULL,
+                  description       TEXT NOT NULL DEFAULT '',
+                  avatar_kind       TEXT NOT NULL DEFAULT 'icon',
+                  avatar_value      TEXT NOT NULL DEFAULT 'spark',
+                  accent_color      TEXT NOT NULL DEFAULT '#38BDF8',
+                  system_prompt     TEXT NOT NULL DEFAULT '',
+                  temperature       REAL,
+                  max_tokens        INTEGER,
+                  model_id          TEXT,
+                  tool_profile      TEXT NOT NULL DEFAULT 'all',
+                  allowed_tools_json TEXT,
+                  memory_mode       TEXT NOT NULL DEFAULT 'inherit',
+                  starter_prompts_json TEXT NOT NULL DEFAULT '[]',
+                  is_builtin        INTEGER NOT NULL DEFAULT 0,
+                  sort_order        INTEGER NOT NULL DEFAULT 0,
+                  created_at        REAL NOT NULL,
+                  updated_at        REAL NOT NULL,
+                  deleted_at        REAL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS bots_name ON bots(lower(name)) WHERE deleted_at IS NULL;
                 CREATE TABLE IF NOT EXISTS tasks (
                   id TEXT PRIMARY KEY,
                   status TEXT NOT NULL,
@@ -78,6 +103,7 @@ class TaskStore:
             """)
             for table, columns in {
                 "tasks": {
+                    "bot_id": "TEXT NOT NULL DEFAULT 'astra'",
                     "incognito": "INTEGER NOT NULL DEFAULT 0",
                     "title": "TEXT",
                     "system_prompt": "TEXT",
@@ -90,6 +116,8 @@ class TaskStore:
                 for name, kind in columns.items():
                     if name not in existing:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            conn.execute("CREATE INDEX IF NOT EXISTS tasks_bot ON tasks(bot_id, updated_at DESC)")
+            seed_bots(conn)
             conn.execute("UPDATE tasks SET title=substr(prompt,1,80) WHERE title IS NULL")
             conn.execute("""INSERT INTO task_messages(task_id,turn,role,content,created_at)
                 SELECT id,1,'user',prompt,created_at FROM tasks WHERE NOT EXISTS
@@ -106,14 +134,19 @@ class TaskStore:
                 WHERE status IN ('queued','running')"""
             )
 
-    def create_task(self, prompt, title=None, system_prompt=None, incognito=False):
+    def create_task(self, prompt, title=None, system_prompt=None, incognito=False, bot_id="astra"):
         task_id = str(uuid.uuid4())
         now = time.time()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not isinstance(bot_id, str) or not conn.execute(
+                "SELECT 1 FROM bots WHERE id=? AND deleted_at IS NULL", (bot_id,)
+            ).fetchone():
+                raise BotError("unknown_bot")
             conn.execute(
-                """INSERT INTO tasks(id,status,title,prompt,system_prompt,incognito,created_at,updated_at)
-                VALUES (?,'running',?,?,?,?,?,?)""",
-                (task_id, title or prompt[:80], prompt, system_prompt, incognito, now, now),
+                """INSERT INTO tasks(id,status,title,prompt,system_prompt,incognito,created_at,updated_at,bot_id)
+                VALUES (?,'running',?,?,?,?,?,?,?)""",
+                (task_id, title or prompt[:80], prompt, system_prompt, incognito, now, now, bot_id),
             )
             self._user(conn, task_id, 1, prompt)
         return task_id
@@ -200,18 +233,21 @@ class TaskStore:
             return None
         return dict(row, incognito=bool(row["incognito"]))
 
-    def list_tasks(self, limit=50) -> list[dict[str, Any]]:
+    def list_tasks(self, limit=50, bot_id=None) -> list[dict[str, Any]]:
+        query = """SELECT id,bot_id,title,status,current_turn,created_at,updated_at,
+            substr(coalesce(result,prompt),1,160) preview FROM tasks"""
+        params = []
+        if bot_id is not None:
+            query += " WHERE bot_id=?"
+            params.append(bot_id)
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id,title,status,current_turn,created_at,updated_at,substr(coalesce(result,prompt),1,160) preview FROM tasks ORDER BY updated_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+            return [dict(r) for r in conn.execute(query + " ORDER BY updated_at DESC LIMIT ?", (*params, limit))]
 
     def events_since(self, task_id: str, after_seq: int = 0) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT seq,event_type,payload,created_at FROM task_events WHERE task_id=? AND seq>? ORDER BY seq",
+                """SELECT seq,event_type,payload,e.created_at,t.bot_id FROM task_events e
+                   JOIN tasks t ON t.id=e.task_id WHERE task_id=? AND seq>? ORDER BY seq""",
                 (task_id, after_seq),
             ).fetchall()
         out = []
@@ -220,7 +256,7 @@ class TaskStore:
                 {
                     "seq": r["seq"],
                     "type": r["event_type"],
-                    "payload": json.loads(r["payload"]),
+                    "payload": {"bot_id": r["bot_id"], **json.loads(r["payload"])},
                     "created_at": r["created_at"],
                 }
             )

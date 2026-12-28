@@ -48,7 +48,24 @@ SPECS = {
 }
 
 
-def tool_specs():
+PROFILES = ("all", "coding", "chat_only", "memory", "custom")
+CODING_TOOLS = {
+    "read_file", "write_file", "edit_file", "list_dir", "search_files", "shell_exec",
+    "command", "build_android_apk", "device_status", "http_get",
+}
+MEMORY_TOOLS = {"memory_save", "memory_search", "memory_forget", "device_status"}
+
+
+def resolve_tools(profile, custom=None, memory_enabled=True):
+    names = {
+        "all": SPECS, "coding": CODING_TOOLS, "chat_only": (),
+        "memory": MEMORY_TOOLS, "custom": custom or (),
+    }[profile]
+    return frozenset(name for name in SPECS if name in names and
+                     (memory_enabled or not name.startswith("memory_")))
+
+
+def tool_specs(allowed=None):
     types = {
         k: "integer"
         for k in ["start_line", "max_lines", "max_entries", "max_matches", "max_bytes", "timeout_s"]
@@ -79,6 +96,7 @@ def tool_specs():
             },
         }
         for name, (desc, required, optional) in SPECS.items()
+        if allowed is None or name in allowed
     ]
 
 
