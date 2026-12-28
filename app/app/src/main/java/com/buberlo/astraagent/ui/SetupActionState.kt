@@ -35,8 +35,8 @@ fun bootstrapActionState(daemonReachable: Boolean, busy: Boolean) =
     SetupActionState(
         label = when {
             busy -> "Installing…"
-            daemonReachable -> "Reinstall stack"
-            else -> "Install stack"
+            daemonReachable -> "Reinstall Background Engine"
+            else -> "Install Background Engine"
         },
         installed = daemonReachable,
         busy = busy,
@@ -57,8 +57,8 @@ fun llamaBuildActionState(
     return SetupActionState(
         label = when {
             busy -> "Building…"
-            installed -> "Rebuild llama-server"
-            else -> "Build llama-server"
+            installed -> "Rebuild Local AI Engine"
+            else -> "Build Local AI Engine"
         },
         installed = installed,
         busy = busy,
@@ -132,7 +132,7 @@ fun externalAppsBannerState(
     if (allowExternalAppsEnabled) {
         SetupBannerState(
             enabled = true,
-            title = "allow-external-apps",
+            title = "Allow Termux commands",
             subtitle = "RUN_COMMAND is enabled in ~/.termux/termux.properties.",
             buttonLabel = "Enabled",
             buttonEnabled = false,
@@ -142,12 +142,12 @@ fun externalAppsBannerState(
     } else {
         SetupBannerState(
             enabled = false,
-            title = "Enable allow-external-apps",
+            title = "Allow Termux commands",
             subtitle =
                 if (copied) {
                     "Copied. Paste the one-liner in Termux and press Enter."
                 } else {
-                    "Copies one-liner & opens Termux so 1-tap RUN_COMMAND works."
+                    "Paste the copied command in Termux and press Enter."
                 },
             buttonLabel = if (copied) "Copied" else "Enable",
             buttonEnabled = true,
@@ -159,7 +159,7 @@ fun externalAppsBannerState(
 fun fullScreenIntentBannerState(granted: Boolean) =
     SetupBannerState(
         enabled = granted,
-        title = "Full-screen intent (keep awake over lock screen)",
+        title = "Lock screen access",
         subtitle = if (granted) {
             "Astra can open the dim awake screen over the lock screen."
         } else {
@@ -186,3 +186,55 @@ fun androidSdkActionState(installed: Boolean, busy: Boolean) =
         busy = busy,
         confirmation = "Check the build tools and download Android 35 again. Your debug signing key will be kept.",
     )
+
+enum class SetupStep(val title: String, val action: String, val description: String) {
+    TERMUX("Termux", "Install Termux", "Install Termux to run local tools on this device."),
+    API("Termux:API", "Install Termux:API", "Add device and battery information to Termux."),
+    COMMANDS("Allow Termux commands", "Copy command & open Termux",
+        "Paste the copied command into Termux, press Enter, then return to Astra."),
+    BACKGROUND("Background Engine", "Set up Background Engine",
+        "Install and start the background engine in Termux. Allow command access if prompted."),
+    LOCAL("Local AI Engine", "Build Local AI Engine",
+        "Compile the local AI engine on this device. This can take several minutes."),
+    FULL_SCREEN("Lock screen access", "Allow full-screen alerts",
+        "Let Astra open the dim awake screen during tasks. You can turn off Keep screen awake in Status."),
+}
+
+data class SetupReadinessSummary(
+    val required: Map<SetupStep, Boolean>,
+    val builderInstalled: Boolean,
+    val modelInstalled: Boolean,
+    val nextStep: SetupStep?,
+) {
+    val readyCount = required.values.count { it }
+    val totalRequired = required.size
+    val allRequiredReady = readyCount == totalRequired
+}
+
+fun computeSetupReadiness(
+    termuxInstalled: Boolean,
+    apiInstalled: Boolean,
+    allowExternalApps: Boolean,
+    daemonReachable: Boolean,
+    localEngineInstalled: Boolean,
+    keepScreenAwake: Boolean,
+    fullScreenGranted: Boolean,
+    builderInstalled: Boolean = false,
+    modelInstalled: Boolean = false,
+    commandCopied: Boolean = false,
+): SetupReadinessSummary {
+    val required = linkedMapOf(
+        SetupStep.TERMUX to termuxInstalled,
+        SetupStep.API to apiInstalled,
+        SetupStep.COMMANDS to allowExternalApps,
+        SetupStep.BACKGROUND to daemonReachable,
+        SetupStep.LOCAL to localEngineInstalled,
+    )
+    if (keepScreenAwake) required[SetupStep.FULL_SCREEN] = fullScreenGranted
+    // Only the daemon can verify the property. Allow bootstrap after copying without
+    // counting an unverified command as complete.
+    val next = required.entries.firstOrNull { (step, ready) ->
+        !ready && !(step == SetupStep.COMMANDS && !daemonReachable && commandCopied)
+    }?.key
+    return SetupReadinessSummary(required, builderInstalled, modelInstalled, next)
+}

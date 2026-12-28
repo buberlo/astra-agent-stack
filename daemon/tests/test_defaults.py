@@ -41,9 +41,9 @@ async def test_device_status(cfg, monkeypatch):
     assert summary["cpu_avg_c"] is None and summary["max_c"] == 60
 
 
-@pytest.mark.parametrize("cap", [1024, 0, None])
+@pytest.mark.parametrize("cap", [2048, 0, None])
 async def test_completion_payload(cfg, cap):
-    if cap != 1024:
+    if cap != 2048:
         cfg.enable_thinking = True
         cfg.default_max_tokens = cap
     llama = MagicMock()
@@ -52,7 +52,7 @@ async def test_completion_payload(cfg, cap):
     response.content.__aiter__.return_value = [b"data: [DONE]"]
     await AgentWorker(cfg, None, llama).complete([], 0, MagicMock())
     payload = llama.session.post.call_args.kwargs["json"]
-    assert payload["chat_template_kwargs"] == {"enable_thinking": cap != 1024}
+    assert payload["chat_template_kwargs"] == {"enable_thinking": cap != 2048}
     if cap:
         assert payload["max_tokens"] == cap
     else:
@@ -76,3 +76,16 @@ def test_config_and_backend(cfg, monkeypatch):
     loaded = DaemonConfig.load()
     assert loaded.enable_thinking and loaded.default_max_tokens == 256
     assert LlamaController(loaded).backend("vulkan") == "vulkan"
+
+
+def test_default_max_tokens(tmp_path, monkeypatch):
+    monkeypatch.setenv("ASTRA_HOME", str(tmp_path))
+    monkeypatch.delenv("ASTRA_DEFAULT_MAX_TOKENS", raising=False)
+    assert DaemonConfig().default_max_tokens == 2048
+    assert DaemonConfig.load().default_max_tokens == 2048
+    path = tmp_path / "config/daemon.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"default_max_tokens": 1024}))
+    assert DaemonConfig.load().default_max_tokens == 1024
+    monkeypatch.setenv("ASTRA_DEFAULT_MAX_TOKENS", "4096")
+    assert DaemonConfig.load().default_max_tokens == 4096

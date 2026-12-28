@@ -1,7 +1,7 @@
 package com.buberlo.astraagent.ui.screens
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,27 +16,31 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,10 +49,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -77,7 +81,13 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     }
     var savedBanner by remember { mutableStateOf<String?>(null) }
 
-    DisposableEffect(Unit) {
+    LaunchedEffect(backend, modelPath, ctxSizeText, kvCache, selectedPreset, baseUrl, bearerToken) {
+        savedBanner = null
+    }
+    val dashboard by vm.dashboard.collectAsState()
+    val wide = LocalWideLayout.current
+    var showLogs by rememberSaveable { mutableStateOf(false) }
+    DisposableEffect(vm) {
         vm.startLogStream()
         onDispose { vm.stopLogStream() }
     }
@@ -94,15 +104,13 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
             }
         }
 
-    LaunchedEffect(filteredLines, logsState.autoScroll) {
-        if (logsState.autoScroll && filteredLines.isNotEmpty()) {
+    LaunchedEffect(filteredLines, logsState.autoScroll, showLogs, wide) {
+        if ((wide || showLogs) && logsState.autoScroll && filteredLines.isNotEmpty()) {
             logListState.scrollToItem(filteredLines.lastIndex)
         }
     }
 
-    AdaptivePanes(first = {
-        Text("Logs", style = MaterialTheme.typography.titleLarge)
-        // Live SSE Log Terminal Card
+    val logs: @Composable () -> Unit = {
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
@@ -114,31 +122,8 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Box(
-                            modifier =
-                                Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(if (logsState.connected) AstraPalette.Emerald else AstraPalette.Crimson),
-                        )
-                        Text(
-                            "LIVE SSE LOGS",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = FontFamily.Monospace,
-                            color = AstraPalette.Cyan,
-                        )
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "Auto-scroll",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AstraPalette.Secondary,
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Switch(
-                            checked = logsState.autoScroll,
-                            onCheckedChange = { vm.toggleLogAutoScroll() },
-                        )
+                        StatusDot(if (logsState.connected) AstraPalette.Emerald else AstraPalette.Crimson)
+                        SectionTitle("Live Logs")
                     }
                 }
 
@@ -147,9 +132,11 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 }
 
                 // Source filter chips: All / Daemon / llama-server
-                WrapRow {
+                Row(Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                     LogSource.entries.forEach { src ->
                         FilterChip(
+                            border = null,
                             selected = logsState.source == src,
                             onClick = { vm.setLogSource(src) },
                             label = { Text(src.label, fontSize = 12.sp) },
@@ -161,6 +148,10 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                                     labelColor = AstraPalette.Secondary,
                                 ),
                         )
+                    }
+                    IconToggleButton(checked = logsState.autoScroll, onCheckedChange = { vm.toggleLogAutoScroll() }) {
+                        Icon(Icons.Default.VerticalAlignBottom, "Auto-scroll",
+                            tint = if (logsState.autoScroll) AstraPalette.Cyan else AstraPalette.Secondary)
                     }
                     IconButton(
                         onClick = {
@@ -181,7 +172,6 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
 
                 OutlinedTextField(
                     value = logsState.filterText,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     onValueChange = { vm.setLogFilter(it) },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
@@ -199,15 +189,13 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 Surface(
                     color = AstraPalette.Background,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, AstraPalette.Outline),
                     modifier = Modifier.fillMaxWidth().height(if (LocalWideLayout.current) 420.dp else 280.dp),
                 ) {
                     if (filteredLines.isEmpty()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
-                                text = logsState.error ?: "Waiting for SSE log stream…",
+                                text = logsState.error ?: "Waiting for logs…",
                                 style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontFamily.Monospace,
                                 color = AstraPalette.Secondary,
                             )
                         }
@@ -240,15 +228,146 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
             }
         }
 
-    }, second = {
-        Text("Settings", style = MaterialTheme.typography.titleLarge)
+    }
+
+    fun save(restart: Boolean) {
+        val ctx = (ctxSizeText.toIntOrNull() ?: 8192).coerceIn(512, 131072)
+        ctxSizeText = ctx.toString()
+        vm.saveSettingsAndRestart(baseUrl, bearerToken, backend, modelPath, ctx, kvCache, selectedPreset, restart)
+        savedBanner = if (restart) "Settings saved. Restart requested." else "Saved without restarting."
+    }
+
+    val settings: @Composable () -> Unit = {
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionTitle("AI Engine & Performance")
+
+                // Preset chips
+                WrapRow {
+                    InferencePreset.entries.forEach { preset ->
+                        FilterChip(
+                            border = null,
+                            selected = selectedPreset == preset,
+                            onClick = {
+                                selectedPreset = preset
+                                if (preset != InferencePreset.CUSTOM) {
+                                    ctxSizeText = preset.ctxSize.toString()
+                                    kvCache = preset.kvCache
+                                }
+                            },
+                            label = { Text(preset.label, fontSize = 12.sp) },
+                            colors =
+                                FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
+                                    selectedLabelColor = AstraPalette.Cyan,
+                                    containerColor = AstraPalette.SurfaceVariant,
+                                    labelColor = AstraPalette.Secondary,
+                                ),
+                        )
+                    }
+                }
+
+                Text(
+                    when (selectedPreset) {
+                        InferencePreset.FAST -> "Shorter context for quick tasks."
+                        InferencePreset.BALANCED -> "Everyday chats and coding tasks."
+                        InferencePreset.LONG_CTX -> "More room for long conversations and files."
+                        InferencePreset.CUSTOM -> "Adjust context and cache in Advanced."
+                    },
+                    style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary,
+                )
+                Text("Hardware", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
+                WrapRow {
+                    listOf("hexagon" to "Hexagon NPU", "vulkan" to "Vulkan GPU", "cpu" to "CPU").forEach { (id, label) ->
+                        FilterChip(
+                            border = null,
+                            selected = backend == id,
+                            onClick = { backend = id },
+                            label = { Text(label, fontSize = 12.sp) },
+                            colors =
+                                FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
+                                    selectedLabelColor = AstraPalette.Cyan,
+                                    containerColor = AstraPalette.SurfaceVariant,
+                                    labelColor = AstraPalette.Secondary,
+                                ),
+                        )
+                    }
+                }
+
+                Button(onClick = { save(true) }, enabled = !dashboard.busy && dashboard.daemonReachable,
+                    modifier = Modifier.fillMaxWidth()) { Text("Apply & Restart") }
+                if (!dashboard.daemonReachable) {
+                    Text("Engine offline. Save without restarting in Advanced.", color = AstraPalette.Secondary)
+                }
+                savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
+            }
+        }
+        AstraCard {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionTitle("Updates & About")
+                DaemonSyncCard(vm)
+                AppUpdateCard(vm)
+            }
+        }
+        AstraCard {
+            CollapsibleSection("Advanced", "Context, model, connection and daemon sources") {
+                // Context Size & KV Cache Quantization
+                OutlinedTextField(
+                    value = ctxSizeText,
+                    onValueChange = { value ->
+                        ctxSizeText = value.filter { it.isDigit() }
+                        selectedPreset =
+                            InferencePreset.detect(ctxSizeText.toIntOrNull() ?: 8192, kvCache)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Context Size (tokens)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    shape = RoundedCornerShape(10.dp),
+                )
+
+                Text(
+                    "KV Cache Quantization",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AstraPalette.Secondary,
+                )
+                WrapRow {
+                    listOf("q8_0", "q4_0", "f16").forEach { kv ->
+                        FilterChip(
+                            border = null,
+                            selected = kvCache == kv,
+                            onClick = {
+                                kvCache = kv
+                                selectedPreset =
+                                    InferencePreset.detect(ctxSizeText.toIntOrNull() ?: 8192, kv)
+                            },
+                            label = { Text(kv.uppercase(), fontSize = 12.sp) },
+                            colors =
+                                FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
+                                    selectedLabelColor = AstraPalette.Cyan,
+                                    containerColor = AstraPalette.SurfaceVariant,
+                                    labelColor = AstraPalette.Secondary,
+                                ),
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = modelPath,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                    onValueChange = { modelPath = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    label = { Text("Default GGUF Model Path") },
+                    shape = RoundedCornerShape(10.dp),
+                )
+
                 SectionTitle("Daemon connection")
 
                 OutlinedTextField(
                     value = baseUrl,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     onValueChange = {
                         baseUrl = it
                         vm.prefs.baseUrl = it
@@ -306,7 +425,6 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                         Text(
                             text = res,
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
                             color =
                                 if (res.startsWith("Connected")) {
                                     AstraPalette.Emerald
@@ -316,175 +434,34 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                         )
                     }
                 }
+                OutlinedButton(onClick = { save(false) }) { Text("Save without restarting") }
+                savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
+                DaemonSyncCard(vm, manual = true)
             }
         }
+    }
 
-        // Inference Presets & Engine Settings Card
-        AstraCard {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionTitle("Inference presets")
-
-                // Preset chips
-                WrapRow {
-                    InferencePreset.entries.forEach { preset ->
-                        FilterChip(
-                            selected = selectedPreset == preset,
-                            onClick = {
-                                selectedPreset = preset
-                                if (preset != InferencePreset.CUSTOM) {
-                                    ctxSizeText = preset.ctxSize.toString()
-                                    kvCache = preset.kvCache
-                                }
-                            },
-                            label = { Text(preset.label, fontSize = 11.sp) },
-                            colors =
-                                FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
-                                    selectedLabelColor = AstraPalette.Cyan,
-                                    containerColor = AstraPalette.SurfaceVariant,
-                                    labelColor = AstraPalette.Secondary,
-                                ),
-                        )
-                    }
-                }
-
-                // Backend chips: hexagon / vulkan / cpu
-                Text("Backend", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
-                WrapRow {
-                    listOf("hexagon" to "Hexagon v79", "vulkan" to "Vulkan", "cpu" to "CPU").forEach { (id, label) ->
-                        FilterChip(
-                            selected = backend == id,
-                            onClick = { backend = id },
-                            label = { Text(label, fontSize = 12.sp) },
-                            colors =
-                                FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
-                                    selectedLabelColor = AstraPalette.Cyan,
-                                    containerColor = AstraPalette.SurfaceVariant,
-                                    labelColor = AstraPalette.Secondary,
-                                ),
-                        )
-                    }
-                }
-
-                // Context Size & KV Cache Quantization
-                OutlinedTextField(
-                    value = ctxSizeText,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    onValueChange = { value ->
-                        ctxSizeText = value.filter { it.isDigit() }
-                        selectedPreset =
-                            InferencePreset.detect(ctxSizeText.toIntOrNull() ?: 8192, kvCache)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Context Size (tokens)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    shape = RoundedCornerShape(10.dp),
-                )
-
-                Text(
-                    "KV Cache Quantization",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AstraPalette.Secondary,
-                )
-                WrapRow {
-                    listOf("q8_0", "q4_0", "f16").forEach { kv ->
-                        FilterChip(
-                            selected = kvCache == kv,
-                            onClick = {
-                                kvCache = kv
-                                selectedPreset =
-                                    InferencePreset.detect(ctxSizeText.toIntOrNull() ?: 8192, kv)
-                            },
-                            label = { Text(kv.uppercase(), fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
-                            colors =
-                                FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
-                                    selectedLabelColor = AstraPalette.Cyan,
-                                    containerColor = AstraPalette.SurfaceVariant,
-                                    labelColor = AstraPalette.Secondary,
-                                ),
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = modelPath,
-                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
-                    onValueChange = { modelPath = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Default GGUF Model Path") },
-                    shape = RoundedCornerShape(10.dp),
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            val parsedCtx = (ctxSizeText.toIntOrNull() ?: 8192).coerceIn(512, 131072)
-                            ctxSizeText = parsedCtx.toString()
-                            vm.saveSettingsAndRestart(
-                                baseUrl = baseUrl,
-                                bearerToken = bearerToken,
-                                backend = backend,
-                                modelPath = modelPath,
-                                ctxSize = parsedCtx,
-                                kvCache = kvCache,
-                                preset = selectedPreset,
-                                restart = false,
-                            )
-                            savedBanner = "Settings saved."
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, AstraPalette.Outline),
-                    ) {
-                        Text("Save")
-                    }
-                    Button(
-                        onClick = {
-                            val parsedCtx = (ctxSizeText.toIntOrNull() ?: 8192).coerceIn(512, 131072)
-                            ctxSizeText = parsedCtx.toString()
-                            vm.saveSettingsAndRestart(
-                                baseUrl = baseUrl,
-                                bearerToken = bearerToken,
-                                backend = backend,
-                                modelPath = modelPath,
-                                ctxSize = parsedCtx,
-                                kvCache = kvCache,
-                                preset = selectedPreset,
-                                restart = true,
-                            )
-                            savedBanner = "Saved & restarting llama-server…"
-                        },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = AstraPalette.Primary,
-                                contentColor = AstraPalette.OnPrimary,
-                            ),
-                    ) {
-                        Text("Save & Restart")
-                    }
-                }
-
-                savedBanner?.let { msg ->
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = AstraPalette.Emerald,
-                    )
+    if (wide) {
+        AdaptivePanes(first = settings, second = logs)
+    } else {
+        val settingsScroll = rememberScrollState()
+        val logsScroll = rememberScrollState()
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                listOf("Settings", "Logs").forEachIndexed { index, label ->
+                    SegmentedButton(
+                        selected = showLogs == (index == 1),
+                        onClick = { showLogs = index == 1 },
+                        shape = SegmentedButtonDefaults.itemShape(index, 2),
+                    ) { Text(label) }
                 }
             }
+            Column(
+                Modifier.weight(1f).verticalScroll(if (showLogs) logsScroll else settingsScroll).padding(vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                if (showLogs) logs() else settings()
+            }
         }
-
-        // In-app update from GitHub Releases
-        DaemonSyncCard(vm)
-        AppUpdateCard(vm)
-    })
+    }
 }

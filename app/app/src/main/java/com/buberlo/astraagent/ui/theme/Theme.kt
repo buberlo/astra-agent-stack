@@ -13,13 +13,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 object AstraPalette {
-    val Background = Color(0xFF090A0D)
-    val Surface = Color(0xFF111318)
-    val SurfaceVariant = Color(0xFF181B22)
-    val SurfaceElevated = Color(0xFF181B22)
-    val Outline = Color(0xFF242834)
+    val Background = Color(0xFF0A0B0E)
+    val Surface = Color(0xFF13161C)
+    val SurfaceVariant = Color(0xFF1C2029)
+    val SurfaceElevated = Color(0xFF1C2029)
+    val OutlineSubtle = Color(0xFF232834)
+    val Outline = OutlineSubtle
     val Primary = Color(0xFFF4F6FA)
-    val OnPrimary = Color(0xFF090A0D)
+    val OnPrimary = Color(0xFF0A0B0E)
     val Secondary = Color(0xFF9AA3B2)
     val Muted = Color(0xFF6B7385)
 
@@ -31,7 +32,7 @@ object AstraPalette {
 
 private val AstraDarkColorScheme =
     darkColorScheme(
-        primary = AstraPalette.Cyan,
+        primary = AstraPalette.Primary,
         onPrimary = AstraPalette.OnPrimary,
         primaryContainer = AstraPalette.SurfaceElevated,
         onPrimaryContainer = AstraPalette.Primary,
@@ -52,7 +53,7 @@ private val AstraDarkColorScheme =
         surfaceVariant = AstraPalette.SurfaceVariant,
         onSurfaceVariant = AstraPalette.Secondary,
         outline = AstraPalette.Outline,
-        outlineVariant = Color(0xFF242834),
+        outlineVariant = AstraPalette.OutlineSubtle,
         error = AstraPalette.Crimson,
         onError = AstraPalette.Primary,
     )
@@ -70,7 +71,7 @@ private val astraTypography = Typography(
     bodySmall = type(13, 19),
     labelLarge = type(14, 20, FontWeight.SemiBold),
     labelMedium = type(12, 17, FontWeight.Medium),
-    labelSmall = type(11, 16, FontWeight.Medium),
+    labelSmall = type(12, 16, FontWeight.Medium),
 )
 
 private val astraShapes = Shapes(

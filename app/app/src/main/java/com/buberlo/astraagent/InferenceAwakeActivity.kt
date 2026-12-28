@@ -8,7 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import com.buberlo.astraagent.service.InferenceAwake
+import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.ui.theme.AstraTheme
 import kotlinx.coroutines.launch
 
@@ -42,10 +43,10 @@ class InferenceAwakeActivity : ComponentActivity() {
                     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Text("Inference running", color = Color.White)
-                    Text(InferenceAwake.status.collectAsState().value.orEmpty(), color = Color.LightGray)
-                    Button(onClick = InferenceAwake::stopForCurrentRun) {
-                        Text("Stop keeping awake")
+                    Text("Inference running", color = AstraPalette.Secondary)
+                    Text(InferenceAwake.status.collectAsState().value.orEmpty(), color = AstraPalette.Secondary.copy(alpha = 0.65f))
+                    OutlinedButton(onClick = InferenceAwake::stopForCurrentRun) {
+                        Text("Return and stop keeping awake", color = AstraPalette.Secondary)
                     }
                 }
             }

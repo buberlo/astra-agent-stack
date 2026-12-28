@@ -921,6 +921,10 @@ class AstraApi(private val prefs: AstraPreferences) {
         )
     }
 
+    fun stopAll() {
+        executeJson(baseRequest("/api/daemon/stop-all").post("{}".toRequestBody(jsonType)).build())
+    }
+
     fun stopServer() {
         executeJson(
             baseRequest("/api/server/stop")

@@ -24,13 +24,12 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -44,8 +43,10 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,8 +70,10 @@ import com.buberlo.astraagent.data.openFullScreenIntentSettings
 import com.buberlo.astraagent.ui.SetupActionEmphasis
 import com.buberlo.astraagent.ui.SetupActionState
 import com.buberlo.astraagent.ui.SetupBannerState
+import com.buberlo.astraagent.ui.SetupStep
 import com.buberlo.astraagent.ui.androidSdkActionState
 import com.buberlo.astraagent.ui.bootstrapActionState
+import com.buberlo.astraagent.ui.computeSetupReadiness
 import com.buberlo.astraagent.ui.externalAppsBannerState
 import com.buberlo.astraagent.ui.fullScreenIntentBannerState
 import com.buberlo.astraagent.ui.hasLiveServer
@@ -86,6 +89,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
     val setup by vm.setup.collectAsState()
     val dash by vm.dashboard.collectAsState()
     var pendingAction by remember { mutableStateOf<TermuxAction?>(null) }
+    var commandCopied by rememberSaveable { mutableStateOf(false) }
     var externalAppsCopied by remember { mutableStateOf(false) }
     LaunchedEffect(externalAppsCopied) {
         if (externalAppsCopied) {
@@ -127,8 +131,12 @@ fun SetupModelsScreen(vm: AstraViewModel) {
 
     LaunchedEffect(Unit) {
         vm.refreshTermuxStatus()
-        vm.refreshModels()
-        vm.refreshWorkspaceApks()
+    }
+    LaunchedEffect(dash.daemonReachable) {
+        if (dash.daemonReachable) {
+            commandCopied = false
+            vm.refreshModels()
+        }
     }
 
     fun launchAction(action: TermuxAction) {
@@ -142,33 +150,116 @@ fun SetupModelsScreen(vm: AstraViewModel) {
     val download = setup.apkDownload?.takeIf { it.inProgress }
     fun running(kind: String) = setup.activeJobs.values.any { it.kind == kind && it.status == "running" }
 
+    val termux = setup.termuxStatus
+    val engine = llamaBuildActionState(dash.llama.binaryInstalled, dash.llama.hasLiveServer,
+        dash.daemonReachable, running("install-llama"))
+    val summary = computeSetupReadiness(
+        termuxInstalled = termux.termuxInstalled,
+        apiInstalled = termux.termuxApiInstalled,
+        allowExternalApps = dash.allowExternalApps,
+        daemonReachable = dash.daemonReachable,
+        localEngineInstalled = engine.installed,
+        keepScreenAwake = dash.keepScreenAwake,
+        fullScreenGranted = granted,
+        builderInstalled = dash.androidSdkInstalled,
+        modelInstalled = setup.models.any { it.installed },
+        commandCopied = commandCopied,
+    )
+    fun enableCommands() {
+        vm.copyEnableExternalAppsAndOpenTermux()
+        externalAppsCopied = true
+        commandCopied = true
+    }
+    fun perform(step: SetupStep) {
+        when (step) {
+            SetupStep.TERMUX -> vm.installTermuxApp(TermuxAppTarget.TERMUX)
+            SetupStep.API -> vm.installTermuxApp(TermuxAppTarget.TERMUX_API)
+            SetupStep.COMMANDS -> enableCommands()
+            SetupStep.BACKGROUND -> launchAction(TermuxAction.BOOTSTRAP_STACK)
+            SetupStep.LOCAL -> launchAction(TermuxAction.BUILD_LLAMA)
+            SetupStep.FULL_SCREEN -> context.openFullScreenIntentSettings()
+        }
+    }
+
     AdaptivePanes(first = {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+        val ready = summary.allRequiredReady
+        val count = "${summary.readyCount}/${summary.totalRequired} ready"
+        Surface(
+            color = if (ready) AstraPalette.Emerald.copy(alpha = 0.1f) else AstraPalette.Surface,
+            shape = MaterialTheme.shapes.large,
         ) {
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "Setup & models",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.sp,
-                )
-                Text(
-                    "All-in-one provisioning inside Astra Agent",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AstraPalette.Secondary,
-                )
-            }
-            IconButton(
-                onClick = {
-                    vm.refreshTermuxStatus()
-                    vm.refreshModels()
-                    vm.refreshStatus()
-                },
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = "Refresh", tint = AstraPalette.Secondary)
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (ready) "All set · $count" else "Setup · $count", Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleLarge,
+                        color = if (ready) AstraPalette.Emerald else AstraPalette.Primary)
+                    IconButton(onClick = {
+                        vm.refreshTermuxStatus()
+                        if (dash.daemonReachable) vm.refreshModels()
+                        vm.refreshStatus()
+                    }) { Icon(Icons.Default.Refresh, "Refresh setup") }
+                }
+                if (setup.pendingApkFile != null) {
+                    Button(onClick = { vm.resumePendingApkInstall() }) { Text("Resume APK Install") }
+                } else summary.nextStep?.let { step ->
+                    LinearProgressIndicator(progress = { summary.readyCount.toFloat() / summary.totalRequired },
+                        modifier = Modifier.fillMaxWidth(), color = AstraPalette.Cyan)
+                    SectionTitle(step.title)
+                    Text(step.description, style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
+                    Button(onClick = { perform(step) }, modifier = Modifier.fillMaxWidth(),
+                        enabled = download == null && !running("bootstrap") && !engine.busy) {
+                        Text(step.action)
+                    }
+                }
+                // Live APK download progress
+                setup.apkDownload?.let { dl ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                "${dl.target.displayName} · ${dl.message}",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AstraPalette.Primary,
+                            )
+                            Text(
+                                "${dl.percent}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = AstraPalette.Cyan,
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { (dl.percent / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                            color = AstraPalette.Cyan,
+                            trackColor = AstraPalette.SurfaceElevated,
+                        )
+                    }
+                }
+
+                Text("Android App Builder · " + when {
+                    !dash.daemonReachable -> "Unknown"
+                    summary.builderInstalled -> "Installed"
+                    else -> "Optional"
+                }, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
+                CollapsibleSection("Setup checklist") {
+                    summary.required.forEach { (step, done) ->
+                        val unknown = !dash.daemonReachable && step in listOf(SetupStep.COMMANDS, SetupStep.LOCAL)
+                        Text("${step.title} · " + when {
+                            done -> "Ready"
+                            unknown -> "Unverified"
+                            else -> "Needed"
+                        }, color = if (done) AstraPalette.Emerald else AstraPalette.Secondary)
+                    }
+                    Text("Model · " + when {
+                        !dash.daemonReachable -> "Unknown"
+                        summary.modelInstalled -> "Installed"
+                        else -> "Optional"
+                    })
+                }
             }
         }
 
@@ -177,7 +268,6 @@ fun SetupModelsScreen(vm: AstraViewModel) {
             Surface(
                 color = AstraPalette.Emerald.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, AstraPalette.Emerald.copy(alpha = 0.45f)),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
@@ -205,199 +295,109 @@ fun SetupModelsScreen(vm: AstraViewModel) {
             }
         }
 
-        // STEP 1: Termux Prerequisites Card
-        AstraCard {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionTitle("1 · Termux prerequisites")
-                Text(
-                    "APK source · GitHub Releases with F-Droid fallback",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AstraPalette.Secondary,
-                )
-                TermuxAppTarget.entries.forEach { target ->
-                    val installed = when (target) {
-                        TermuxAppTarget.TERMUX -> setup.termuxStatus.termuxInstalled
-                        TermuxAppTarget.TERMUX_API -> setup.termuxStatus.termuxApiInstalled
-                    }
-                    HorizontalDivider()
-                    SetupAction(
-                        title = target.packageName,
-                        state = termuxAppActionState(installed, download?.target == target, target.displayName),
-                        blocked = download != null,
-                    ) { vm.installTermuxApp(target) }
-                }
-
-                // Live APK download progress
-                setup.apkDownload?.let { dl ->
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                "${dl.target.displayName} · ${dl.message}",
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = AstraPalette.Primary,
-                            )
-                            Text(
-                                "${dl.percent}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = AstraPalette.Cyan,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { (dl.percent / 100f).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
-                            color = AstraPalette.Cyan,
-                            trackColor = AstraPalette.SurfaceElevated,
-                        )
-                    }
-                }
-
-                // Resume Install button if unknown-sources permission was just granted
-                if (setup.pendingApkFile != null) {
-                    Button(
-                        onClick = { vm.resumePendingApkInstall() },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = AstraPalette.Amber,
-                                contentColor = AstraPalette.OnPrimary,
-                            ),
-                    ) {
-                        Text("Resume APK Install")
-                    }
-                }
-
-                // 1-tap Enable allow-external-apps helper banner. Once the daemon reports
-                // allow-external-apps=true it becomes a muted "Enabled" confirmation.
-                val externalApps = externalAppsBannerState(dash.allowExternalApps, externalAppsCopied)
-                SetupBanner(externalApps, Icons.Default.ContentCopy) {
-                    vm.copyEnableExternalAppsAndOpenTermux()
-                    externalAppsCopied = true
-                }
-                SetupBanner(fullScreenIntentBannerState(granted)) {
-                    context.openFullScreenIntentSettings()
-                }
-            }
-        }
-
-        // STEP 2: One-Tap Stack Controls
-        AstraCard {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionTitle("2 · Stack controls")
-                SetupAction(
-                    title = if (dash.daemonReachable) "Stack · Daemon SSE" else "Stack · Termux RUN_COMMAND",
-                    state = bootstrapActionState(dash.daemonReachable, running("bootstrap")),
-                ) { launchAction(TermuxAction.BOOTSTRAP_STACK) }
-                OutlinedButton(
-                    onClick = { launchAction(TermuxAction.START_DAEMON) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
+        // Fallback clipboard banner if RUN_COMMAND failed
+        setup.fallbackBanner?.let { banner ->
+            Surface(
+                color = AstraPalette.SurfaceVariant,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, AstraPalette.Amber.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Icon(Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Start / Restart Daemon")
-                }
-                HorizontalDivider()
-                val llama = dash.llama
-                SetupAction(
-                    title = "llama-server",
-                    state = llamaBuildActionState(
-                        binaryInstalled = llama.binaryInstalled,
-                        llamaRunning = llama.hasLiveServer,
-                        daemonReachable = dash.daemonReachable,
-                        busy = running("install-llama"),
-                    ),
-                ) { launchAction(TermuxAction.BUILD_LLAMA) }
-                HorizontalDivider()
-                SetupAction(
-                    title = "Android SDK · On-device APK builder",
-                    state = androidSdkActionState(dash.androidSdkInstalled, running("install-android-sdk")),
-                    blocked = !dash.daemonReachable,
-                    onAction = vm::installAndroidSdk,
-                )
-
-                // Fallback clipboard banner if RUN_COMMAND failed
-                setup.fallbackBanner?.let { banner ->
-                    Surface(
-                        color = AstraPalette.SurfaceVariant,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, AstraPalette.Amber.copy(alpha = 0.5f)),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                    Text(
+                        banner.title,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = AstraPalette.Amber,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        banner.reason,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AstraPalette.Secondary,
+                    )
+                    WrapRow {
+                        Button(
+                            onClick = { vm.termuxBridge.openTermux() },
+                            shape = RoundedCornerShape(8.dp),
+                            colors =
+                                ButtonDefaults.buttonColors(
+                                    containerColor = AstraPalette.Amber,
+                                    contentColor = AstraPalette.OnPrimary,
+                                ),
                         ) {
-                            Text(
-                                banner.title,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = AstraPalette.Amber,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                banner.reason,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = AstraPalette.Secondary,
-                            )
-                            WrapRow {
-                                Button(
-                                    onClick = { vm.termuxBridge.openTermux() },
-                                    shape = RoundedCornerShape(8.dp),
-                                    colors =
-                                        ButtonDefaults.buttonColors(
-                                            containerColor = AstraPalette.Amber,
-                                            contentColor = AstraPalette.OnPrimary,
-                                        ),
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Open Termux", fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        vm.termuxBridge.copyToClipboard(banner.title, banner.command)
-                                    },
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.dp, AstraPalette.Outline),
-                                ) {
-                                    Text("Copy Again", fontSize = 12.sp)
-                                }
-                                OutlinedButton(
-                                    onClick = { vm.dismissFallbackBanner() },
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(1.dp, AstraPalette.Outline),
-                                ) {
-                                    Text("Dismiss", fontSize = 12.sp)
-                                }
-                            }
+                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Open Termux", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                vm.termuxBridge.copyToClipboard(banner.title, banner.command)
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, AstraPalette.Outline),
+                        ) {
+                            Text("Copy Again", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { vm.dismissFallbackBanner() },
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, AstraPalette.Outline),
+                        ) {
+                            Text("Dismiss", fontSize = 12.sp)
                         }
                     }
-                }
-
-                // Active / Recent SSE Job Progress Cards
-                val nonModelJobs = setup.activeJobs.values.filter { it.kind != "download-model" }
-                nonModelJobs.forEach { job ->
-                    JobProgressCard(job, onCancel = { vm.cancelJob(job.jobId) })
                 }
             }
         }
 
-        BuiltApksCard(vm)
+        // Active / Recent SSE Job Progress Cards
+        val nonModelJobs = setup.activeJobs.values.filter { it.kind != "download-model" }
+        nonModelJobs.forEach { job ->
+            JobProgressCard(job, onCancel = { vm.cancelJob(job.jobId) })
+        }
+
+        AstraCard {
+            CollapsibleSection("Manage & reinstall components", initiallyExpanded = false) {
+                Text("Termux apps come from GitHub Releases with F-Droid as a fallback.",
+                    color = AstraPalette.Secondary, style = MaterialTheme.typography.bodySmall)
+                TermuxAppTarget.entries.forEach { target ->
+                    val installed = if (target == TermuxAppTarget.TERMUX) termux.termuxInstalled else termux.termuxApiInstalled
+                    SetupAction(target.displayName, termuxAppActionState(installed, download?.target == target, target.displayName),
+                        blocked = download != null) { vm.installTermuxApp(target) }
+                }
+                SetupBanner(externalAppsBannerState(dash.allowExternalApps, externalAppsCopied),
+                    Icons.Default.ContentCopy, ::enableCommands)
+                SetupBanner(fullScreenIntentBannerState(granted)) { context.openFullScreenIntentSettings() }
+                SetupAction("Background Engine", bootstrapActionState(dash.daemonReachable, running("bootstrap"))) {
+                    launchAction(TermuxAction.BOOTSTRAP_STACK)
+                }
+                OutlinedButton(onClick = { launchAction(TermuxAction.START_DAEMON) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Start or restart Background Engine")
+                }
+                SetupAction("Local AI Engine", engine) { launchAction(TermuxAction.BUILD_LLAMA) }
+                SetupAction("Android App Builder (optional)",
+                    androidSdkActionState(dash.androidSdkInstalled, running("install-android-sdk")),
+                    blocked = !dash.daemonReachable, onAction = vm::installAndroidSdk)
+                CollapsibleSection("Details") {
+                    Text(TermuxAppTarget.entries.joinToString(" · ") { it.packageName })
+                    Text("RUN_COMMAND permission · " + if (termux.runCommandPermissionGranted) "Granted" else "Not granted")
+                    Text("allow-external-apps in ~/.termux/termux.properties")
+                    Text("The background daemon runs llama-server and reports job progress.")
+                }
+            }
+        }
     }, second = {
         AstraCard {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SectionTitle("3 · GGUF model manager")
+                    SectionTitle("Models")
                     if (setup.modelsLoading) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
@@ -413,25 +413,27 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                             if (dash.daemonReachable) {
                                 "No models found yet. Tap refresh to query catalog."
                             } else {
-                                "Start the Astra daemon in Step 2 to browse Q4 GGUF models, download, and manage storage."
+                                "Start the Background Engine to browse and download models."
                             },
                         style = MaterialTheme.typography.bodySmall,
                         color = AstraPalette.Secondary,
                     )
                 } else {
                     setup.models.forEach { model ->
-                        val downloadJobId = setup.downloadingModels[model.id]
-                        val downloadJob = downloadJobId?.let { setup.activeJobs[it] }
-                        ModelRowCard(
-                            model = model,
-                            downloadJob = downloadJob,
-                            lastError = setup.modelErrors[model.id],
-                            deleting = setup.deletingModelId == model.id,
-                            onDownload = { vm.downloadModel(model) },
-                            onLoad = { vm.loadModel(model) },
-                            onDelete = { vm.deleteModel(model) },
-                            onCancelDownload = { downloadJobId?.let { vm.cancelJob(it) } },
-                        )
+                        key(model.id) {
+                            val downloadJobId = setup.downloadingModels[model.id]
+                            val downloadJob = downloadJobId?.let { setup.activeJobs[it] }
+                            ModelRowCard(
+                                model = model,
+                                downloadJob = downloadJob,
+                                lastError = setup.modelErrors[model.id],
+                                deleting = setup.deletingModelId == model.id,
+                                onDownload = { vm.downloadModel(model) },
+                                onLoad = { vm.loadModel(model) },
+                                onDelete = { vm.deleteModel(model) },
+                                onCancelDownload = { downloadJobId?.let { vm.cancelJob(it) } },
+                            )
+                        }
                     }
                 }
             }
@@ -449,7 +451,7 @@ internal fun SetupAction(
     val enabled = state.enabled && !blocked
     var confirming by remember(enabled, state.requiresConfirmation) { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, fontFamily = FontFamily.Monospace)
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
         StatusPill(
             state.statusLabel,
             when {
@@ -514,7 +516,6 @@ private fun JobProgressCard(job: JobUiState, onCancel: () -> Unit) {
     Surface(
         color = AstraPalette.SurfaceVariant,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -536,7 +537,6 @@ private fun JobProgressCard(job: JobUiState, onCancel: () -> Unit) {
                     Text(
                         text = job.message,
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
                         color = AstraPalette.Secondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -600,11 +600,6 @@ private fun ModelRowCard(
     Surface(
         color = AstraPalette.SurfaceVariant,
         shape = RoundedCornerShape(12.dp),
-        border =
-            BorderStroke(
-                1.dp,
-                if (model.active) AstraPalette.Emerald.copy(alpha = 0.6f) else AstraPalette.Outline,
-            ),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -628,15 +623,36 @@ private fun ModelRowCard(
                                 }
                             },
                         style = MaterialTheme.typography.labelSmall,
-                        fontFamily = FontFamily.Monospace,
                         color = AstraPalette.Secondary,
                     )
                 }
 
-                when {
-                    model.active -> StatusPill("Active", AstraPalette.Emerald)
-                    model.installed -> StatusPill("Installed", AstraPalette.Cyan)
-                    else -> StatusPill("Catalog", AstraPalette.Secondary)
+                if (model.active) StatusPill("Active", AstraPalette.Emerald)
+                else if (downloadJob == null) {
+                    if (model.installed) {
+                        FilledTonalButton(onClick = onLoad, enabled = !deleting) { Text("Use") }
+                        var confirm by remember { mutableStateOf(false) }
+                        IconButton(onClick = { confirm = true }, enabled = !deleting) {
+                            if (deleting) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                            else Icon(Icons.Default.Delete, "Delete model", tint = AstraPalette.Secondary)
+                        }
+                        if (confirm) {
+                            AlertDialog(
+                                onDismissRequest = { confirm = false },
+                                title = { Text("Delete ${model.displayName}?") },
+                                text = { Text("This removes the model from this device.") },
+                                confirmButton = {
+                                    TextButton(onClick = {
+                                        confirm = false
+                                        onDelete()
+                                    }) { Text("Delete", color = AstraPalette.Crimson) }
+                                },
+                                dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
+                            )
+                        }
+                    } else {
+                        Button(onClick = onDownload) { Text("Download") }
+                    }
                 }
             }
 
@@ -659,7 +675,6 @@ private fun ModelRowCard(
                         Text(
                             text = downloadJob.message,
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
                             color = AstraPalette.Secondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -688,70 +703,6 @@ private fun ModelRowCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (!model.installed) {
-                    Button(
-                        onClick = onDownload,
-                        enabled = downloadJob == null,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(9.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = AstraPalette.Primary,
-                                contentColor = AstraPalette.OnPrimary,
-                            ),
-                    ) {
-                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (downloadJob != null) "Downloading…" else "Download")
-                    }
-                } else {
-                    Button(
-                        onClick = onLoad,
-                        enabled = !model.active && !deleting && downloadJob == null,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(9.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = AstraPalette.Primary,
-                                contentColor = AstraPalette.OnPrimary,
-                            ),
-                    ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(if (model.active) "Running" else "Load")
-                    }
-                    OutlinedButton(
-                        onClick = onDelete,
-                        enabled = !model.active && !deleting && downloadJob == null,
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, AstraPalette.Crimson.copy(alpha = 0.5f)),
-                    ) {
-                        if (deleting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                strokeWidth = 2.dp,
-                                color = AstraPalette.Crimson,
-                            )
-                        } else {
-                            Icon(
-                                Icons.Default.Delete,
-                                contentDescription = "Delete model",
-                                tint = if (model.active) AstraPalette.Muted else AstraPalette.Crimson,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            "Delete",
-                            color = if (model.active) AstraPalette.Muted else AstraPalette.Crimson,
-                        )
-                    }
-                }
-            }
         }
     }
 }
@@ -762,11 +713,9 @@ internal fun SetupBanner(
     actionIcon: ImageVector = Icons.AutoMirrored.Filled.OpenInNew,
     onClick: () -> Unit,
 ) {
-    val bannerAccent = if (state.warning) AstraPalette.Amber else AstraPalette.Outline
     Surface(
         color = AstraPalette.SurfaceVariant,
         shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, bannerAccent.copy(alpha = if (state.warning) 0.4f else 1f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(

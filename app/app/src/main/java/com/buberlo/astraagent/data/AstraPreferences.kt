@@ -11,7 +11,7 @@ enum class InferencePreset(
 ) {
     FAST("fast", "Fast", 4096, "q8_0"),
     BALANCED("balanced", "Balanced", 8192, "q8_0"),
-    LONG_CTX("long_ctx", "Long Ctx", 16384, "q4_0"),
+    LONG_CTX("long_ctx", "Long Context", 16384, "q4_0"),
     CUSTOM("custom", "Custom", 8192, "q8_0"),
     ;
 

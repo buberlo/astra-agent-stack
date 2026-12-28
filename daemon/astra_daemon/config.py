@@ -43,7 +43,7 @@ class DaemonConfig:
     llama_threads: int = 6
     llama_threads_batch: int = 6
     enable_thinking: bool = False
-    default_max_tokens: int | None = 1024
+    default_max_tokens: int | None = 2048
     default_ctx_size: int = 8192
     default_kv_cache_type: str = "q8_0"
     db_path: Path | None = None
@@ -62,7 +62,7 @@ class DaemonConfig:
         data: dict = {}
         if cfg_path.is_file():
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        cap = os.getenv("ASTRA_DEFAULT_MAX_TOKENS", data.get("default_max_tokens", 1024))
+        cap = os.getenv("ASTRA_DEFAULT_MAX_TOKENS", data.get("default_max_tokens", 2048))
         cfg = cls(
             host=data.get("host", "127.0.0.1"),
             port=int(data.get("port", 8765)),

@@ -1,15 +1,16 @@
 package com.buberlo.astraagent.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -18,16 +19,14 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -35,16 +34,15 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
-import com.buberlo.astraagent.BuildConfig
 import com.buberlo.astraagent.ui.screens.AgentScreen
 import com.buberlo.astraagent.ui.screens.DashboardScreen
+import com.buberlo.astraagent.ui.screens.EngineStatus
 import com.buberlo.astraagent.ui.screens.LocalWideLayout
 import com.buberlo.astraagent.ui.screens.LogsSettingsScreen
 import com.buberlo.astraagent.ui.screens.SectionTitle
 import com.buberlo.astraagent.ui.screens.SetupModelsScreen
 import com.buberlo.astraagent.ui.screens.StatusPill
-import com.buberlo.astraagent.ui.screens.WrapRow
-import com.buberlo.astraagent.ui.screens.backendDisplayLabel
+import com.buberlo.astraagent.ui.screens.engineStatus
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import kotlinx.coroutines.delay
@@ -52,11 +50,11 @@ import kotlinx.coroutines.delay
 sealed class Tab(val route: String, val label: String) {
     data object Dashboard : Tab("dashboard", "Status")
 
-    data object Agent : Tab("agent", "Agent")
+    data object Agent : Tab("agent", "Chat")
 
     data object Setup : Tab("setup", "Setup")
 
-    data object Logs : Tab("logs", "Logs")
+    data object Logs : Tab("logs", "Settings")
 }
 
 @Composable
@@ -64,8 +62,8 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
     val nav = rememberNavController()
     val tabs =
         listOf(
-            Tab.Dashboard,
             Tab.Agent,
+            Tab.Dashboard,
             Tab.Setup,
             Tab.Logs,
         )
@@ -114,8 +112,13 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
         ) { padding ->
             Row(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
                 if (wide) {
-                    NavigationRail(containerColor = AstraPalette.Surface, windowInsets = WindowInsets(0)) {
-                        Spacer(Modifier.height(16.dp))
+                    NavigationRail(
+                        modifier = Modifier.width(84.dp).verticalScroll(rememberScrollState()),
+                        containerColor = AstraPalette.Background,
+                        windowInsets = WindowInsets(0),
+                    ) {
+                        Icon(Icons.Default.AutoAwesome, "Astra", Modifier.padding(vertical = 12.dp))
+                        EngineStatusPill(vm, ::open)
                         tabs.forEach { tab ->
                             NavigationRailItem(
                                 selected = selected(tab),
@@ -130,20 +133,27 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                             )
                         }
                     }
-                    VerticalDivider()
                 }
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
                     Column(Modifier.widthIn(max = if (wide) 1160.dp else 760.dp).fillMaxSize()) {
                         // Hide the status header while the keyboard is open so the chat
                         // composer keeps enough height on short landscape screens.
                         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-                        if (!imeVisible) {
-                            StatusHeader(vm)
-                            HorizontalDivider()
+                        if (!imeVisible && !wide) {
+                            Row(
+                                Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Default.AutoAwesome, null, Modifier.size(20.dp))
+                                Spacer(Modifier.width(8.dp))
+                                SectionTitle("Astra")
+                                Spacer(Modifier.weight(1f))
+                                EngineStatusPill(vm, ::open)
+                            }
                         }
                         CompositionLocalProvider(LocalWideLayout provides wide) {
-                            NavHost(nav, startDestination = Tab.Dashboard.route, modifier = Modifier.weight(1f)) {
-                                composable(Tab.Dashboard.route) { DashboardScreen(vm) }
+                            NavHost(nav, startDestination = Tab.Agent.route, modifier = Modifier.weight(1f)) {
+                                composable(Tab.Dashboard.route) { DashboardScreen(vm) { open(Tab.Setup) } }
                                 composable(Tab.Agent.route) { AgentScreen(vm) }
                                 composable(Tab.Setup.route) { SetupModelsScreen(vm) }
                                 composable(Tab.Logs.route) { LogsSettingsScreen(vm) }
@@ -162,46 +172,19 @@ private fun TabIcon(tab: Tab) {
         Tab.Dashboard -> Icons.Default.Dashboard
         Tab.Agent -> Icons.AutoMirrored.Filled.Chat
         Tab.Setup -> Icons.Default.Build
-        Tab.Logs -> Icons.Default.Terminal
+        Tab.Logs -> Icons.Default.Settings
     }
     Icon(icon, contentDescription = null)
 }
 
 @Composable
-private fun StatusHeader(vm: AstraViewModel) {
+private fun EngineStatusPill(vm: AstraViewModel, open: (Tab) -> Unit) {
     val state by vm.dashboard.collectAsState()
-    val online = state.daemonReachable
-    val daemon = when {
-        !online -> "offline"
-        state.daemonVersion.isBlank() -> "online"
-        else -> "v${state.daemonVersion}"
+    val status = state.engineStatus
+    val label = if (status == EngineStatus.RUNNING) "Starting…" else status.label
+    Box(Modifier.heightIn(min = 48.dp).clickable {
+        open(if (state.daemonReachable) Tab.Dashboard else Tab.Setup)
+    }, contentAlignment = Alignment.Center) {
+        StatusPill(label, status.color)
     }
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        WrapRow {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.AutoAwesome, null, tint = AstraPalette.Cyan, modifier = Modifier.size(20.dp))
-                SectionTitle("Astra Agent")
-            }
-            StatusPill(if (online) "Daemon Online" else "Daemon Offline", if (online) AstraPalette.Emerald else AstraPalette.Crimson)
-            StatusPill(backendDisplayLabel(state.llama.backend), AstraPalette.Cyan)
-            LockStatus("App", state.appWakeLockHeld)
-            LockStatus("Termux", state.system.termuxWakeLockActive.takeIf { online })
-        }
-        Text(
-            "Daemon $daemon · App v${BuildConfig.VERSION_NAME} · SM8750",
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = AstraPalette.Secondary,
-        )
-    }
-}
-
-@Composable
-private fun LockStatus(name: String, held: Boolean?) {
-    val value = when (held) {
-        true -> "On"
-        false -> "Off"
-        null -> "?"
-    }
-    StatusPill("$name lock $value", if (held == true) AstraPalette.Emerald else AstraPalette.Secondary)
 }
