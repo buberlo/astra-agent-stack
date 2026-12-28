@@ -3,7 +3,7 @@ package com.buberlo.astraagent.ui
 import org.json.JSONObject
 
 enum class SettingsCategory {
-    AI_ENGINE, MEMORY_PRIVACY, REMOTE_ACCESS, POWER_24_7, UPDATES_ABOUT, LIVE_LOGS, ADVANCED
+    AI_ENGINE, SPEECH, MEMORY_PRIVACY, REMOTE_ACCESS, POWER_24_7, UPDATES_ABOUT, LIVE_LOGS, ADVANCED
 }
 
 sealed class CompanionPane {

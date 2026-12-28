@@ -2,6 +2,9 @@ package com.buberlo.astraagent.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.buberlo.astraagent.voice.KokoroSpeaker
+import com.buberlo.astraagent.voice.SpeechModel
+import com.buberlo.astraagent.voice.SpeechSettings
 
 enum class InferencePreset(
     val id: String,
@@ -31,6 +34,18 @@ enum class InferencePreset(
 
 class AstraPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("astra_prefs", Context.MODE_PRIVATE)
+
+    var speechSettings: SpeechSettings
+        get() = SpeechSettings(
+            enabled = prefs.getBoolean("read_replies", false),
+            model = SpeechModel.entries.find { it.id == prefs.getString("speech_model", null) } ?: SpeechModel.ENGLISH,
+            speaker = KokoroSpeaker.fromId(prefs.getInt("kokoro_speaker", KokoroSpeaker.HEART.sid)),
+        )
+        set(value) = prefs.edit()
+            .putBoolean("read_replies", value.enabled)
+            .putString("speech_model", value.model.id)
+            .putInt("kokoro_speaker", value.speaker.sid)
+            .apply()
 
     var selectedBotId: String
         get() = prefs.getString("selected_bot_id", "astra") ?: "astra"

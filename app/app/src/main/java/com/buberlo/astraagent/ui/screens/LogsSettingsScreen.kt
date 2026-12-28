@@ -123,6 +123,7 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
         savedBanner = null
     }
     val category by vm.activeSettingsCategory.collectAsState()
+    val speech by vm.speechSettings.collectAsState()
     val detail by vm.settingsDetailVisible.collectAsState()
     val showLogs = (wide || detail) && category == SettingsCategory.LIVE_LOGS
     BackHandler(!wide && detail) { vm.showSettingsList() }
@@ -360,6 +361,7 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
                 savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
             }
         }
+        if (category == SettingsCategory.SPEECH) SpeechSettingsPanel(vm, speech)
         if (category == SettingsCategory.MEMORY_PRIVACY) MemoryManager(vm, Modifier)
         if (category == SettingsCategory.REMOTE_ACCESS) RemoteAccessCard(vm, Modifier)
         if (category == SettingsCategory.POWER_24_7) AstraCard {
@@ -517,6 +519,7 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
 
     val titles = mapOf(
         SettingsCategory.AI_ENGINE to "AI Engine",
+        SettingsCategory.SPEECH to "Voice & Speech",
         SettingsCategory.MEMORY_PRIVACY to "Memory & Privacy",
         SettingsCategory.REMOTE_ACCESS to "Remote Access",
         SettingsCategory.POWER_24_7 to "Power & 24/7",
@@ -533,6 +536,7 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
                 titles.forEach { (section, title) ->
                     val subtitle = when (section) {
                         SettingsCategory.AI_ENGINE -> "${selectedPreset.label} · ${backendDisplayLabel(backend)}"
+                        SettingsCategory.SPEECH -> if (speech.enabled) speech.model.label else "Read replies aloud · Off"
                         SettingsCategory.MEMORY_PRIVACY -> if (incognito) "Incognito by default" else "Memory enabled by default"
                         SettingsCategory.REMOTE_ACCESS -> when {
                             remote == null -> "Unavailable"

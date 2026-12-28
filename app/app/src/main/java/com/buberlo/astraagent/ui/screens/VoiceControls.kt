@@ -42,6 +42,7 @@ private enum class ComposerMode { Draft, Recording, Transcribing }
 @Composable
 internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: String, onAttach: () -> Unit) {
     val voice by vm.voiceState.collectAsState()
+    val speech by vm.speechState.collectAsState()
     val draft = vm.getDraft()
     val mode = when (voice) {
         is VoiceInputState.Recording -> ComposerMode.Recording
@@ -81,6 +82,19 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(2.dp),
                 color = AstraPalette.Accent, trackColor = AstraPalette.Hairline)
             Spacer(Modifier.height(6.dp))
+        }
+        if (speech.speaking) {
+            OutlinedButton({ vm.stopSpeaking(mute = true) }, Modifier.align(Alignment.End).heightIn(min = 48.dp)) {
+                Icon(Icons.Default.StopCircle, contentDescription = null)
+                Spacer(Modifier.width(6.dp))
+                Text("Stop speaking")
+            }
+        }
+        speech.error?.let { message ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(message, Modifier.weight(1f), color = AstraPalette.Amber, style = MaterialTheme.typography.bodySmall)
+                TextButton({ vm.stopSpeaking() }) { Text("Dismiss") }
+            }
         }
         (voice as? VoiceInputState.Error)?.let { VoiceError(it, vm, if (state.isStreaming) null else ::activateMic) }
         Surface(color = AstraPalette.SurfaceElevated, shape = RoundedCornerShape(32.dp), modifier = Modifier.fillMaxWidth()) {
@@ -134,7 +148,7 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("100% offline speech recognition (DE, EN & 23 more languages, ~672 MB).")
-                    if (current is VoiceInputState.Downloading) DownloadProgress(current)
+                    if (current is VoiceInputState.Downloading) DownloadProgress(current.bytesDownloaded, current.totalBytes)
                 }
             },
             confirmButton = {
@@ -195,11 +209,12 @@ private fun VoiceError(error: VoiceInputState.Error, vm: AstraViewModel, retry: 
 }
 
 @Composable
-private fun DownloadProgress(state: VoiceInputState.Downloading) {
-    val mb = (state.bytesDownloaded / 1e6).roundToInt()
-    val total = (state.totalBytes / 1e6).roundToInt()
-    Text("$mb / $total MB · ${(state.progress * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
-    LinearProgressIndicator(progress = { state.progress }, modifier = Modifier.fillMaxWidth(), color = AstraPalette.Cyan)
+internal fun DownloadProgress(bytes: Long, totalBytes: Long) {
+    val mb = (bytes / 1e6).roundToInt()
+    val total = (totalBytes / 1e6).roundToInt()
+    val progress = (bytes.toFloat() / totalBytes.coerceAtLeast(1)).coerceIn(0f, 1f)
+    Text("$mb / $total MB · ${(progress * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
+    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth(), color = AstraPalette.Cyan)
 }
 
 private enum class ModelAction(val label: String, val confirmation: String) {
@@ -221,7 +236,7 @@ internal fun VoiceModelCard(vm: AstraViewModel) {
                     Button(onClick = vm::downloadVoiceModel) { Text("Download") }
                 }
                 is VoiceInputState.Downloading -> {
-                    DownloadProgress(state)
+                    DownloadProgress(state.bytesDownloaded, state.totalBytes)
                     TextButton(onClick = vm::cancelVoiceModelDownload) { Text("Cancel") }
                 }
                 is VoiceInputState.Error -> VoiceError(state, vm)

@@ -56,6 +56,12 @@ import com.buberlo.astraagent.data.WorkspaceListing
 import com.buberlo.astraagent.service.AstraForegroundService
 import com.buberlo.astraagent.voice.appendTranscript
 import com.buberlo.astraagent.voice.AndroidAudioRecorder
+import com.buberlo.astraagent.voice.AndroidSpeechSink
+import com.buberlo.astraagent.voice.SherpaSpeechSynthesizer
+import com.buberlo.astraagent.voice.SpeechController
+import com.buberlo.astraagent.voice.SpeechModel
+import com.buberlo.astraagent.voice.SpeechModelDownload
+import com.buberlo.astraagent.voice.SpeechSettings
 import com.buberlo.astraagent.voice.ParakeetTranscriber
 import com.buberlo.astraagent.voice.VoiceInputController
 import com.buberlo.astraagent.voice.VoiceInputState
@@ -288,6 +294,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startVoiceRecording() {
         if (voiceState.value != VoiceInputState.Idle || agent.value.isStreaming) return
+        stopSpeaking()
         recordingTarget = selectedBotId.value to agent.value.activeTaskId
         voice.startRecording()
     }
@@ -300,6 +307,42 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     fun voicePermissionDenied() = voice.permissionDenied()
 
     val prefs = AstraPreferences(app)
+    private val _speechSettings = MutableStateFlow(prefs.speechSettings)
+    val speechSettings = _speechSettings.asStateFlow()
+    private val speechStores = SpeechModel.entries.associateWith {
+        VoiceModelManager(app.filesDir, files = it.files, directoryName = it.directoryName)
+    }
+    private val synthesizer = SherpaSpeechSynthesizer { speechStores.getValue(it).modelDir }
+    private val speech = SpeechController(viewModelScope, synthesizer, ::AndroidSpeechSink)
+    internal val speechState = speech.state
+    internal val speechDownloads = speechStores.mapValues { (model, store) ->
+        SpeechModelDownload(viewModelScope, model, store)
+    }
+    private var replySpeech: ReplySpeechDriver? = null
+    // Keep progress across navigation. History is paged, so bound entries for tasks that disappear.
+    private val speechTurns = object : LinkedHashMap<String, ReplySpeechDriver>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ReplySpeechDriver>) = size > 50
+    }
+
+    fun stopSpeaking(mute: Boolean = false) {
+        if (mute) replySpeech?.muted = true
+        replySpeech = null
+        speech.stop()
+    }
+
+    fun updateSpeechSettings(settings: SpeechSettings) {
+        if (settings == speechSettings.value) return
+        replySpeech = null
+        if (settings.canReuseEngine(speechSettings.value.model)) speech.stop() else speech.release()
+        prefs.speechSettings = settings
+        _speechSettings.value = settings
+    }
+
+    fun deleteSpeechModel(model: SpeechModel) {
+        if (speechSettings.value.model == model) stopSpeaking()
+        speechDownloads.getValue(model).remove { synthesizer.release(model) }
+    }
+
     val termuxBridge = TermuxBridge(app)
     private val api = AstraApi(prefs)
 
@@ -742,6 +785,13 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         historyJob = viewModelScope.launch {
             try {
                 val list = withContext(Dispatchers.IO) { api.listTasks(botId = id) }.filter { it.botId == id }
+                for (task in list) {
+                    val driver = speechTurns[task.id] ?: continue
+                    if (task.currentTurn > driver.turn ||
+                        (task.currentTurn == driver.turn && TaskStreamReconnect.isTerminal(task.status))) {
+                        speechTurns.remove(task.id)
+                    }
+                }
                 list.maxByOrNull { it.updatedAt }?.let { latest -> latestBotTasks.update { it + (id to latest) } }
                 _agent.update { it.copy(tasks = list) }
                 if (openLatest) list.maxByOrNull { it.updatedAt }?.let { selectTask(it.id) }
@@ -761,6 +811,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun deleteMemory(id: String) = withContext(Dispatchers.IO) { api.deleteMemory(id) }
 
     fun startNewTask(incognito: Boolean = defaultIncognito.value) {
+        stopSpeaking()
         historyJob?.cancel()
         chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
@@ -782,6 +833,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectTask(taskId: String) {
         if (agent.value.activeTaskId == taskId && agent.value.isStreaming) return
+        stopSpeaking()
         chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
@@ -805,6 +857,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     val rebuilt = buildTimelineFromDetail(detail)
                     val maxSeq = detail.events.maxOfOrNull { it.seq } ?: 0
                     val stillRunning = detail.status == "running"
+                    if (TaskStreamReconnect.isTerminal(detail.status)) speechTurns.remove(taskId)
                     val staleRunning = !stillRunning && agent.value.tasks.any {
                         it.id == detail.id && it.status == "running"
                     }
@@ -840,6 +893,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     fun sendAgentPrompt(input: String) {
         val text = input.trim()
         if (text.isEmpty() || _agent.value.isStreaming || _agent.value.activeTaskStatus == "loading") return
+        stopSpeaking()
 
         historyJob?.cancel()
         chatRequestJob?.cancel()
@@ -910,6 +964,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         val current = agent.value
         val live = current.activity ?: return
         if (live.stopping) return
+        stopSpeaking(mute = true)
         val request = if (live.phase == "sending") pendingSend else null
         val owner = chatRequestJob
         _agent.update { it.copy(activity = live.copy(stopping = true)) }
@@ -943,6 +998,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             }
             activeTaskStreamJob?.cancel()
             chatRequestJob?.cancel()
+            speechTurns.remove(id)
             _agent.update { it.afterCancellation(id, detail) }
             trackPendingActions(agent.value)
             refreshWorkspaceApks()
@@ -951,6 +1007,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun attachTaskStream(taskId: String, afterSeq: Int, turn: Int) {
         activeTaskStreamJob?.cancel()
+        val settings = speechSettings.value
+        val previous = speechTurns[taskId]?.takeIf { it.turn == turn }
+        if (previous == null) speechTurns.remove(taskId)
+        if (settings.enabled && previous?.muted != true && speechDownloads.getValue(settings.model).state.value.installed &&
+            agent.value.activity?.stopping != true && voiceState.value !is VoiceInputState.Recording) {
+            speech.begin(settings)
+            previous?.reattach(agent.value)
+            replySpeech = previous ?: ReplySpeechDriver(agent.value, taskId, turn, speech::enqueue)
+                .also { speechTurns[taskId] = it }
+        }
         activeTaskStreamJob =
             viewModelScope.launch {
                 var cursor = afterSeq
@@ -962,7 +1028,15 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         api.streamTaskEvents(taskId = taskId, afterSeq = cursor).collect { event ->
                             // If the previous terminal cursor was unavailable, replay may span turns.
                             if (event.turn < turn) return@collect
+                            ensureActive()
+                            if (event.seq > 0 && event.seq <= agent.value.lastSeq) return@collect
                             _agent.update { applyTaskEvent(it, event) }
+                            if (event is AstraTaskEvent.Error || (event is AstraTaskEvent.Done && event.status != "completed")) {
+                                stopSpeaking()
+                            } else if (event is AstraTaskEvent.Token || event is AstraTaskEvent.ToolCall || event is AstraTaskEvent.Done) {
+                                replySpeech?.observe(agent.value)
+                            }
+                            if (event is AstraTaskEvent.Done || event is AstraTaskEvent.Error) speechTurns.remove(taskId)
                             if (event is AstraTaskEvent.DeviceAction) trackPendingActions(agent.value)
                             attempt = 0
                         }
@@ -986,6 +1060,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     ensureActive()
                     if (detail != null && TaskStreamReconnect.isTerminal(detail.status)) {
                         if (_agent.value.activeTaskId == taskId) {
+                            speechTurns.remove(taskId)
+                            if (replySpeech?.finishWith(detail) == false) stopSpeaking()
                             _agent.update {
                                 it.copy(
                                     activeTaskStatus = detail.status,
@@ -1015,6 +1091,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     _agent.update { if (it.error?.startsWith("Stream interrupted") == true) it.copy(error = null) else it }
                 }
                 if (lastError != null && isActive && _agent.value.activeTaskId == taskId) {
+                    stopSpeaking()
                     _agent.update {
                         it.copy(
                             isStreaming = false,
@@ -1031,6 +1108,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 if (isActive) {
+                    replySpeech = null
+                    speech.finish()
                     _agent.update { it.finishStreaming() }
                     trackPendingActions(agent.value)
                     refreshTasks()
@@ -1807,6 +1886,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        speech.release()
         voice.release()
         activeTaskStreamJob?.cancel()
         logStreamJob?.cancel()

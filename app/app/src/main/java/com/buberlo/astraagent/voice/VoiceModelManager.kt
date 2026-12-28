@@ -31,8 +31,9 @@ class VoiceModelManager(
         .readTimeout(60, TimeUnit.SECONDS)
         .build(),
     private val files: List<VoiceModelFile> = ParakeetV3ModelSpec.files,
+    directoryName: String = ParakeetV3ModelSpec.directoryName,
 ) : VoiceModelStore {
-    val modelDir = baseDir.resolve("voice-models/${ParakeetV3ModelSpec.directoryName}")
+    val modelDir = baseDir.resolve("voice-models/$directoryName")
 
     override fun isInstalled() = files.all {
         val file = modelDir.resolve(it.name)
