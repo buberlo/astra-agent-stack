@@ -85,6 +85,7 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
     val entry by nav.currentBackStackEntryAsState()
     fun selected(tab: Tab) = entry?.destination?.hierarchy?.any { it.route == tab.route } == true
     fun open(tab: Tab) {
+        if (tab != Tab.Logs) vm.showSettingsList()
         nav.navigate(tab.route) {
             popUpTo(nav.graph.startDestinationId) { saveState = true }
             launchSingleTop = true
@@ -98,8 +99,8 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
     val dashboard by vm.dashboard.collectAsState()
     val streaming by remember(vm) { vm.agent.map { it.isStreaming }.distinctUntilChanged() }
         .collectAsState(initial = vm.agent.value.isStreaming)
-    val checklist = rememberProtectionChecklist(dashboard.allowExternalApps)
-    val health = deriveAstraHealthState(dashboard, checklist.items.any { !it.ready }, streaming)
+    val checklist = rememberProtectionChecklist(dashboard)
+    val health = deriveAstraHealthState(dashboard, checklist.unmet.isNotEmpty(), streaming)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val wide = maxWidth >= 840.dp && maxWidth > maxHeight
         Scaffold(
@@ -168,7 +169,7 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                             NavHost(nav, startDestination = Tab.Agent.route, modifier = Modifier.weight(1f)) {
                                 composable(Tab.Dashboard.route) {
                                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                                        Box(Modifier.widthIn(max = 1080.dp)) { DashboardScreen(vm, health, checklist) { open(Tab.Setup) } }
+                                        Box(Modifier.widthIn(max = 1080.dp)) { DashboardScreen(vm, health, checklist, { open(Tab.Agent) }) { open(Tab.Setup) } }
                                     }
                                 }
                                 composable(Tab.Agent.route) { AgentScreen(vm) }
@@ -177,7 +178,7 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                                         Box(Modifier.widthIn(max = 1080.dp)) { SetupModelsScreen(vm) }
                                     }
                                 }
-                                composable(Tab.Logs.route) { LogsSettingsScreen(vm) }
+                                composable(Tab.Logs.route) { LogsSettingsScreen(vm, checklist) { open(Tab.Setup) } }
                             }
                         }
                     }

@@ -330,6 +330,10 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     val companionPane = _companionPane.asStateFlow()
     private val _activeSettingsCategory = MutableStateFlow(SettingsCategory.AI_ENGINE)
     val activeSettingsCategory = _activeSettingsCategory.asStateFlow()
+    private val _settingsDetailVisible = MutableStateFlow(false)
+    val settingsDetailVisible = _settingsDetailVisible.asStateFlow()
+    fun showSettingsList() { _settingsDetailVisible.value = false }
+
     private val settingsNavigation = Channel<Unit>(Channel.CONFLATED)
     val settingsRequests = settingsNavigation.receiveAsFlow()
     private val _botError = MutableStateFlow<String?>(null)
@@ -363,6 +367,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectSettingsCategory(category: SettingsCategory) {
         _activeSettingsCategory.value = category
+        _settingsDetailVisible.value = true
     }
 
     fun navigateToSettings(category: SettingsCategory) {
@@ -497,7 +502,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 refreshWorkspaceApks()
                 reattachRunningJobs()
                 if (status.models.isNotEmpty()) {
-                    _setup.update { it.copy(models = status.models) }
+                    // Status omits catalog metadata. Preserve it only for matching downloads.
+                    _setup.update { setup ->
+                        val catalog = setup.models.associateBy { it.id }
+                        setup.copy(models = status.models.map { model ->
+                            val entry = catalog[model.id]
+                            if (entry == null || model.url == null || entry.url != model.url) model
+                            else model.copy(displayName = entry.displayName, checksumPinned = entry.checksumPinned,
+                                sizeBytes = if (model.installed) model.sizeBytes else entry.sizeBytes)
+                        })
+                    }
                     if (prefs.defaultModelPath.isBlank()) {
                         status.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path?.let {
                             prefs.defaultModelPath = it
@@ -612,8 +626,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun engineWorking(): Boolean {
+        val state = dashboard.value
+        return state.benchmarkRunning || state.runningTasks > 0 || state.llama.isProcessing ||
+            agent.value.isStreaming || state.llama.status in setOf("loading", "starting")
+    }
+
     fun runBenchmark() {
-        if (_dashboard.value.benchmarkRunning) return
+        if (engineWorking()) return
         benchmarkJob = viewModelScope.launch {
             _dashboard.update { it.copy(benchmarkRunning = true, error = null) }
             runCatching {
@@ -1237,12 +1257,17 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         _setup.update { it.copy(fallbackBanner = null) }
     }
 
-    fun refreshModels() {
+    fun refreshModels(useAfterDownload: String? = null) {
         viewModelScope.launch {
             _setup.update { it.copy(modelsLoading = true, error = null) }
             runCatching { withContext(Dispatchers.IO) { api.listModels() } }
                 .onSuccess { list ->
                     _setup.update { it.copy(models = list, modelsLoading = false) }
+                    if (useAfterDownload != null) {
+                        val installed = list.find { it.id == useAfterDownload && it.installed && !it.path.isNullOrBlank() }
+                        if (installed != null && !engineWorking()) loadModel(installed)
+                        else _setup.update { it.copy(statusMessage = "Select Use in GGUF Models when the engine is idle.") }
+                    }
                 }.onFailure { err ->
                     _setup.update {
                         it.copy(
@@ -1254,13 +1279,14 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun downloadModel(model: ModelInfo) {
+    fun downloadModel(model: ModelInfo, useAfterDownload: Boolean = false) {
         if (_setup.value.downloadingModels.containsKey(model.id)) return
         _setup.update { it.copy(modelErrors = it.modelErrors - model.id) }
         startDaemonJob(
             kind = "download-model",
             title = "Download ${model.displayName}",
             modelId = model.id,
+            useAfterDownload = useAfterDownload,
         ) {
             api.startModelDownload(model.id, model.url)
         }
@@ -1304,6 +1330,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         kind: String,
         title: String,
         modelId: String? = null,
+        useAfterDownload: Boolean = false,
         starter: () -> String,
     ) {
         viewModelScope.launch {
@@ -1326,7 +1353,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                                 },
                         )
                     }
-                    watchJobStream(jobId, modelId)
+                    watchJobStream(jobId, modelId, useAfterDownload)
                 }.onFailure { err ->
                     _setup.update { it.copy(error = "$title failed: ${err.message}") }
                 }
@@ -1364,7 +1391,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             }
     }
 
-    private fun watchJobStream(jobId: String, modelId: String?) {
+    private fun watchJobStream(jobId: String, modelId: String?, useAfterDownload: Boolean = false) {
         jobStreamJobs[jobId]?.cancel()
         jobStreamJobs[jobId] =
             viewModelScope.launch {
@@ -1447,7 +1474,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                                 state
                             }
                         }
-                        refreshModels()
+                        val completed = _setup.value.activeJobs[jobId]?.status == "completed"
+                        refreshModels(modelId.takeIf { completed && useAfterDownload })
                     }
                     refreshStatus()
                     jobStreamJobs.remove(jobId)

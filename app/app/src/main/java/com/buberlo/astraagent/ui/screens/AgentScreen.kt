@@ -258,25 +258,30 @@ private fun Timeline(vm: AstraViewModel, state: AgentUiState, openBuild: (String
     }
 }
 
-@Composable
-private fun AgentActivityGroup(vm: AstraViewModel, group: List<TimelineItem>, running: Boolean, openBuild: (String) -> Unit) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+internal fun activitySummary(group: List<TimelineItem>, running: Boolean): String {
     val tools = group.filterIsInstance<TimelineItem.ToolCallCard>()
     val count = tools.size.coerceAtLeast(1)
     val failures = tools.count { it.ok == false }
     val writes = tools.count { it.name == "write_file" && it.ok == true }
-    val last = group.last()
+    val last = group.lastOrNull()
     val label = when {
         last is TimelineItem.StepChip -> last.message.ifBlank { last.phase }
         last is TimelineItem.ToolCallCard && last.name == "build_android_apk" && last.inProgress -> "Building Android app"
         last is TimelineItem.ToolCallCard -> toolLabel(last.name, last.ok)
         else -> "Working"
     }
-    val summary = if (running) "$label · Step $count" else buildString {
+    return if (running) "$label · Step $count" else buildString {
         append(if (count == 1) "1 step completed" else "$count steps completed")
         if (failures > 0) append(" · $failures failed")
         if (writes > 0) append(if (writes == 1) " · 1 file created" else " · $writes files created")
     }
+}
+
+@Composable
+private fun AgentActivityGroup(vm: AstraViewModel, group: List<TimelineItem>, running: Boolean, openBuild: (String) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val tools = group.filterIsInstance<TimelineItem.ToolCallCard>()
+    val summary = activitySummary(group, running)
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.heightIn(min = 48.dp).clickable { expanded = !expanded },
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

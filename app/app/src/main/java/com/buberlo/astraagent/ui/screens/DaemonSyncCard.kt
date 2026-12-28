@@ -35,7 +35,7 @@ internal fun DaemonSyncCard(vm: AstraViewModel, manual: Boolean = false) {
         version.isBlank() -> "unknown"
         else -> "v$version"
     }
-    Text("SM8750 · App v${BuildConfig.VERSION_NAME} · Engine $engine",
+    Text("SM8750 · App v${BuildConfig.VERSION_NAME} · Daemon $engine",
         style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
     if (state.inProgress) {
         LinearProgressIndicator(progress = { state.progress / 100f }, modifier = Modifier.fillMaxWidth(), color = AstraPalette.Cyan)

@@ -119,6 +119,7 @@ data class ModelInfo(
     val active: Boolean,
     val path: String?,
     val sizeBytes: Long,
+    val checksumPinned: Boolean = false,
 )
 
 data class BenchmarkResult(
@@ -495,7 +496,7 @@ object AstraJsonParser {
             system =
                 SystemStatus(
                     memTotalKb = memObj.optLong("MemTotal", 0L),
-                    memAvailableKb = memObj.optLong("MemAvailable", 0L),
+                    memAvailableKb = memObj.optLong("MemAvailable", -1L),
                     thermal = thermal,
                     battery = battery,
                     termuxWakeLockActive = termuxWakeLock,
@@ -550,22 +551,25 @@ object AstraJsonParser {
         )
     }
 
-    fun parseModelsArray(arr: JSONArray): List<ModelInfo> =
+    fun parseModelsArray(arr: JSONArray, catalog: JSONObject? = null): List<ModelInfo> =
         buildList {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 val id = obj.optString("id", "")
                 if (id.isBlank()) continue
+                val url = obj.optNullableString("url") ?: obj.optNullableString("catalog_url")
+                val entry = catalog?.optJSONObject(id)?.takeIf { url != null && it.optString("url") == url }
                 add(
                     ModelInfo(
                         id = id,
-                        displayName = obj.optString("display_name", id),
-                        url = obj.optNullableString("url") ?: obj.optNullableString("catalog_url"),
+                        displayName = entry?.optNullableString("label") ?: obj.optString("display_name", id),
+                        url = url,
+                        checksumPinned = entry?.optString("sha256")?.matches(Regex("[a-fA-F0-9]{64}")) == true,
                         quant = obj.optNullableString("quant") ?: "Unknown",
                         installed = obj.optBoolean("installed", false),
                         active = obj.optBoolean("active", false),
                         path = obj.optNullableString("path"),
-                        sizeBytes = obj.optLong("size_bytes", 0L),
+                        sizeBytes = obj.optLong("size_bytes").takeIf { it > 0 } ?: entry?.optLong("size_bytes") ?: 0L,
                     ),
                 )
             }
@@ -885,6 +889,19 @@ object AstraJsonParser {
 
 // --- OkHttp API + Real-Time SSE Client ---
 
+internal class HttpError(val code: Int, message: String) : IllegalStateException("HTTP $code: $message")
+
+private fun <T> withLegacyFallback(fallback: () -> T, request: () -> T): T =
+    try {
+        request()
+    } catch (error: HttpError) {
+        if (error.code != 404 && error.code != 501) throw error
+        fallback()
+    }
+
+internal fun botsWithLegacyFallback(request: () -> List<Bot>) =
+    withLegacyFallback({ listOf(defaultBotAstra()) }, request)
+
 class AstraApi(private val prefs: AstraPreferences) {
     private val httpClient =
         OkHttpClient.Builder()
@@ -1053,7 +1070,7 @@ class AstraApi(private val prefs: AstraPreferences) {
     fun listModels(): List<ModelInfo> {
         val json = executeJson(baseRequest("/api/models").get().build())
         val arr = json.optJSONArray("models") ?: JSONArray()
-        return AstraJsonParser.parseModelsArray(arr)
+        return AstraJsonParser.parseModelsArray(arr, json.optJSONObject("catalog_info"))
     }
 
     fun deleteModel(modelId: String) {
@@ -1127,17 +1144,7 @@ class AstraApi(private val prefs: AstraPreferences) {
         return AstraJsonParser.parseJobSummaryList(json.optJSONArray("jobs") ?: JSONArray())
     }
 
-    private class HttpError(val code: Int, message: String) : IllegalStateException("HTTP $code: $message")
-
-    private fun <T> withLegacyFallback(fallback: () -> T, request: () -> T): T =
-        try {
-            request()
-        } catch (error: HttpError) {
-            if (error.code != 404 && error.code != 501) throw error
-            fallback()
-        }
-
-    fun listBots(): List<Bot> = withLegacyFallback({ listOf(defaultBotAstra()) }) {
+    fun listBots(): List<Bot> = botsWithLegacyFallback {
         val bots = executeJson(baseRequest("/api/bots").build()).getJSONArray("bots")
         List(bots.length()) { bots.getJSONObject(it).parseBot() }
     }

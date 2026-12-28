@@ -44,6 +44,7 @@ class AstraForegroundService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private val watchdog = WatchdogPolicy()
     private var awaitingRecovery = false
+    private var recoveryTimeout: kotlinx.coroutines.Job? = null
     private var bootCheckStarted = false
     private lateinit var prefs: AstraPreferences
     private lateinit var stopObserving: () -> Unit
@@ -152,6 +153,7 @@ class AstraForegroundService : Service() {
         if (awaitingRecovery) {
             _watchdogLastRecoveryMs.value = System.currentTimeMillis()
             awaitingRecovery = false
+            _recovering.value = false
         }
     }
 
@@ -171,6 +173,12 @@ class AstraForegroundService : Service() {
         if (launched && !boot) {
             _watchdogRestartCount.value++
             awaitingRecovery = true
+            recoveryTimeout?.cancel()
+            _recovering.value = true
+            recoveryTimeout = scope.launch {
+                delay(WatchdogPolicy.CHECK_INTERVAL_MS)
+                _recovering.value = false
+            }
         }
     }
 
@@ -307,6 +315,7 @@ class AstraForegroundService : Service() {
 
     private fun stopSupervision() {
         scope.cancel()
+        _recovering.value = false
         getSystemService(NotificationManager::class.java).cancel(AWAKE_NOTIFICATION_ID)
         InferenceAwake.update(null)
         runCatching {
@@ -387,6 +396,8 @@ class AstraForegroundService : Service() {
         private val _wifiLockHeld = MutableStateFlow(false)
         val wifiLockHeld: StateFlow<Boolean> = _wifiLockHeld.asStateFlow()
 
+        private val _recovering = MutableStateFlow(false)
+        val recovering = _recovering.asStateFlow()
         private val _watchdogRestartCount = MutableStateFlow(0)
         val watchdogRestartCount: StateFlow<Int> = _watchdogRestartCount.asStateFlow()
 

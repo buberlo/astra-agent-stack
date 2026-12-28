@@ -206,7 +206,7 @@ internal fun VoiceModelCard(vm: AstraViewModel) {
     val voice by vm.voiceState.collectAsState()
     AstraCard {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            SectionTitle("Voice Recognition (Parakeet v3)")
+            SectionTitle("Parakeet TDT v3 Voice")
             Text("Optional · ~672 MB · DE, EN & 23 more languages offline",
                 style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
             when (val state = voice) {
