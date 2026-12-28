@@ -14,7 +14,7 @@ import aiohttp
 from yarl import URL
 
 from .config import DaemonConfig
-from .system import battery_status, read_meminfo, read_thermal, summarize_zones
+from .system import battery_status, read_cpu, read_meminfo, read_thermal, summarize_zones
 
 # Commands with no implicit config files, subprocess hooks or arbitrary code execution.
 COMMANDS = {
@@ -44,7 +44,7 @@ SPECS = {
     "list_dir": ("List workspace entries", "", "path recursive max_entries"),
     "search_files": ("Find matching lines in workspace files", "query", "path glob regex max_matches"),
     "http_get": ("Fetch public HTTP(S) text", "url", "max_bytes"),
-    "device_status": ("Read memory, thermal, battery and inference status", "", "verbose"),
+    "device_status": ("Read CPU caps, memory, thermal, battery and inference status", "", "verbose"),
 }
 
 
@@ -351,8 +351,9 @@ async def http_get(args, allow_private=False):
 async def device_status(cfg, llama, verbose: bool = False):
     if not isinstance(verbose, bool):
         raise ValueError("verbose must be a boolean")
-    mem, thermal, battery = await asyncio.gather(
-        asyncio.to_thread(read_meminfo), asyncio.to_thread(read_thermal), battery_status()
+    mem, thermal, battery, frequencies = await asyncio.gather(
+        asyncio.to_thread(read_meminfo), asyncio.to_thread(read_thermal), battery_status(),
+        asyncio.to_thread(read_cpu),
     )
     server = await llama.status() if llama else {}
     if not verbose:
@@ -365,6 +366,7 @@ async def device_status(cfg, llama, verbose: bool = False):
         except (AttributeError, OSError):
             load = None
         return {
+            "cpu": {key: frequencies[key] for key in ("cap_ratio", "throttled")},
             "cpu_max_c": round(max(cpu), 1) if cpu else None,
             "cpu_avg_c": round(sum(cpu) / len(cpu), 1) if cpu else None,
             "cpu_max_zone": summary["cpu_max_zone"],
@@ -385,6 +387,7 @@ async def device_status(cfg, llama, verbose: bool = False):
             "llama_status": server.get("status"),
         }
     return {
+        "cpu": frequencies,
         "meminfo": mem,
         "meminfo_kb": mem,
         "thermal": thermal,

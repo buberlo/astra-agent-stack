@@ -86,6 +86,7 @@ data class SystemStatus(
     val thermal: ThermalStatus = ThermalStatus(),
     val battery: BatteryStatus = BatteryStatus(),
     val termuxWakeLockActive: Boolean = false,
+    val throttledCpuRatio: Double? = null,
 ) {
     val memTotalMb: Long get() = memTotalKb / 1024L
     val memAvailableMb: Long get() = memAvailableKb / 1024L
@@ -405,6 +406,10 @@ object AstraJsonParser {
                     thermal = thermal,
                     battery = battery,
                     termuxWakeLockActive = termuxWakeLock,
+                    throttledCpuRatio =
+                        sysObj.optJSONObject("cpu")
+                            ?.takeIf { it.optBoolean("throttled", false) }
+                            ?.optNullableDouble("cap_ratio"),
                 ),
             models = models,
             benchmarkRunning = json.optBoolean("benchmark_running", false),
