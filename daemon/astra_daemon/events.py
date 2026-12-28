@@ -57,8 +57,11 @@ async def stream(request, broker, key, store, job=False):
             raise web.HTTPNotFound()
         frames = list(broker.recent.get(key, ()))
         if job:
-            if not frames and row["status"] != "running":
-                frames.append((1, "done", {"status": row["status"], "exit_code": row["exit_code"]}))
+            if row["status"] != "running" and not any(kind == "done" and seq > after for seq, kind, _ in frames):
+                # Finished job without a remembered done frame (daemon restart, or the row was
+                # updated just before the frame went out): number it past the client's cursor.
+                last = max([after, *(f[0] for f in frames)])
+                frames.append((last + 1, "done", {"status": row["status"], "exit_code": row["exit_code"]}))
         else:
             frames.extend((e["seq"], e["type"], e["payload"]) for e in store.events_since(key, after))
         try:

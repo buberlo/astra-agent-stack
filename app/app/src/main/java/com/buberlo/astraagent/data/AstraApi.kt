@@ -266,17 +266,22 @@ sealed interface AstraTaskEvent {
 }
 
 sealed interface AstraJobEvent {
+    /** SSE frame id; 0 when the daemon did not send one. */
+    val seq: Int
+
     data class Progress(
         val phase: String,
         val percent: Float,
         val message: String,
+        override val seq: Int = 0,
     ) : AstraJobEvent
 
-    data class Log(val line: String) : AstraJobEvent
+    data class Log(val line: String, override val seq: Int = 0) : AstraJobEvent
 
     data class Done(
         val status: String,
         val exitCode: Int,
+        override val seq: Int = 0,
     ) : AstraJobEvent
 }
 
@@ -674,18 +679,21 @@ object AstraJsonParser {
     fun parseJobEventFrame(frame: SseFrame): AstraJobEvent? {
         if (frame.data.isBlank()) return null
         val payload = runCatching { JSONObject(frame.data) }.getOrNull() ?: return null
+        val seq = frame.id?.toIntOrNull() ?: 0
         return when (frame.event) {
             "progress" ->
                 AstraJobEvent.Progress(
                     phase = payload.optString("phase", ""),
                     percent = payload.optDouble("percent", 0.0).toFloat().coerceIn(0f, 100f),
                     message = payload.optString("message", ""),
+                    seq = seq,
                 )
-            "log" -> AstraJobEvent.Log(line = payload.optString("line", ""))
+            "log" -> AstraJobEvent.Log(line = payload.optString("line", ""), seq = seq)
             "done" ->
                 AstraJobEvent.Done(
                     status = payload.optString("status", "failed"),
                     exitCode = payload.optInt("exit_code", -1),
+                    seq = seq,
                 )
             else -> null
         }
@@ -748,7 +756,9 @@ class AstraApi(private val prefs: AstraPreferences) {
 
     private val sseClient =
         httpClient.newBuilder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
+            // The daemon sends a keepalive every 15 s; a silent half-open socket must fail
+            // so the stream can reconnect instead of blocking forever.
+            .readTimeout(45, TimeUnit.SECONDS)
             .build()
 
     private val jsonType = "application/json; charset=utf-8".toMediaType()
@@ -1028,9 +1038,13 @@ class AstraApi(private val prefs: AstraPreferences) {
             }
         }
 
-    fun streamJobEvents(jobId: String): Flow<AstraJobEvent> =
+    fun streamJobEvents(jobId: String, afterSeq: Int = 0): Flow<AstraJobEvent> =
         flow {
-            streamSseFrames(path = "/api/jobs/$jobId/stream").collect { frame ->
+            streamSseFrames(
+                path = "/api/jobs/$jobId/stream",
+                query = if (afterSeq > 0) mapOf("after" to afterSeq.toString()) else emptyMap(),
+                lastEventId = if (afterSeq > 0) afterSeq.toString() else null,
+            ).collect { frame ->
                 AstraJsonParser.parseJobEventFrame(frame)?.let { emit(it) }
             }
         }

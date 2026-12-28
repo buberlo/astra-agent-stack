@@ -45,6 +45,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 // --- Dashboard State ---
@@ -906,48 +907,61 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         jobStreamJobs[jobId] =
             viewModelScope.launch {
                 try {
-                    api.streamJobEvents(jobId).collect { ev ->
+                    var cursor = 0
+                    var failures = 0
+                    var networkError = false
+                    var lastError: String? = null
+                    // Long installs/downloads outlive single SSE connections (lock screen, Wi-Fi
+                    // handover, daemon dropping slow subscribers): resume from the last seq.
+                    while (isActive) {
+                        try {
+                            api.streamJobEvents(jobId, afterSeq = cursor).collect { ev ->
+                                if (ev.seq > 0) {
+                                    if (ev.seq <= cursor) return@collect
+                                    cursor = ev.seq
+                                }
+                                failures = 0
+                                _setup.update { state -> applyJobEvent(state, jobId, ev) }
+                            }
+                            lastError = "Job stream ended before done"
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: IOException) {
+                            // Network/socket trouble: the job may well still be running.
+                            lastError = e.message ?: "Stream error"
+                            networkError = true
+                        } catch (e: Exception) {
+                            lastError = e.message ?: "Stream error"
+                            networkError = false
+                        }
+                        val current = _setup.value.activeJobs[jobId] ?: break
+                        if (current.status != "running") {
+                            lastError = null
+                            break
+                        }
+                        failures += 1
+                        // Keep retrying through network outages; give up only on repeated
+                        // daemon-side answers (HTTP errors, streams closing without done).
+                        if (!networkError && failures > TaskStreamReconnect.MAX_ATTEMPTS) break
+                        _setup.update { state ->
+                            val job = state.activeJobs[jobId] ?: return@update state
+                            state.copy(
+                                activeJobs =
+                                    state.activeJobs +
+                                        (jobId to job.copy(message = "Reconnecting to job stream (attempt " + failures + ")…")),
+                            )
+                        }
+                        delay(TaskStreamReconnect.backoffMs(failures))
+                    }
+                    if (lastError != null) {
                         _setup.update { state ->
                             val current = state.activeJobs[jobId] ?: return@update state
-                            val updated =
-                                when (ev) {
-                                    is AstraJobEvent.Progress ->
-                                        current.copy(
-                                            phase = ev.phase,
-                                            percent = ev.percent,
-                                            message = ev.message,
-                                        )
-                                    is AstraJobEvent.Log ->
-                                        current.copy(
-                                            logTail = (current.logTail + ev.line).takeLast(80),
-                                        )
-                                    is AstraJobEvent.Done ->
-                                        current.copy(
-                                            status = ev.status,
-                                            exitCode = ev.exitCode,
-                                            percent = if (ev.status == "completed") 100f else current.percent,
-                                            message =
-                                                if (ev.status == "completed") {
-                                                    "Completed"
-                                                } else {
-                                                    "Failed (exit ${ev.exitCode})"
-                                                },
-                                        )
-                                }
-                            state.copy(activeJobs = state.activeJobs + (jobId to updated))
+                            state.copy(
+                                activeJobs =
+                                    state.activeJobs +
+                                        (jobId to current.copy(status = "failed", message = lastError ?: "Stream error")),
+                            )
                         }
-                    }
-                    check(_setup.value.activeJobs[jobId]?.status != "running") { "Job stream ended before done" }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    _setup.update { state ->
-                        val current = state.activeJobs[jobId] ?: return@update state
-                        state.copy(
-                            activeJobs =
-                                state.activeJobs +
-                                    (jobId to current.copy(status = "failed", message = e.message ?: "Stream error")),
-                        )
                     }
                 } finally {
                     if (modelId != null) {
@@ -1318,6 +1332,25 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
         )
     }
     return items
+}
+
+internal fun applyJobEvent(state: SetupUiState, jobId: String, ev: AstraJobEvent): SetupUiState {
+    val current = state.activeJobs[jobId] ?: return state
+    val updated =
+        when (ev) {
+            is AstraJobEvent.Progress ->
+                current.copy(phase = ev.phase, percent = ev.percent, message = ev.message)
+            is AstraJobEvent.Log ->
+                current.copy(logTail = (current.logTail + ev.line).takeLast(80))
+            is AstraJobEvent.Done ->
+                current.copy(
+                    status = ev.status,
+                    exitCode = ev.exitCode,
+                    percent = if (ev.status == "completed") 100f else current.percent,
+                    message = if (ev.status == "completed") "Completed" else "Failed (exit " + ev.exitCode + ")",
+                )
+        }
+    return state.copy(activeJobs = state.activeJobs + (jobId to updated))
 }
 
 /** Reconnect policy for task SSE streams that drop while the daemon keeps working. */
