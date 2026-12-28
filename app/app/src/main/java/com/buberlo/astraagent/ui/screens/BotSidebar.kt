@@ -17,16 +17,35 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.buberlo.astraagent.data.*
+import com.buberlo.astraagent.ui.ChatIndicator
 import com.buberlo.astraagent.ui.CompanionPane
+import com.buberlo.astraagent.ui.SidebarPage
+import com.buberlo.astraagent.ui.botIndicator
+import com.buberlo.astraagent.ui.chatIndicator
+import com.buberlo.astraagent.ui.chatListTitle
+import com.buberlo.astraagent.ui.description
+import com.buberlo.astraagent.ui.relativeChatTime
+import com.buberlo.astraagent.ui.spokenChatTime
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.ui.theme.BotAccentPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
-import java.text.DateFormat
-import java.util.Date
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 internal val avatarIcons = mapOf(
     "spark" to Icons.Default.AutoAwesome, "android" to Icons.Default.Android,
@@ -46,74 +65,189 @@ internal fun BotAvatarView(bot: Bot) {
 }
 
 @Composable
-internal fun BotSidebar(vm: AstraViewModel, onCollapse: () -> Unit, onChosen: () -> Unit) {
+internal fun BotLabel(bot: Bot, modifier: Modifier) {
+    Column(modifier) {
+        Text(bot.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (bot.isArchived) {
+            Text("Archived", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
+        }
+    }
+}
+
+@Composable
+internal fun BotErrorMessage(vm: AstraViewModel) {
+    val error by vm.botError.collectAsState()
+    error?.let {
+        Text(it, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = AstraPalette.Amber,
+            style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+internal fun BotSidebar(
+    vm: AstraViewModel,
+    page: SidebarPage,
+    onPageChange: (SidebarPage) -> Unit,
+    inSheet: Boolean,
+    onCollapse: () -> Unit,
+) {
     val bots by vm.bots.collectAsState()
     val id by vm.selectedBotId.collectAsState()
-    val tasks by vm.tasksForSelectedBot.collectAsState()
-    val state by vm.agent.collectAsState()
-    val error by vm.botError.collectAsState()
-    val statuses by vm.botStatuses.collectAsState()
-    val chats = remember(tasks, id) {
-        tasks.filter { it.botId == id }.sortedWith(compareByDescending<TaskSummary> { it.status == "running" }.thenByDescending { it.updatedAt })
+    val active = bots.find { it.id == id } ?: defaultBotAstra()
+    val switching = page == SidebarPage.Bots
+    val onChosen = {
+        if (inSheet) onCollapse() else onPageChange(SidebarPage.Chats)
     }
+
     Column(Modifier.fillMaxSize().background(AstraPalette.Background)) {
-        Row(Modifier.height(56.dp).padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Bots", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-            IconButton(onClick = onCollapse) { Icon(Icons.AutoMirrored.Filled.MenuOpen, "Collapse bots") }
+        Row(Modifier.height(56.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.weight(1f).fillMaxHeight().clickable(
+                    role = Role.Button,
+                    onClickLabel = if (switching) "Show chats" else "Switch bot",
+                    onClick = {
+                        if (!switching) vm.refreshBots()
+                        onPageChange(if (switching) SidebarPage.Chats else SidebarPage.Bots)
+                    },
+                ).padding(start = 12.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                BotAvatarView(active)
+                BotLabel(active, Modifier.weight(1f))
+                Icon(if (switching) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null,
+                    Modifier.size(18.dp), tint = AstraPalette.Secondary)
+            }
+            IconButton(onClick = onCollapse) {
+                if (inSheet) Icon(Icons.Default.Close, "Close sidebar")
+                else Icon(Icons.AutoMirrored.Filled.MenuOpen, "Collapse sidebar")
+            }
         }
-        LazyColumn {
-            if (error != null) item { Text(error.orEmpty(), Modifier.padding(12.dp), color = AstraPalette.Amber) }
-            items(bots, key = { "bot_${it.id}" }) { bot ->
-                val selected = bot.id == id
+        BotErrorMessage(vm)
+        if (switching) {
+            BotSwitcher(vm, bots, id, onChosen)
+        } else {
+            if (!active.isArchived) FilledTonalButton(
+                onClick = { vm.startNewTask(); onChosen() },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                Icon(Icons.Default.Add, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("New chat")
+            }
+            Text("Chats", Modifier.padding(start = 16.dp, top = 12.dp, bottom = 4.dp).semantics { heading() },
+                style = MaterialTheme.typography.labelMedium, color = AstraPalette.Secondary)
+            key(id) { ChatList(vm, id, onChosen) }
+        }
+    }
+}
+
+@Composable
+private fun BotSwitcher(vm: AstraViewModel, bots: List<Bot>, id: String, onChosen: () -> Unit) {
+    val streaming by remember(vm) { vm.agent.map { it.isStreaming }.distinctUntilChanged() }
+        .collectAsState(initial = vm.agent.value.isStreaming)
+    val statuses by vm.botStatuses.collectAsState()
+    LazyColumn {
+        items(bots, key = { it.id }) { bot ->
+            val active = bot.id == id
+            val indicator = botIndicator(statuses[bot.id].orEmpty(), bot.runningCount > 0 || (active && streaming))
+            Row(
+                Modifier.fillMaxWidth().background(if (active) AstraPalette.SurfaceElevated else AstraPalette.Background),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Row(
-                    Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                        .background(if (selected) AstraPalette.SurfaceHighlight else AstraPalette.Background)
-                        .drawBehind { if (selected) drawRect(AstraPalette.Accent, size = Size(2.dp.toPx(), size.height)) }
-                        .clickable { vm.selectBot(bot.id); onChosen() }.padding(start = 12.dp),
+                    Modifier.weight(1f).heightIn(min = 48.dp)
+                        .clickable { vm.selectBot(bot.id); onChosen() }
+                        .semantics {
+                            selected = active
+                            indicator.description(active)?.let { stateDescription = it }
+                        }.padding(start = 12.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     BotAvatarView(bot)
-                    Text(bot.name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    when {
-                        bot.runningCount > 0 || (selected && state.isStreaming) || statuses[bot.id] == "running" -> {
-                            val alpha by rememberInfiniteTransition(label = "Bot").animateFloat(
-                                .35f, 1f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "Running",
-                            )
-                            StatusDot(AstraPalette.Accent.copy(alpha = alpha))
-                        }
-                        statuses[bot.id] == "waiting" -> StatusDot(AstraPalette.Amber)
-                        statuses[bot.id] == "failed" -> StatusDot(AstraPalette.Crimson)
-                    }
-                    BotMenu(vm, bot, onChosen)
+                    BotLabel(bot, Modifier.weight(1f))
+                    IndicatorDot(indicator)
+                    if (active) Icon(Icons.Default.Check, null, Modifier.size(18.dp), tint = AstraPalette.Accent)
                 }
+                BotMenu(vm, bot, onChosen)
             }
-            item {
-                TextButton(onClick = { onChosen(); vm.openCompanionPane(CompanionPane.BotEditor()) }) {
-                    Icon(Icons.Default.Add, null)
-                    Text("New Bot")
-                }
-                HorizontalDivider(color = AstraPalette.Hairline)
-                Text("Chats · ${bots.find { it.id == id }?.name ?: id}", Modifier.padding(16.dp), style = MaterialTheme.typography.titleSmall)
-                TextButton(onClick = { vm.startNewTask(); onChosen() }) {
-                    Icon(Icons.Default.Add, null)
-                    Text("New chat")
-                }
-            }
-            val date = DateFormat.getDateInstance(DateFormat.MEDIUM)
-            chats.groupBy { if (it.status == "running") "Running" else date.format(Date((it.updatedAt * 1000).toLong())) }
-                .forEach { (day, rows) ->
-                    item { Text(day, Modifier.padding(12.dp), style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary) }
-                    items(rows, key = { "chat_${it.id}" }) { task ->
-                        Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .background(if (state.activeTaskId == task.id) AstraPalette.SurfaceElevated else AstraPalette.Background)
-                            .clickable { vm.selectTask(task.id); onChosen() }.padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            if (task.status == "running") StatusDot(AstraPalette.Accent)
-                            Text(task.title.ifBlank { task.preview }, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                }
         }
+        item {
+            HorizontalDivider(color = AstraPalette.Hairline)
+            TextButton(onClick = { onChosen(); vm.openCompanionPane(CompanionPane.BotEditor()) },
+                modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Add, null)
+                Text("New Bot")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatList(vm: AstraViewModel, botId: String, onChosen: () -> Unit) {
+    val tasks by vm.tasksForSelectedBot.collectAsState()
+    val activeTaskId by remember(vm) { vm.agent.map { it.activeTaskId }.distinctUntilChanged() }
+        .collectAsState(initial = vm.agent.value.activeTaskId)
+    val chats = remember(tasks, botId) {
+        tasks.filter { it.botId == botId }.sortedByDescending { it.updatedAt }
+    }
+    if (chats.isEmpty()) {
+        Text("No chats yet", Modifier.padding(16.dp), color = AstraPalette.Secondary,
+            style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val now by produceState(System.currentTimeMillis(), lifecycle) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                value = System.currentTimeMillis()
+                delay(60_000)
+            }
+        }
+    }
+    LazyColumn {
+        items(chats, key = { it.id }) { task ->
+            ChatRow(task, task.id == activeTaskId, now) { vm.selectTask(task.id); onChosen() }
+        }
+    }
+}
+
+@Composable
+private fun ChatRow(task: TaskSummary, active: Boolean, now: Long, onClick: () -> Unit) {
+    val indicator = chatIndicator(task.status)
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .background(if (active) AstraPalette.SurfaceElevated else AstraPalette.Background)
+            .clickable(onClick = onClick)
+            .semantics {
+                selected = active
+                indicator.description(active)?.let { stateDescription = it }
+            }.padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Box(Modifier.size(8.dp), contentAlignment = Alignment.Center) {
+            IndicatorDot(indicator)
+        }
+        Text(remember(task.title, task.preview) { chatListTitle(task.title, task.preview) },
+            Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+        val time = relativeChatTime(task.updatedAt, now)
+        if (time.isNotEmpty()) Text(time, Modifier.clearAndSetSemantics { text = AnnotatedString(spokenChatTime(time)) },
+            style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary, maxLines = 1)
+    }
+}
+
+@Composable
+private fun IndicatorDot(indicator: ChatIndicator) {
+    when (indicator) {
+        ChatIndicator.Running -> {
+            val alpha by rememberInfiniteTransition(label = "Chat").animateFloat(
+                .4f, 1f, infiniteRepeatable(tween(850), RepeatMode.Reverse), label = "Running",
+            )
+            Box(Modifier.size(8.dp).drawBehind { drawCircle(AstraPalette.Accent, alpha = alpha) })
+        }
+        ChatIndicator.Waiting -> Box(Modifier.size(6.dp).background(AstraPalette.Amber, CircleShape))
+        ChatIndicator.Failed -> Box(Modifier.size(6.dp).background(AstraPalette.Crimson.copy(alpha = .7f), CircleShape))
+        ChatIndicator.None -> Unit
     }
 }
 
@@ -124,19 +258,17 @@ private fun BotMenu(vm: AstraViewModel, bot: Bot, onChosen: () -> Unit) {
     Box {
         IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Manage ${bot.name}") }
         DropdownMenu(menu, { menu = false }) {
-            DropdownMenuItem({ Text("Edit") }, {
+            if (!bot.isArchived) DropdownMenuItem({ Text("Edit") }, {
                 menu = false
                 onChosen()
                 vm.openCompanionPane(CompanionPane.BotEditor(bot.id))
             })
             DropdownMenuItem({ Text("Duplicate") }, {
                 menu = false
-                val names = vm.bots.value.map { it.name.lowercase() }
-                val name = generateSequence(1) { it + 1 }.map { bot.name + " copy" + if (it == 1) "" else " $it" }
-                    .first { it.lowercase() !in names }
+                val name = duplicateBotName(bot.name, vm.bots.value)
                 vm.createBot(bot.createRequest().copy(name = name))
             })
-            DropdownMenuItem({ Text("Delete") }, { menu = false; confirm = "Delete" }, enabled = bot.id != "astra")
+            if (!bot.isArchived) DropdownMenuItem({ Text("Delete") }, { menu = false; confirm = "Delete" }, enabled = bot.id != "astra")
             if (bot.isBuiltin) DropdownMenuItem({ Text("Reset") }, { menu = false; confirm = "Reset" })
         }
     }
