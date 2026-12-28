@@ -41,6 +41,8 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -318,6 +320,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
             }
         }
+        RemoteAccessCard(vm)
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionTitle("Updates & About")
@@ -477,6 +480,60 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
             ) {
                 if (showLogs) logs() else settings()
             }
+        }
+    }
+}
+
+@Composable
+private fun RemoteAccessCard(vm: AstraViewModel) {
+    val state by vm.dashboard.collectAsState()
+    val info = state.remoteInfo
+    val ready = state.daemonReachable && !state.remoteBusy
+    var visible by remember(info?.token) { mutableStateOf(false) }
+    AstraCard {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            SectionTitle("Remote Web Access")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Remote Web UI & LAN Server", Modifier.weight(1f))
+                Switch(
+                    checked = info?.enabled == true,
+                    onCheckedChange = vm::toggleRemoteAccess,
+                    enabled = ready && info != null,
+                )
+            }
+            Text("HTTP is unencrypted. Use only on trusted networks.", style = MaterialTheme.typography.bodySmall)
+            state.remoteError?.let { Text(it, color = AstraPalette.Crimson) }
+            if (info != null) {
+                if (info.enabled) {
+                    if (info.urls.isEmpty() && info.tailscaleUrls.isEmpty()) Text("No network address detected")
+                    listOf("LAN" to info.urls, "Tailscale" to info.tailscaleUrls).forEach { (label, urls) ->
+                        urls.forEach { url ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(label, style = MaterialTheme.typography.labelSmall)
+                                    Text(url, color = AstraPalette.Cyan, fontFamily = FontFamily.Monospace)
+                                }
+                                IconButton(onClick = { vm.termuxBridge.copyToClipboard(label, url) }) {
+                                    Icon(Icons.Default.ContentCopy, "Copy $label URL")
+                                }
+                            }
+                        }
+                    }
+                }
+                if (info.token.isNotEmpty()) {
+                    Text("Access Token", style = MaterialTheme.typography.labelMedium)
+                    Text(info.displayedToken(visible), fontFamily = FontFamily.Monospace)
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(onClick = { visible = !visible }) { Text(if (visible) "Hide" else "Show") }
+                        TextButton(onClick = { vm.termuxBridge.copyToClipboard("Access Token", info.token) }) {
+                            Text("Copy")
+                        }
+                        TextButton(onClick = vm::rotateRemoteToken, enabled = ready) { Text("Rotate") }
+                    }
+                }
+            }
+            Text("The OpenAI-compatible /v1 API uses the same token.", color = AstraPalette.Secondary,
+                style = MaterialTheme.typography.bodySmall)
         }
     }
 }

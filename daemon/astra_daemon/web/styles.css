@@ -1,0 +1,99 @@
+:root {
+  color-scheme: dark;
+  --bg: #090A0D;
+  --surface: #111318;
+  --raised: #1A1E27;
+  --line: #292e39;
+  --cyan: #22D3EE;
+  --muted: #a1aabc;
+  font: 15px/1.5 system-ui, sans-serif;
+  color: #edf2fa;
+  background: var(--bg);
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; height: 100dvh; display: flex; flex-direction: column }
+.symbols { position: absolute }
+button, input, select, textarea, a {
+  color: inherit; background: var(--raised); border: 1px solid var(--line);
+  padding: .56rem .9rem; font: inherit; font-size: .9rem; border-radius: 10px;
+}
+a, button { cursor: pointer; text-decoration: none; font-weight: 550 }
+button:hover, a:hover, .active { background: #152b33; color: var(--cyan); border-color: #23535c }
+:focus-visible { outline: 2px solid var(--cyan) }
+button:disabled { opacity: .5; cursor: wait }
+.primary { color: #062128; background: var(--cyan); border-color: transparent; font-weight: 700 }
+.primary:hover { color: #051d22; background: #83edff }
+header, strong, nav, .row, .entry { display: flex; align-items: center; gap: .6rem }
+header { padding: .85rem 2rem; justify-content: space-between; border-bottom: 1px solid var(--line) }
+strong { font-size: 1.4rem; letter-spacing: -.05em }
+.logo, .hero { width: 34px; height: 34px; color: var(--cyan) }
+nav button:not(.active), #history button:not(.active) { background: transparent; border-color: transparent; color: var(--muted) }
+nav button:hover, #history button:hover { color: white }
+small, p, label { color: var(--muted) }
+#connection::before { content: "●"; color: var(--cyan); margin-right: .4rem }
+.row { flex-wrap: wrap }
+main { flex: 1; min-height: 0; overflow: auto }
+section { max-width: 1040px; margin: auto; padding: 2rem }
+#chat { max-width: none; padding: 0; display: flex; height: 100%; position: relative }
+aside { width: 255px; background: var(--surface); padding: 1.3rem; overflow: auto; border-right: 1px solid var(--line) }
+#new, #history button, #login input, #login button { width: 100% }
+h3 { text-transform: uppercase; letter-spacing: .13em; color: var(--muted); font-size: .74rem; margin-top: 2rem }
+#history button { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; text-align: left; margin-bottom: .2rem }
+.conversation, #feed { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column }
+#feed { overflow: auto; padding: 1rem }
+#welcome { margin: auto; text-align: center; padding: 2rem 0 }
+.hero { height: 70px; width: 70px; filter: drop-shadow(0 0 23px #22d3ee55) }
+h1 { font-size: clamp(1.6rem, 3vw, 2.3rem); letter-spacing: -.045em; margin: .6rem 0 1rem }
+h2 { font-size: 1.1rem; margin: 0 0 1rem }
+#welcome p { margin: -.5rem 0 2rem }
+#chips { justify-content: center }
+#chips button, [data-source] { border-radius: 2rem }
+#messages, #composer { width: min(100%, 800px); margin: 0 auto }
+#messages > div, pre { white-space: pre-wrap; overflow-wrap: anywhere }
+#messages > div { margin: .9rem 0; padding: .8rem 1rem }
+#messages .user { width: fit-content; max-width: 85%; margin-left: auto; background: var(--raised); border-radius: 18px 18px 3px 18px }
+#messages .tool { display: inline-block; font: .85rem monospace; background: #12282e; color: var(--cyan); border-radius: 1rem; padding: .4rem .8rem }
+#messages .stats { font-size: .85rem; color: var(--muted) }
+article, #composer, dialog, #metrics div, #lines {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 1.3rem; margin-bottom: 1rem
+}
+#composer { width: min(94%, 800px); margin: .6rem auto 1.5rem; padding: 1rem; border-color: #363e4e }
+#composer:focus-within { border-color: #237b89 }
+textarea { width: 100%; background: transparent; border: 0; resize: vertical; outline: none !important; padding: .25rem; font-size: 1rem; max-height: 30dvh }
+label { font-size: .82rem }
+#composer input { padding: .3rem; width: 5.3rem; margin-left: .3rem }
+#temp { width: 4rem !important }
+#send, #stop { margin-left: auto }
+#drawer { display: none }
+#metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: .75rem }
+#metrics b { display: block; color: var(--cyan); font-size: 1.2rem }
+select, input { max-width: 100%; min-width: 0 }
+.entry { justify-content: space-between; border-top: 1px solid var(--line); padding: .6rem 0; overflow-wrap: anywhere }
+.entry button:first-child { text-align: left; background: transparent; border: none; color: var(--cyan) }
+#crumbs { margin-bottom: 1rem }
+#lines { height: 60dvh; overflow: auto; color: #bfd3e6; line-height: 1.7 }
+dialog { width: min(92vw, 850px); margin: auto; color: inherit }
+dialog::backdrop { background: #030609dc }
+#preview button { float: right }
+#gate { max-width: 390px; padding: 2rem }
+#login input { display: block; margin-top: .5rem; font-size: 1rem }
+#notice, #invalid, #stop { color: #ffa5a5 }
+#notice { text-align: center; background: #361c26; padding: .5rem; overflow-wrap: anywhere }
+@media (max-width: 880px) {
+  header { flex-wrap: wrap; padding: .6rem 1rem }
+  nav { order: 3; width: 100%; justify-content: center; gap: .15rem }
+  nav button { padding: .5rem; font-size: .82rem }
+  aside { display: none; position: absolute; z-index: 1; top: 3.4rem; bottom: 0; box-shadow: 12px 0 30px #0008 }
+  aside.open { display: block }
+  #drawer { display: block; align-self: flex-start; margin: .5rem 1rem }
+  section { padding: 1rem }
+  #composer { padding: .6rem; margin-bottom: .6rem }
+  #composer label { font-size: .75rem }
+  #composer input { display: block; margin: 0 }
+  #metrics { grid-template-columns: repeat(2, 1fr) }
+  #metrics div { padding: .8rem; margin: 0 }
+  #metrics { margin-bottom: 1rem }
+  #welcome { padding: .4rem 0 }
+  .hero { height: 46px }
+}

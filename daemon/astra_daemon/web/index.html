@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Astra Agent</title>
+  <link rel="stylesheet" href="/web/styles.css">
+  <script defer src="/web/app.js"></script>
+</head>
+<body>
+<svg width="0" height="0" aria-hidden="true" class="symbols">
+  <symbol id="star" viewBox="0 0 64 64">
+    <path fill="currentColor" d="M32 0 39 23 62 32 39 39 32 64 25 39 2 32 25 23Z"/>
+    <path fill="#090A0D" d="M32 19 36 28 45 32 36 35 32 45 28 35 19 32 28 28Z"/>
+    <circle cx="51" cy="12" r="3" fill="currentColor"/>
+  </symbol>
+</svg>
+<header>
+  <strong><svg class="logo"><use href="#star"/></svg>Astra</strong>
+  <nav aria-label="Main">
+    <button data-tab="chat" class="active">Chat</button>
+    <button data-tab="status">Status</button>
+    <button data-tab="workspace">Workspace &amp; Models</button>
+    <button data-tab="logs">Logs</button>
+  </nav>
+  <div class="row"><small id="connection">Connecting…</small><button hidden id="logout">Sign Out</button></div>
+</header>
+<div id="notice" role="alert" hidden></div>
+<main hidden>
+  <section id="chat">
+    <aside>
+      <button id="new" class="primary">＋ New Chat</button>
+      <h3>History</h3>
+      <div id="history"></div>
+    </aside>
+    <div class="conversation">
+      <button id="drawer" aria-expanded="false">☰ &nbsp; History</button>
+      <div id="feed">
+        <div id="welcome">
+          <svg class="hero"><use href="#star"/></svg>
+          <h1>What shall we build?</h1>
+          <p>Chat with Astra on your device.</p>
+          <div id="chips" class="row">
+            <button>Explore my workspace</button><button>Build a simple Android app</button><button>Check device health</button>
+          </div>
+        </div>
+        <div id="messages"></div>
+      </div>
+      <form id="composer">
+        <textarea id="prompt" rows="3" placeholder="Message Astra…" aria-label="Message Astra" required></textarea>
+        <div class="row">
+          <label>Temperature <input id="temp" type="number" step=".1" min="0" max="2" value="0.3" required></label>
+          <label>Max tokens <input id="cap" type="number" min="1" max="131072" value="2048" required></label>
+          <button class="primary" id="send">Send ↑</button>
+          <button id="stop" type="button" hidden>■ Stop</button>
+        </div>
+      </form>
+    </div>
+  </section>
+  <section id="status" hidden>
+    <h1>Device status</h1>
+    <div id="metrics"></div>
+    <article><h2>llama-server</h2><p id="engine"></p>
+      <div class="row"><select id="model" aria-label="Model"></select>
+        <button data-action="start" class="primary">Start</button>
+        <button data-action="stop">Stop</button><button data-action="restart">Restart</button>
+      </div>
+    </article>
+    <article><h2>Remote access</h2><pre id="addresses"></pre></article>
+  </section>
+  <section id="workspace" hidden>
+    <h1>Workspace &amp; Models</h1>
+    <article><h2>Built APKs</h2><div id="apks"></div></article>
+    <article><h2>Files</h2><div id="crumbs" class="row"></div><div id="files"></div></article>
+    <article><h2>GGUF models</h2><div id="models"></div></article>
+  </section>
+  <section id="logs" hidden>
+    <h1>Live logs</h1>
+    <div class="row">
+      <button data-source="all" class="active">All</button><button data-source="daemon">Daemon</button>
+      <button data-source="llama">llama</button><input id="search" type="search" placeholder="Search logs" aria-label="Search logs">
+      <button id="pause">Pause</button><button id="clear">Clear</button>
+    </div>
+    <pre id="lines"></pre>
+  </section>
+</main>
+<dialog id="preview"><form method="dialog"><button>Close</button></form><h2></h2><pre></pre></dialog>
+<dialog id="gate">
+  <form id="login">
+    <svg class="logo"><use href="#star"/></svg>
+    <h1>Connect to Astra</h1>
+    <p>Find your token in Settings under Remote Web Access.</p>
+    <label>Access Token<input type="password" id="token" autocomplete="current-password" required></label>
+    <p id="invalid" role="alert"></p>
+    <button class="primary">Sign In</button>
+  </form>
+</dialog>
+</body>
+</html>

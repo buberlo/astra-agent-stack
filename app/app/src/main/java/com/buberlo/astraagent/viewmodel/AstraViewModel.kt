@@ -19,6 +19,7 @@ import com.buberlo.astraagent.data.BenchmarkResult
 import com.buberlo.astraagent.data.InferencePreset
 import com.buberlo.astraagent.data.JobSummary
 import com.buberlo.astraagent.data.LlamaServerStatus
+import com.buberlo.astraagent.data.RemoteAccessInfo
 import com.buberlo.astraagent.data.ModelInfo
 import com.buberlo.astraagent.data.SystemStatus
 import com.buberlo.astraagent.data.TaskDetail
@@ -53,6 +54,9 @@ import java.util.UUID
 // --- Dashboard State ---
 
 data class DashboardUiState(
+    val remoteInfo: RemoteAccessInfo? = null,
+    val remoteBusy: Boolean = false,
+    val remoteError: String? = null,
     val daemonReachable: Boolean = false,
     val daemonVersion: String = "",
     val androidSdkInstalled: Boolean = false,
@@ -302,6 +306,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         error = null,
                     )
                 }
+                updateRemote(false) { api.getRemoteInfo() }
                 refreshWorkspaceApks()
                 reattachRunningJobs()
                 if (status.models.isNotEmpty()) {
@@ -315,6 +320,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             }.onFailure { err ->
                 _dashboard.update {
                     it.copy(
+                        remoteInfo = null,
                         daemonReachable = false,
                         llama = LlamaServerStatus(),
                         allowExternalApps = false,
@@ -323,6 +329,36 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    private var remoteJob: Job? = null
+
+    private fun updateRemote(action: Boolean, request: () -> RemoteAccessInfo) {
+        if (_dashboard.value.remoteBusy || (!action && remoteJob?.isActive == true)) return
+        remoteJob?.cancel()
+        if (action) _dashboard.update { it.copy(remoteBusy = true, remoteError = null) }
+        remoteJob = viewModelScope.launch {
+            try {
+                val info = withContext(Dispatchers.IO) { request() }
+                _dashboard.update { it.copy(remoteInfo = info, remoteBusy = false, remoteError = null) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = if (e.message?.startsWith("HTTP 404") == true) {
+                    "Remote access unavailable. Open Advanced and select Reinstall daemon."
+                } else {
+                    e.message ?: "Remote access unavailable"
+                }
+                _dashboard.update { it.copy(remoteBusy = false, remoteError = message) }
+            }
+        }
+    }
+
+    fun toggleRemoteAccess(enabled: Boolean) = updateRemote(true) { api.setRemoteAccess(enabled) }
+
+    fun rotateRemoteToken() {
+        val info = _dashboard.value.remoteInfo ?: return
+        updateRemote(true) { info.copy(token = api.rotateRemoteToken()) }
     }
 
     fun startServer() =
