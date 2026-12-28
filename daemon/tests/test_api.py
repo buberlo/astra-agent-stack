@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import re
+from unittest.mock import Mock
+
 import pytest
+from aiohttp import web
+from astra_daemon.app import AstraApp
+from astra_daemon.models_catalog import CATALOG, CATALOG_INFO
 
 
 @pytest.mark.asyncio
@@ -76,3 +82,76 @@ async def test_status_reports_configured_binary_independently_of_health(astra_cl
     assert await installed() is False
     override.touch()
     assert await installed() is True
+
+
+def test_catalog_metadata():
+    for mid, entry in CATALOG_INFO.items():
+        assert entry["label"] and entry["ram_hint"]
+        if mid == "gemma3-4b-it-q4":
+            assert entry["sha256"] is None and entry["size_bytes"] is None
+        else:
+            assert re.fullmatch(r"[a-f0-9]{64}", entry["sha256"])
+            assert entry["size_bytes"] > 0
+
+
+@pytest.mark.asyncio
+async def test_models_catalog(astra_client):
+    response = await astra_client.get("/api/models")
+    data = await response.json()
+    assert data["catalog_info"] == CATALOG_INFO
+    assert data["catalog"] == {mid: entry["url"] for mid, entry in CATALOG_INFO.items()}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo_url, echo_digest", [(False, False), (True, False), (True, True)])
+async def test_catalog_download(astra_client, monkeypatch, echo_url, echo_digest):
+    launch = Mock(return_value=web.json_response({}))
+    monkeypatch.setattr(AstraApp, "launch", launch)
+    mid = "qwen3-4b-instruct-q4"
+    body = {"id": mid}
+    if echo_url:
+        body["url"] = CATALOG[mid]
+    if echo_digest:
+        body["sha256"] = CATALOG_INFO[mid]["sha256"].upper()
+    response = await astra_client.post("/api/models/download", json=body)
+    assert response.status == 200
+    launch.assert_called_once_with(
+        "download-model", ["download", mid, CATALOG[mid], CATALOG_INFO[mid]["sha256"]], target=mid
+    )
+
+
+@pytest.mark.asyncio
+async def test_conflicting_catalog_hash(astra_client, monkeypatch):
+    launch = Mock()
+    monkeypatch.setattr(AstraApp, "launch", launch)
+    body = {"id": "qwen3-4b-instruct-q4", "sha256": "0" * 64}
+    response = await astra_client.post("/api/models/download", json=body)
+    assert response.status == 400
+    assert "sha256" in (await response.json())["error"]
+    launch.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digest", [None, "AB" * 32])
+async def test_custom_download(astra_client, monkeypatch, digest):
+    launch = Mock(return_value=web.json_response({}))
+    monkeypatch.setattr(AstraApp, "launch", launch)
+    mid = "qwen3-4b-instruct-q4"
+    url = "https://example.com/custom.gguf"
+    body = {"id": mid, "url": url}
+    args = ["download", mid, url]
+    if digest:
+        body["sha256"] = digest
+        args.append(digest.lower())
+    response = await astra_client.post("/api/models/download", json=body)
+    assert response.status == 200
+    launch.assert_called_once_with("download-model", args, target=mid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("digest", ["a" * 63, "g" * 64, 123, None])
+async def test_invalid_download_hash(astra_client, digest):
+    body = {"id": "test", "url": "https://example.com/m.gguf", "sha256": digest}
+    response = await astra_client.post("/api/models/download", json=body)
+    assert response.status == 400
+    assert "sha256" in (await response.json())["error"]

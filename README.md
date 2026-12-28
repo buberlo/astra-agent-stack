@@ -34,8 +34,13 @@ This installs packages, creates `~/.astra-agent-stack`, and starts `python -m as
 ```bash
 cd ~/astra-agent-stack
 bash termux/install-llama.sh
-bash termux/download-model.sh download qwen3-4b-instruct-q4
+bash termux/download-model.sh download qwen3-4b-instruct-q4 "" \
+  3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597
 ```
+
+The empty URL selects the built-in catalog URL. The final argument supplies the expected SHA-256.
+The app and daemon use catalog hashes automatically when available. Gemma 3 has no pinned hash or size,
+so it uses the GGUF header and the server's advertised size when available.
 
 ### 4. Start inference
 

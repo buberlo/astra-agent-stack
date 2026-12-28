@@ -32,7 +32,7 @@ flowchart LR
 | Termux bootstrap | `termux/bootstrap.sh` | Packages, `~/.astra-agent-stack` layout, wake-lock, daemon tmux session |
 | Inference builder | `termux/install-llama.sh` | `llama-server` build: Hexagon v79 → Vulkan → CPU |
 | Inference runner | `termux/run-llama-server.sh` | Jinja tool calling, KV cache reuse, metrics/slots |
-| Models | `termux/download-model.sh` | Resumable HF GGUF downloads + curated catalog |
+| Models | `termux/download-model.sh` | Resumable GGUF downloads with optional SHA-256 verification |
 | Daemon | `daemon/astra_daemon` | HTTP + SSE API, jobs, SQLite tasks, agent tool loop |
 | Android app | `app/` | Compose UI, foreground supervision, server controls |
 | ADB survival | `scripts/adb-setup-np05j.*` | Phantom process killer, Doze whitelist |
@@ -49,8 +49,8 @@ Base URL default: `http://127.0.0.1:8765` (optional `Authorization: Bearer <toke
 | POST | `/api/server/stop` | Stop server |
 | POST | `/api/daemon/stop-all` | Stop llama-server, then shut the daemon down ("Stop all") |
 | POST | `/api/server/restart` | Restart with body |
-| GET | `/api/models` | Installed + catalog |
-| POST | `/api/models/download` | Start download job (`id`, optional `url`) |
+| GET | `/api/models` | Installed models, `catalog` (ID to URL) and `catalog_info` (URL, SHA-256, byte size, label and estimated RAM per ID) |
+| POST | `/api/models/download` | Start download job by `id`. A custom `url` accepts an optional 64-digit hexadecimal `sha256` |
 | DELETE | `/api/models/{id}` | Remove local GGUF |
 | POST | `/api/setup/run` | Run bootstrap / install-llama (`kind`) |
 | GET | `/api/jobs` | Recent jobs (optional `status` filter) for re-attaching after an app restart |
@@ -59,6 +59,11 @@ Base URL default: `http://127.0.0.1:8765` (optional `Authorization: Bearer <toke
 | GET | `/api/logs/stream` | SSE logs (`source=daemon|llama`) |
 | POST | `/api/tasks` | Queue agentic task (`prompt`) |
 | GET | `/api/tasks/{id}/stream` | SSE task events (deltas, tool calls, results) |
+
+The daemon supplies the pinned SHA-256 when the URL is omitted or matches the catalog.
+Before installing a new or resumed download, `download-model.sh` checks the GGUF header,
+advertised size (if known) and supplied hash (if any). A hash mismatch deletes the
+`.part` file and exits with code 4. Already installed files are left untouched.
 
 `llama-server` exposes OpenAI chat completions at `http://127.0.0.1:8080/v1/chat/completions` with `--jinja` for native tool calling.
 
