@@ -32,8 +32,8 @@ android {
         applicationId = "com.buberlo.astraagent"
         minSdk = 29
         targetSdk = 35
-        versionCode = 104
-        versionName = "1.4.0"
+        versionCode = 105
+        versionName = "1.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
     }
