@@ -17,6 +17,7 @@ import com.buberlo.astraagent.data.AstraPreferences
 import com.buberlo.astraagent.data.AstraTaskEvent
 import com.buberlo.astraagent.data.BenchmarkResult
 import com.buberlo.astraagent.data.InferencePreset
+import com.buberlo.astraagent.data.JobSummary
 import com.buberlo.astraagent.data.LlamaServerStatus
 import com.buberlo.astraagent.data.ModelInfo
 import com.buberlo.astraagent.data.SystemStatus
@@ -278,6 +279,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         error = null,
                     )
                 }
+                reattachRunningJobs()
                 if (status.models.isNotEmpty()) {
                     _setup.update { it.copy(models = status.models) }
                     if (prefs.defaultModelPath.isBlank()) {
@@ -883,6 +885,10 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             _setup.update { it.copy(error = null) }
             runCatching { withContext(Dispatchers.IO) { starter() } }
                 .onSuccess { jobId ->
+                    // The daemon hands back an already running job instead of starting a twin.
+                    if (_setup.value.activeJobs.containsKey(jobId) || jobStreamJobs[jobId]?.isActive == true) {
+                        return@onSuccess
+                    }
                     val initial = JobUiState(jobId = jobId, kind = kind, title = title)
                     _setup.update { state ->
                         state.copy(
@@ -900,6 +906,26 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     _setup.update { it.copy(error = "$title failed: ${err.message}") }
                 }
         }
+    }
+
+    private var reattachJob: Job? = null
+
+    /**
+     * Picks up daemon jobs that are still running but unknown to this process, e.g. after the
+     * app was killed or updated mid-download, so progress and the download lock come back.
+     */
+    private fun reattachRunningJobs() {
+        if (reattachJob?.isActive == true) return
+        reattachJob =
+            viewModelScope.launch {
+                val running =
+                    runCatching { withContext(Dispatchers.IO) { api.listJobs(status = "running") } }
+                        .getOrNull() ?: return@launch // older daemons have no /api/jobs
+                val fresh = jobsToReattach(_setup.value, running).filter { jobStreamJobs[it.id]?.isActive != true }
+                if (fresh.isEmpty()) return@launch
+                _setup.update { state -> withReattachedJobs(state, fresh) }
+                fresh.forEach { job -> watchJobStream(job.id, reattachedModelId(job)) }
+            }
     }
 
     private fun watchJobStream(jobId: String, modelId: String?) {
@@ -966,7 +992,12 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 } finally {
                     if (modelId != null) {
                         _setup.update { state ->
-                            state.copy(downloadingModels = state.downloadingModels - modelId)
+                            // A newer job may own the lock by now; only release our own.
+                            if (state.downloadingModels[modelId] == jobId) {
+                                state.copy(downloadingModels = state.downloadingModels - modelId)
+                            } else {
+                                state
+                            }
                         }
                         refreshModels()
                     }
@@ -1352,6 +1383,46 @@ internal fun applyJobEvent(state: SetupUiState, jobId: String, ev: AstraJobEvent
         }
     return state.copy(activeJobs = state.activeJobs + (jobId to updated))
 }
+
+internal fun daemonJobTitle(kind: String, target: String?): String =
+    when (kind) {
+        "download-model" -> "Download " + (target ?: "model")
+        "bootstrap" -> "Bootstrap Stack"
+        "install-llama" -> "Build llama-server"
+        else -> kind.replace('-', ' ').replaceFirstChar { it.uppercase() }
+    }
+
+internal fun reattachedModelId(job: JobSummary): String? = job.target?.takeIf { job.kind == "download-model" }
+
+internal fun jobsToReattach(state: SetupUiState, running: List<JobSummary>): List<JobSummary> =
+    // Also re-adopt jobs this process gave up on (retries exhausted) while the daemon still runs them.
+    running.filter { it.status == "running" && state.activeJobs[it.id]?.status != "running" }
+
+internal fun withReattachedJobs(state: SetupUiState, jobs: List<JobSummary>): SetupUiState =
+    jobs.fold(state) { acc, job ->
+        val modelId = reattachedModelId(job)
+        acc.copy(
+            activeJobs =
+                acc.activeJobs +
+                    (
+                        job.id to
+                            JobUiState(
+                                jobId = job.id,
+                                kind = job.kind,
+                                title = daemonJobTitle(job.kind, job.target),
+                                phase = job.phase.ifBlank { "running" },
+                                percent = job.progress,
+                                message = job.message.ifBlank { "Resumed after app restart…" },
+                            )
+                    ),
+            downloadingModels =
+                if (modelId != null) {
+                    acc.downloadingModels + (modelId to job.id)
+                } else {
+                    acc.downloadingModels
+                },
+        )
+    }
 
 /** Reconnect policy for task SSE streams that drop while the daemon keeps working. */
 internal object TaskStreamReconnect {
