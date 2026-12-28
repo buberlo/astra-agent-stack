@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import com.buberlo.astraagent.data.Bot
 import com.buberlo.astraagent.data.BotCreateRequest
 import com.buberlo.astraagent.data.BotUpdateRequest
+import com.buberlo.astraagent.data.HttpError
 import com.buberlo.astraagent.data.ToolProfileInfo
 import com.buberlo.astraagent.data.defaultBotAstra
 import com.buberlo.astraagent.ui.CompanionPane
@@ -696,7 +697,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 refreshTasks()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _botError.value = if (e.message?.startsWith("HTTP 404") == true) {
+                _botError.value = if (e is HttpError && (e.code == 404 || e.code == 501)) {
                     "Bot management requires a daemon with multi-bot support."
                 } else e.message ?: "Could not save bot"
             } finally {
@@ -835,8 +836,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             }.onSuccess { created ->
                 // Keep text entered while POST /tasks was in flight with the new conversation.
                 if (existingTaskId == null) {
-                    setDraft(getDraft(), botId, created.taskId)
-                    setDraft("")
+                    setDraft(getDraft(botId, null), botId, created.taskId)
+                    setDraft("", botId, null)
                 }
                 val afterSeq = if (existingTaskId == null) 0 else _agent.value.lastSeq
                 _agent.update {

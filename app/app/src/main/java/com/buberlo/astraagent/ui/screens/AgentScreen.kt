@@ -321,7 +321,7 @@ private fun AssistantBubbleView(item: TimelineItem.AssistantBubble) {
 
     Column(Modifier.fillMaxWidth().padding(4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (item.reasoning.isNotBlank()) {
-            Row(Modifier.clickable { reasoningExpanded = !reasoningExpanded }.padding(vertical = 6.dp),
+            Row(Modifier.clickable { reasoningExpanded = !reasoningExpanded }.heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 Text("Thought process", style = MaterialTheme.typography.labelMedium, color = AstraPalette.Secondary)
                 Icon(if (reasoningExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null,
@@ -339,12 +339,16 @@ private fun AssistantBubbleView(item: TimelineItem.AssistantBubble) {
         }
         item.metrics?.let { m ->
             var details by rememberSaveable { mutableStateOf(false) }
-            Text(
-                "%.1f tok/s".format(m.genTokPerSec) + if (details) " · ${m.completionTokens} tok · ${m.ttftMs} ms TTFT" else "",
-                Modifier.clickable { details = !details }.padding(vertical = 4.dp),
-                style = MaterialTheme.typography.labelSmall,
-                color = AstraPalette.Secondary,
-            )
+            Box(
+                Modifier.clickable { details = !details }.heightIn(min = 48.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    "%.1f tok/s".format(m.genTokPerSec) + if (details) " · ${m.completionTokens} tok · ${m.ttftMs} ms TTFT" else "",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AstraPalette.Secondary,
+                )
+            }
         }
     }
 }
@@ -404,13 +408,12 @@ private fun ToolCallCardView(
                                 "Tool: ${item.name}\nArgs:\n${item.argumentsJson}\nResult:\n${item.resultJson ?: "(running)"}"
                             vm.termuxBridge.copyToClipboard(item.name, combined)
                         },
-                        modifier = Modifier.size(24.dp),
                     ) {
                         Icon(
                             Icons.Default.ContentCopy,
                             contentDescription = "Copy",
                             tint = AstraPalette.Secondary,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }

@@ -24,6 +24,7 @@ import com.buberlo.astraagent.data.*
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.ui.theme.BotAccentPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
+import kotlin.math.roundToInt
 
 internal fun Bot.createRequest() = BotCreateRequest(
     name.trim(), description, avatar, accentColor, systemPrompt, temperature, maxTokens,
@@ -38,9 +39,18 @@ internal fun Bot.updateRequest() = BotUpdateRequest(
 
 internal fun botNameError(name: String, id: String?, bots: List<Bot>) = when {
     name.isBlank() -> "Name is required"
+    name.length > 40 -> "Name must be 40 characters or fewer"
     bots.any { it.id != id && it.name.trim().equals(name.trim(), ignoreCase = true) } -> "Name already in use"
     else -> null
 }
+
+internal fun botDescriptionError(description: String) =
+    if (description.length > 140) "Description must be 140 characters or fewer" else null
+
+internal fun botPromptError(prompt: String) =
+    if (prompt.length > 8000) "Instructions must be 8000 characters or fewer" else null
+
+internal fun roundedTemperature(temperature: Float) = (temperature * 100f).roundToInt() / 100.0
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -71,12 +81,14 @@ internal fun BotEditorSheet(vm: AstraViewModel, botId: String?) {
     var starters by rememberSaveable { mutableStateOf(List(4) { initial.starterPrompts.getOrNull(it).orEmpty() }) }
     var confirm by remember { mutableStateOf<String?>(null) }
     val nameError = botNameError(name, botId, bots)
+    val descriptionError = botDescriptionError(description)
+    val promptError = botPromptError(prompt)
     val invalidTokens = tokens.isNotBlank() && (tokens.toIntOrNull() ?: 0) <= 0
     val bot = initial.copy(
         name = name, description = description, accentColor = accent,
         avatar = if (emoji.isBlank()) BotAvatar(value = icon) else BotAvatar("emoji", emoji.trim()),
         systemPrompt = prompt, toolProfile = profile, allowedTools = tools.takeIf { profile == "custom" },
-        temperature = temperature.toString().toDouble().takeIf { override }, maxTokens = tokens.toIntOrNull(),
+        temperature = roundedTemperature(temperature).takeIf { override }, maxTokens = tokens.toIntOrNull(),
         memoryMode = memory, starterPrompts = starters.map { it.trim() }.filter { it.isNotBlank() },
     )
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
@@ -91,7 +103,8 @@ internal fun BotEditorSheet(vm: AstraViewModel, botId: String?) {
             }
             OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Name") }, singleLine = true,
                 isError = nameError != null, supportingText = { nameError?.let { Text(it) } })
-            OutlinedTextField(description, { description = it }, Modifier.fillMaxWidth(), label = { Text("Description") })
+            OutlinedTextField(description, { description = it }, Modifier.fillMaxWidth(), label = { Text("Description") },
+                isError = descriptionError != null, supportingText = { descriptionError?.let { Text(it) } })
             SectionTitle("Avatar")
             avatarIcons.entries.chunked(5).forEach { icons ->
                 Row {
@@ -114,7 +127,8 @@ internal fun BotEditorSheet(vm: AstraViewModel, botId: String?) {
                 }
             }
             OutlinedTextField(prompt, { prompt = it }, Modifier.fillMaxWidth(), label = { Text("Instructions") },
-                minLines = 4, supportingText = { Text("${prompt.length} characters") })
+                minLines = 4, isError = promptError != null,
+                supportingText = { Text(promptError ?: "${prompt.length} characters") })
             SectionTitle("Tool profile")
             Choices(listOf("all" to "All tools", "coding" to "Coding/APK", "chat_only" to "Chat only",
                 "memory" to "Memory", "custom" to "Custom…"), profile) { profile = it }
@@ -168,7 +182,8 @@ internal fun BotEditorSheet(vm: AstraViewModel, botId: String?) {
             }
             Spacer(Modifier.weight(1f))
             TextButton(onClick = vm::closeCompanionPane) { Text("Cancel") }
-            Button(enabled = nameError == null && !invalidTokens && !saving, onClick = {
+            Button(enabled = nameError == null && descriptionError == null && promptError == null &&
+                !invalidTokens && !saving, onClick = {
                 if (botId == null) vm.createBot(bot.createRequest(), vm::closeCompanionPane)
                 else vm.updateBot(botId, bot.updateRequest(), vm::closeCompanionPane)
             }) { Text(if (botId == null) "Create" else "Save") }

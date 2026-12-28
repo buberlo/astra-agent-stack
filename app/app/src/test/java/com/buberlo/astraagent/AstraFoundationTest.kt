@@ -3,7 +3,11 @@ package com.buberlo.astraagent
 import com.buberlo.astraagent.data.*
 import com.buberlo.astraagent.ui.*
 import com.buberlo.astraagent.ui.screens.AstraHealthLevel
+import com.buberlo.astraagent.ui.screens.botDescriptionError
+import com.buberlo.astraagent.ui.screens.botNameError
+import com.buberlo.astraagent.ui.screens.botPromptError
 import com.buberlo.astraagent.ui.screens.deriveAstraHealthState
+import com.buberlo.astraagent.ui.screens.roundedTemperature
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.ui.theme.BotAccentPalette
 import com.buberlo.astraagent.viewmodel.*
@@ -37,6 +41,51 @@ class AstraFoundationTest {
         assertEquals(JSONObject.NULL, patch.get("temperature"))
         assertTrue(defaultBotAstra().isBuiltin)
         assertTrue(defaultToolProfiles().single { it.id == "chat_only" }.tools.isEmpty())
+    }
+
+    @Test fun incompleteBotAndProfileFieldsUseDefaults() {
+        assertEquals(Bot("writer", "writer"), JSONObject("""{"id":"writer"}""").parseBot())
+        val bot = JSONObject("""{
+            "id":"writer", "name":null, "description":null, "avatar":{"kind":null},
+            "temperature":null, "max_tokens":"invalid", "last_activity_at":"invalid",
+            "model_id":null, "tool_profile":null, "is_builtin":null, "chat_count":null,
+            "allowed_tools":[null,"read_file"," "], "starter_prompts":["","Hello",null]
+        }""").parseBot()
+        assertEquals(Bot("writer", "writer", allowedTools = listOf("read_file"),
+            starterPrompts = listOf("Hello")), bot)
+
+        val profile = JSONObject("""{"id":"basic","label":null,"description":null,"tools":[null," ","read_file"]}""")
+        assertEquals(ToolProfileInfo("basic", "basic", tools = listOf("read_file")), profile.parseToolProfileInfo())
+        assertEquals(ToolProfileInfo("basic", "basic"), JSONObject("""{"id":"basic"}""").parseToolProfileInfo())
+    }
+
+    @Test fun botListsSkipInvalidEntriesAndRecoverFromMissingData() {
+        for (json in listOf("{}", """{"bots":[],"profiles":[]}""", """{"bots":[null,{},{"id":" "}],"profiles":[{"id":null}]}""")) {
+            assertEquals(listOf(defaultBotAstra()), JSONObject(json).parseBotList())
+            assertEquals(defaultToolProfiles(), JSONObject(json).parseToolProfiles())
+        }
+        assertEquals(listOf(defaultBotAstra()), botsWithLegacyFallback { throw org.json.JSONException("invalid") })
+        val bots = JSONObject("""{"bots":[null,{"id":null},{"id":"writer"}]}""").parseBotList()
+        assertEquals("writer", bots.single().id)
+        for (key in listOf("profiles", "tool_profiles")) {
+            val profiles = JSONObject("""{"$key":[null,{},{"id":"basic"}]}""").parseToolProfiles()
+            assertEquals("basic", profiles.single().label)
+        }
+    }
+
+    @Test fun botEditorAcceptsLimitsAndRejectsLongerValues() {
+        assertNull(botNameError("a".repeat(40), null, emptyList()))
+        assertNotNull(botNameError("a".repeat(41), null, emptyList()))
+        assertNull(botDescriptionError("a".repeat(140)))
+        assertNotNull(botDescriptionError("a".repeat(141)))
+        assertNull(botPromptError("a".repeat(8000)))
+        assertNotNull(botPromptError("a".repeat(8001)))
+    }
+
+    @Test fun botEditorRoundsTemperatureToHundredths() {
+        assertEquals(0.7, roundedTemperature(0.70000005f), 0.0)
+        assertEquals(1.23, roundedTemperature(1.234f), 0.0)
+        assertEquals(1.24, roundedTemperature(1.236f), 0.0)
     }
 
     @Test fun oldAndNewTasks() {

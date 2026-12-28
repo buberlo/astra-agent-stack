@@ -90,35 +90,49 @@ internal fun defaultToolProfiles(): List<ToolProfileInfo> {
     )
 }
 
-private fun JSONArray.strings() = List(length()) { getString(it) }
+private fun JSONArray.strings() = (0 until length()).mapNotNull {
+    if (isNull(it)) null else optString(it, "").takeIf(String::isNotBlank)
+}
 
-internal fun JSONObject.parseBot() = Bot(
-    id = getString("id"),
-    name = getString("name"),
-    description = optString("description", ""),
-    avatar = optJSONObject("avatar")?.let { BotAvatar(it.optString("kind", "icon"), it.optString("value", "spark")) } ?: BotAvatar(),
-    accentColor = optString("accent_color", "#38BDF8"),
-    systemPrompt = optString("system_prompt", ""),
-    temperature = if (isNull("temperature")) null else getDouble("temperature"),
-    maxTokens = if (isNull("max_tokens")) null else getInt("max_tokens"),
-    modelId = if (isNull("model_id")) null else getString("model_id"),
-    toolProfile = optString("tool_profile", "all"),
-    allowedTools = optJSONArray("allowed_tools")?.strings(),
-    memoryMode = optString("memory_mode", "inherit"),
-    starterPrompts = optJSONArray("starter_prompts")?.strings().orEmpty(),
-    isBuiltin = optBoolean("is_builtin", false),
-    sortOrder = optInt("sort_order", 0),
-    chatCount = optInt("chat_count", 0),
-    runningCount = optInt("running_count", 0),
-    lastActivityAt = if (isNull("last_activity_at")) null else getDouble("last_activity_at"),
-)
+// Android's optString can stringify JSONObject.NULL as "null".
+private fun JSONObject.stringOr(key: String, fallback: String = "") =
+    if (isNull(key)) fallback else optString(key, fallback)
 
-internal fun JSONObject.parseToolProfileInfo() = ToolProfileInfo(
-    id = getString("id"),
-    label = getString("label"),
-    description = optString("description", ""),
-    tools = optJSONArray("tools")?.strings().orEmpty(),
-)
+internal fun JSONObject.parseBot(): Bot {
+    val id = stringOr("id")
+    return Bot(
+        id = id,
+        name = stringOr("name").ifBlank { id },
+        description = stringOr("description"),
+        avatar = optJSONObject("avatar")?.let {
+            BotAvatar(it.stringOr("kind", "icon"), it.stringOr("value", "spark"))
+        } ?: BotAvatar(),
+        accentColor = stringOr("accent_color", "#38BDF8"),
+        systemPrompt = stringOr("system_prompt"),
+        temperature = optDouble("temperature").takeIf(Double::isFinite),
+        maxTokens = optInt("max_tokens").takeIf { it > 0 },
+        modelId = stringOr("model_id").takeIf(String::isNotBlank),
+        toolProfile = stringOr("tool_profile", "all"),
+        allowedTools = optJSONArray("allowed_tools")?.strings(),
+        memoryMode = stringOr("memory_mode", "inherit"),
+        starterPrompts = optJSONArray("starter_prompts")?.strings().orEmpty(),
+        isBuiltin = optBoolean("is_builtin", false),
+        sortOrder = optInt("sort_order", 0),
+        chatCount = optInt("chat_count", 0),
+        runningCount = optInt("running_count", 0),
+        lastActivityAt = optDouble("last_activity_at").takeIf(Double::isFinite),
+    )
+}
+
+internal fun JSONObject.parseToolProfileInfo(): ToolProfileInfo {
+    val id = stringOr("id")
+    return ToolProfileInfo(
+        id = id,
+        label = stringOr("label").ifBlank { id },
+        description = stringOr("description"),
+        tools = optJSONArray("tools")?.strings().orEmpty(),
+    )
+}
 
 internal fun BotCreateRequest.toJson() = BotUpdateRequest(
     name, description, avatar, accentColor, systemPrompt, temperature, maxTokens,

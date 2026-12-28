@@ -14,6 +14,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -897,7 +898,23 @@ private fun <T> withLegacyFallback(fallback: () -> T, request: () -> T): T =
     } catch (error: HttpError) {
         if (error.code != 404 && error.code != 501) throw error
         fallback()
+    } catch (_: JSONException) {
+        fallback()
     }
+
+internal fun JSONObject.parseBotList(): List<Bot> {
+    val bots = optJSONArray("bots") ?: JSONArray()
+    return (0 until bots.length()).mapNotNull { index ->
+        bots.optJSONObject(index)?.parseBot()?.takeIf { it.id.isNotBlank() }
+    }.ifEmpty { listOf(defaultBotAstra()) }
+}
+
+internal fun JSONObject.parseToolProfiles(): List<ToolProfileInfo> {
+    val profiles = optJSONArray("profiles") ?: optJSONArray("tool_profiles") ?: JSONArray()
+    return (0 until profiles.length()).mapNotNull { index ->
+        profiles.optJSONObject(index)?.parseToolProfileInfo()?.takeIf { it.id.isNotBlank() }
+    }.ifEmpty { defaultToolProfiles() }
+}
 
 internal fun botsWithLegacyFallback(request: () -> List<Bot>) =
     withLegacyFallback({ listOf(defaultBotAstra()) }, request)
@@ -1145,14 +1162,11 @@ class AstraApi(private val prefs: AstraPreferences) {
     }
 
     fun listBots(): List<Bot> = botsWithLegacyFallback {
-        val bots = executeJson(baseRequest("/api/bots").build()).getJSONArray("bots")
-        List(bots.length()) { bots.getJSONObject(it).parseBot() }
+        executeJson(baseRequest("/api/bots").build()).parseBotList()
     }
 
     fun listToolProfiles(): List<ToolProfileInfo> = withLegacyFallback(::defaultToolProfiles) {
-        val json = executeJson(baseRequest("/api/bots/tool-profiles").build())
-        val profiles = json.optJSONArray("profiles") ?: json.getJSONArray("tool_profiles")
-        List(profiles.length()) { profiles.getJSONObject(it).parseToolProfileInfo() }
+        executeJson(baseRequest("/api/bots/tool-profiles").build()).parseToolProfiles()
     }
 
     private fun botPath(id: String): String {
