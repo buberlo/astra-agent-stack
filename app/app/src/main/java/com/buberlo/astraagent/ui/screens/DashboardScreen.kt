@@ -268,7 +268,20 @@ fun DashboardScreen(
                 TextButton(onClick = { confirmStop = true }, enabled = online && !state.busy) { Text("Stop all") }
                 SurvivalChecklist(checklist, openSetup)
                 TextButton(onClick = { vm.navigateToSettings(SettingsCategory.POWER_24_7) }) {
-                    Text("Manage background settings")
+                    Text("Manage background")
+                }
+            }
+        }
+        AstraCard {
+            Column {
+                SectionTitle("Remote access")
+                Text(when (state.remoteInfo?.enabled) {
+                    true -> "Enabled"
+                    false -> "Off"
+                    null -> "Unavailable"
+                }, color = AstraPalette.Secondary)
+                TextButton(onClick = { vm.navigateToSettings(SettingsCategory.REMOTE_ACCESS) }) {
+                    Text("Manage access")
                 }
             }
         }

@@ -11,7 +11,7 @@ import android.provider.CalendarContract
 import android.widget.Toast
 import com.buberlo.astraagent.data.DeviceActionProposal
 
-/** Called exclusively by the confirmation card's Run button. */
+/** Called exclusively by the confirmation card's explicit action button. */
 fun Context.runDeviceAction(action: DeviceActionProposal): Boolean {
     fun feedback(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     try {

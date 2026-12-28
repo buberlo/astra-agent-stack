@@ -70,7 +70,10 @@ data class BotUpdateRequest(
     val clearAllowedTools: Boolean = false,
 )
 
-fun defaultBotAstra() = Bot(id = "astra", name = "Astra", isBuiltin = true)
+fun defaultBotAstra() = Bot(
+    id = "astra", name = "Astra", isBuiltin = true,
+    starterPrompts = listOf("Build an Android app", "Check tablet status", "List workspace files", "Write a Python script"),
+)
 
 internal fun defaultToolProfiles(): List<ToolProfileInfo> {
     val coding = listOf(

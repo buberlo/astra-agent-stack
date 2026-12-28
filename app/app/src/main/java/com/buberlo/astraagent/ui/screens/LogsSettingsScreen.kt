@@ -44,6 +44,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconToggleButton
+import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -115,14 +116,16 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     val category by vm.activeSettingsCategory.collectAsState()
     val target = remember { BringIntoViewRequester() }
     fun anchor(section: SettingsCategory) =
-        if (category == section) Modifier.bringIntoViewRequester(target) else Modifier
+        if (!wide && category == section) Modifier.bringIntoViewRequester(target) else Modifier
     LaunchedEffect(category) {
         showLogs = category == SettingsCategory.LIVE_LOGS
-        androidx.compose.runtime.withFrameNanos { }
-        target.bringIntoView()
+        if (!wide) {
+            androidx.compose.runtime.withFrameNanos { }
+            target.bringIntoView()
+        }
     }
     DisposableEffect(vm, wide, showLogs) {
-        if (wide || showLogs) vm.startLogStream()
+        if (showLogs) vm.startLogStream()
         onDispose { vm.stopLogStream() }
     }
 
@@ -139,7 +142,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
         }
 
     LaunchedEffect(filteredLines, logsState.autoScroll, showLogs, wide) {
-        if ((wide || showLogs) && logsState.autoScroll && filteredLines.isNotEmpty()) {
+        if (showLogs && logsState.autoScroll && filteredLines.isNotEmpty()) {
             logListState.scrollToItem(filteredLines.lastIndex)
         }
     }
@@ -272,7 +275,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     }
 
     val settings: @Composable () -> Unit = {
-        AstraCard(anchor(SettingsCategory.AI_ENGINE)) {
+        if (!wide || category == SettingsCategory.AI_ENGINE) AstraCard(anchor(SettingsCategory.AI_ENGINE)) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionTitle("AI Engine & Performance")
 
@@ -341,22 +344,22 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
             }
         }
-        MemoryManager(vm, anchor(SettingsCategory.MEMORY_PRIVACY))
-        RemoteAccessCard(vm, anchor(SettingsCategory.REMOTE_ACCESS))
-        AstraCard(anchor(SettingsCategory.POWER_24_7)) {
+        if (!wide || category == SettingsCategory.MEMORY_PRIVACY) MemoryManager(vm, anchor(SettingsCategory.MEMORY_PRIVACY))
+        if (!wide || category == SettingsCategory.REMOTE_ACCESS) RemoteAccessCard(vm, anchor(SettingsCategory.REMOTE_ACCESS))
+        if (!wide || category == SettingsCategory.POWER_24_7) AstraCard(anchor(SettingsCategory.POWER_24_7)) {
             Column {
                 SectionTitle("Power & Background")
                 BackgroundToggles(dashboard, vm)
             }
         }
-        AstraCard(anchor(SettingsCategory.UPDATES_ABOUT)) {
+        if (!wide || category == SettingsCategory.UPDATES_ABOUT) AstraCard(anchor(SettingsCategory.UPDATES_ABOUT)) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionTitle("Updates & About")
                 DaemonSyncCard(vm)
                 AppUpdateCard(vm)
             }
         }
-        AstraCard(anchor(SettingsCategory.ADVANCED)) {
+        if (!wide || category == SettingsCategory.ADVANCED) AstraCard(anchor(SettingsCategory.ADVANCED)) {
             CollapsibleSection(
                 "Advanced", "Context, model, connection and daemon sources",
                 initiallyExpanded = category == SettingsCategory.ADVANCED,
@@ -491,7 +494,28 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     }
 
     if (wide) {
-        AdaptivePanes(first = settings, second = logs)
+        Row(Modifier.fillMaxSize().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            Column(Modifier.width(232.dp).verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
+                SettingsCategory.entries.forEach { section ->
+                    val title = when (section) {
+                        SettingsCategory.AI_ENGINE -> "AI Engine"
+                        SettingsCategory.MEMORY_PRIVACY -> "Memory & Privacy"
+                        SettingsCategory.REMOTE_ACCESS -> "Remote Access"
+                        SettingsCategory.POWER_24_7 -> "Power & 24/7"
+                        SettingsCategory.UPDATES_ABOUT -> "Updates & About"
+                        SettingsCategory.LIVE_LOGS -> "Live Logs"
+                        SettingsCategory.ADVANCED -> "Advanced"
+                    }
+                    NavigationDrawerItem(label = { Text(title) }, selected = category == section,
+                        onClick = { vm.selectSettingsCategory(section) })
+                }
+            }
+            androidx.compose.runtime.key(category) {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
+                    if (category == SettingsCategory.LIVE_LOGS) logs() else settings()
+                }
+            }
+        }
     } else {
         val settingsScroll = rememberScrollState()
         val logsScroll = rememberScrollState()

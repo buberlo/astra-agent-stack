@@ -148,11 +148,11 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                     }
                 }
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
-                    Column(Modifier.widthIn(max = if (wide) 1160.dp else 760.dp).fillMaxSize()) {
+                    Column(Modifier.fillMaxSize()) {
                         // Hide the status header while the keyboard is open so the chat
                         // composer keeps enough height on short landscape screens.
                         val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-                        if (!imeVisible && !wide) {
+                        if (!imeVisible && !wide && !selected(Tab.Agent)) {
                             Row(
                                 Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 16.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -166,9 +166,17 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
                         }
                         CompositionLocalProvider(LocalWideLayout provides wide) {
                             NavHost(nav, startDestination = Tab.Agent.route, modifier = Modifier.weight(1f)) {
-                                composable(Tab.Dashboard.route) { DashboardScreen(vm, health, checklist) { open(Tab.Setup) } }
+                                composable(Tab.Dashboard.route) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                        Box(Modifier.widthIn(max = 1080.dp)) { DashboardScreen(vm, health, checklist) { open(Tab.Setup) } }
+                                    }
+                                }
                                 composable(Tab.Agent.route) { AgentScreen(vm) }
-                                composable(Tab.Setup.route) { SetupModelsScreen(vm) }
+                                composable(Tab.Setup.route) {
+                                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                                        Box(Modifier.widthIn(max = 1080.dp)) { SetupModelsScreen(vm) }
+                                    }
+                                }
                                 composable(Tab.Logs.route) { LogsSettingsScreen(vm) }
                             }
                         }
