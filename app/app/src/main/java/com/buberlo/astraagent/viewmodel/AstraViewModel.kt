@@ -36,6 +36,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -500,24 +501,71 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob =
             viewModelScope.launch {
-                try {
-                    api.streamTaskEvents(taskId = taskId, afterSeq = afterSeq).collect { event ->
-                        _agent.update { applyTaskEvent(it, event) }
+                var cursor = afterSeq
+                var attempt = 0
+                var unreachable = 0
+                var lastError: String? = null
+                while (isActive) {
+                    try {
+                        api.streamTaskEvents(taskId = taskId, afterSeq = cursor).collect { event ->
+                            _agent.update { applyTaskEvent(it, event) }
+                            attempt = 0
+                        }
+                        lastError = "Task stream ended before done or error"
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastError = e.message ?: "SSE disconnected"
                     }
-                    check(!_agent.value.isStreaming) { "Task stream ended before done or error" }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
+                    // Done/Error already arrived: a late transport error is irrelevant.
+                    if (!_agent.value.isStreaming) {
+                        lastError = null
+                        break
+                    }
+                    if (_agent.value.activeTaskId != taskId) return@launch
+                    cursor = maxOf(cursor, _agent.value.lastSeq)
+                    // The daemon keeps working while the stream is down; ask it whether the
+                    // task already finished before deciding to resume the stream.
+                    val detail =
+                        runCatching { withContext(Dispatchers.IO) { api.getTask(taskId) } }.getOrNull()
+                    ensureActive()
+                    if (detail != null && TaskStreamReconnect.isTerminal(detail.status)) {
+                        if (_agent.value.activeTaskId == taskId) {
+                            _agent.update {
+                                it.copy(
+                                    activeTaskStatus = detail.status,
+                                    timeline = buildTimelineFromDetail(detail),
+                                    lastSeq = maxOf(it.lastSeq, detail.events.maxOfOrNull { e -> e.seq } ?: 0),
+                                    isStreaming = false,
+                                    error = detail.error,
+                                )
+                            }
+                        }
+                        lastError = null
+                        break
+                    }
+                    attempt += 1
+                    // Keep retrying (capped backoff) while the daemon confirms the task is still
+                    // running; give up only when the daemon itself stays unreachable.
+                    unreachable = if (detail == null) unreachable + 1 else 0
+                    if (unreachable > TaskStreamReconnect.MAX_ATTEMPTS) break
+                    _agent.update {
+                        it.copy(error = "Stream interrupted, reconnecting (attempt " + attempt + ")…")
+                    }
+                    delay(TaskStreamReconnect.backoffMs(attempt))
+                    _agent.update { if (it.error?.startsWith("Stream interrupted") == true) it.copy(error = null) else it }
+                }
+                if (lastError != null && isActive && _agent.value.activeTaskId == taskId) {
                     _agent.update {
                         it.copy(
                             isStreaming = false,
-                            error = e.message ?: "SSE disconnected",
+                            error = lastError,
                             timeline =
                                 it.timeline +
                                     TimelineItem.ErrorCard(
-                                        itemId = "sse_err_${UUID.randomUUID()}",
+                                        itemId = "sse_err_" + UUID.randomUUID(),
                                         code = "stream_error",
-                                        message = e.message ?: "Task stream closed unexpectedly",
+                                        message = lastError ?: "Task stream closed unexpectedly",
                                     ),
                         )
                     }
@@ -1272,7 +1320,19 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
     return items
 }
 
+/** Reconnect policy for task SSE streams that drop while the daemon keeps working. */
+internal object TaskStreamReconnect {
+    const val MAX_ATTEMPTS = 8
+
+    /** Exponential backoff: 1 s, 2 s, 4 s, 8 s, then capped at 15 s. */
+    fun backoffMs(attempt: Int): Long = minOf(1_000L shl (attempt - 1).coerceIn(0, 4), 15_000L)
+
+    fun isTerminal(status: String): Boolean = status !in setOf("queued", "running", "pending")
+}
+
 internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUiState {
+    // Replayed frames after a reconnect must not duplicate tokens or tool cards.
+    if (event.seq > 0 && event.seq <= state.lastSeq) return state
     val nextSeq = maxOf(state.lastSeq, event.seq)
     val list = state.timeline.toMutableList()
     return when (event) {
