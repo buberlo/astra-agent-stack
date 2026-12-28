@@ -120,7 +120,8 @@ async def test_task_recall_and_save(astra_client, monkeypatch, incognito):
         result = json.loads(task["messages"][-2]["content"])
         assert ("incognito" in result.get("error", "")) == incognito
         assert worker.memory.search("secret")["total"] == int(not incognito)
-    assert systems[0].startswith("Custom")
+    assert systems[0].startswith("You are Astra,")
+    assert "\nCustom\n" in systems[0]
     assert ("<personal_memory>" in systems[0]) == (not incognito)
     assert systems[0].count("Coffee roast") == (0 if incognito else 5)
     assert "<personal_memory>" not in systems[-1]

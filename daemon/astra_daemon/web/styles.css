@@ -97,3 +97,54 @@ dialog::backdrop { background: #030609dc }
   #welcome { padding: .4rem 0 }
   .hero { height: 46px }
 }
+
+#bot-bar { display: none }
+#bot-sidebar { padding-bottom: 1rem; margin-bottom: 1rem; border-bottom: 1px solid var(--line) }
+#bot-sidebar h3 { margin-top: 0 }
+.bot-row { flex-wrap: nowrap; gap: 0; border-left: 2px solid transparent; border-radius: 8px }
+.bot-row.selected { background: var(--raised); border-color: var(--accent) }
+.bot-row button { background: transparent; padding: .5rem; border: 0; min-width: 0 }
+.bot-row button:first-child { flex: 1; display: flex; align-items: center; gap: .55rem; text-align: left }
+.bot-row button span:nth-child(2) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.bot-row button + button { color: var(--muted); font-size: .75rem }
+.bot-row button:hover, .running-dot { color: var(--accent) }
+#bot-sidebar .new-bot { margin-top: .6rem; width: 100% }
+.avatar {
+  display: inline-grid; place-items: center; flex: none; width: 32px; height: 32px;
+  color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-radius: 50%; overflow: hidden; white-space: nowrap; font-size: 1.15rem
+}
+.avatar svg { width: 65%; height: 65%; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round }
+#welcome-avatar .avatar { width: 68px; height: 68px; font-size: 2rem }
+#history-title, #welcome, #chips button, #bot-preview { overflow-wrap: anywhere }
+#history .active, #chips button:hover { color: var(--accent); border-color: var(--accent) }
+#composer:focus-within { border-color: var(--accent) }
+#send, #new { background: var(--accent) }
+#bot-editor { width: min(94vw, 520px); padding-bottom: 0; max-height: 92dvh }
+#bot-form label, #bot-form details, #bot-form fieldset { display: block; margin: .8rem 0 }
+#bot-form fieldset { border: 1px solid var(--line); border-radius: 12px; min-width: 0 }
+#bot-form legend, #bot-form output { color: var(--muted); font-size: .82rem }
+#bot-form output { float: right }
+#bot-form input:not([type=checkbox]), #bot-form select, #bot-form textarea {
+  display: block; margin-top: .25rem; width: 100%; color: white; background: var(--raised); padding: .5rem
+}
+#bot-form textarea:focus { box-shadow: inset 0 0 0 1px var(--cyan) }
+#bot-form .row label { flex: 1 1 100px; min-width: 0 }
+#bot-icons { display: grid; grid-template-columns: repeat(5, 1fr); gap: .3rem }
+#bot-icons button { display: grid; place-items: center; padding: .25rem; background: transparent }
+#bot-colors button { border-radius: 50%; width: 29px; height: 29px; padding: 0 }
+#bot-form [aria-pressed=true] { outline: 2px solid white; outline-offset: 1px }
+#bot-tools { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)) }
+#bot-tools label { margin: .2rem 0; cursor: pointer }
+#bot-tools input { vertical-align: middle; margin-right: .4rem }
+#bot-form summary { cursor: pointer }
+#bot-form footer { position: sticky; bottom: 0; background: var(--surface); padding: 1rem 0; border-top: 1px solid var(--line) }
+#bot-error, #bot-delete { color: #ffa5a5 }
+#bot-cancel { margin-left: auto }
+@media (max-width: 880px) {
+  #bot-sidebar { display: none }
+  #bot-bar { display: flex; flex-wrap: nowrap; padding: .45rem; gap: .3rem }
+  #bot-bar button, #bot-select { margin: 0; padding: .45rem; font-size: .82rem }
+  #bot-select { flex: 1; border-color: var(--accent) }
+  #bot-form footer button { padding: .45rem }
+}

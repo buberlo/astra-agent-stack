@@ -34,20 +34,22 @@ function lock() {
   $("main").hidden = true;
   $("#logout").hidden = true;
   $("#preview").close();
+  $("#bot-editor").close();
   $("#connection").textContent = "Locked";
   if (!$("#gate").open) $("#gate").showModal();
 }
 
-async function api(path, body) {
+async function api(path, body, method = body === undefined ? "GET" : "POST") {
   const response = await fetch("/api/" + path, {
     cache: "no-store",
+    method,
     ...(body === undefined ? {} : {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
     })
   });
   if (response.status === 401) lock();
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || response.statusText);
+  if (!response.ok) throw new Error(data.message || data.error || response.statusText);
   return data;
 }
 
@@ -57,6 +59,7 @@ async function connect() {
   $("#logout").hidden = /^(127\.|localhost$|\[::1\]$)/.test(location.hostname);
   $("#gate").close();
   $("main").hidden = false;
+  await refreshBots();
   await historyList();
 }
 
@@ -98,8 +101,231 @@ function drawer(open) {
 }
 $("#drawer").onclick = () => drawer(!$("aside").classList.contains("open"));
 
+const icons = ["spark", "android", "translate", "pen", "code", "book", "brain", "wrench", "chat", "star"];
+const colors = ["#38BDF8", "#34D399", "#A78BFA", "#FBBF24", "#FB7185", "#949EB0"];
+const profileLabels = {all: "All tools", coding: "Coding/APK", chat_only: "Chat only", memory: "Memory", custom: "Custom"};
+const drafts = new Map();
+let bots = [], botId = "astra", refreshId = 0, historyId = 0;
+
+function avatar({kind, value}, color) {
+  const node = el("span", "", "avatar");
+  node.style.setProperty("--accent", color);
+  if (kind === "emoji") node.textContent = value;
+  else {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const use = document.createElementNS(svg.namespaceURI, "use");
+    use.setAttribute("href", "#" + (["chat", "star"].includes(value) ? value + "-icon" : value));
+    svg.append(use);
+    node.append(svg);
+  }
+  return node;
+}
+
+function selectedBot() {
+  return bots.find(bot => bot.id === botId);
+}
+
+function renderBots() {
+  $("#bot-list").replaceChildren();
+  $("#bot-select").replaceChildren();
+  for (const bot of bots) {
+    const name = bot.archived ? "Archived bot · " + bot.name : bot.name;
+    const row = el("div", "", "bot-row row");
+    row.style.setProperty("--accent", bot.accent_color);
+    row.classList.toggle("selected", bot.id === botId);
+    const pick = button("", () => selectBot(bot.id));
+    pick.title = bot.description || name;
+    pick.append(avatar(bot.avatar, bot.accent_color), el("span", name));
+    if (bot.running_count) pick.append(el("small", "●", "running-dot"));
+    row.append(pick);
+    if (!bot.archived || bot.is_builtin) {
+      const edit = button(bot.archived ? "Reset" : "Edit", () => editBot(bot));
+      edit.setAttribute("aria-label", edit.textContent + " " + bot.name);
+      row.append(edit);
+    }
+    $("#bot-list").append(row);
+    const prefix = (bot.running_count ? "● " : "") + (bot.avatar.kind === "emoji" ? bot.avatar.value + " " : "");
+    $("#bot-select").append(new Option(prefix + name, bot.id, false, bot.id === botId));
+  }
+  const bot = selectedBot();
+  $("#chat").style.setProperty("--accent", bot.accent_color);
+  $("#mobile-avatar").replaceChildren(avatar(bot.avatar, bot.accent_color));
+  $("#welcome-avatar").replaceChildren(avatar(bot.avatar, bot.accent_color));
+  $("#welcome h1").textContent = bot.archived ? "Archived bot" : bot.name;
+  $("#welcome p").textContent = bot.archived ? "Choose an existing chat from history." : bot.description;
+  $("#new").hidden = bot.archived;
+  $("#composer").hidden = bot.archived && !taskId;
+  $("#edit-bot").hidden = bot.archived && !bot.is_builtin;
+  $("#edit-bot").textContent = bot.archived ? "Reset" : "Edit";
+  $("#history-title").textContent = "Chats · " + bot.name;
+  $("#prompt").placeholder = "Message " + bot.name + "…";
+  $("#prompt").setAttribute("aria-label", "Message " + bot.name);
+  $("#temp").placeholder = bot.temperature ?? "0.3";
+  $("#cap").placeholder = bot.max_tokens ?? "Default";
+  $("#chips").replaceChildren(...(bot.archived ? [] : bot.starter_prompts).map(prompt => button(prompt, () => {
+    $("#prompt").value = prompt;
+    $("#prompt").focus();
+  })));
+}
+
+async function refreshBots(select) {
+  const version = ++refreshId;
+  const [active, archived] = await Promise.all([api("bots"), api("bots?archived=1")]);
+  if (version !== refreshId) return;
+  const next = active.bots.concat(archived.bots.filter(b => b.chat_count || b.is_builtin)
+    .map(bot => ({...bot, archived: true})));
+  const changed = JSON.stringify(next) !== JSON.stringify(bots);
+  bots = next;
+  if (!selectedBot()) select ??= "astra";
+  if (select && select !== botId) return selectBot(select);
+  if (changed && taskId && selectedBot().archived && !selectedBot().chat_count) return selectBot("astra");
+  if (changed) renderBots();
+}
+
+async function selectBot(id) {
+  drafts.set(taskId || botId, $("#prompt").value);
+  $("#prompt").value = drafts.get(id) || "";
+  $("#temp").value = $("#cap").value = "";
+  taskId = null;
+  botId = id;
+  renderBots();
+  $("#history").replaceChildren();
+  const recent = await openTask(null);
+  if (recent?.length && botId === id && !taskId && !$("#prompt").value) {
+    const latest = recent.reduce((a, b) => a.updated_at >= b.updated_at ? a : b);
+    await openTask(latest.id);
+  }
+}
+
+$("#bot-select").onchange = event => selectBot(event.target.value);
+$("#edit-bot").onclick = () => editBot(selectedBot());
+for (const item of all(".new-bot")) item.onclick = () => editBot();
+setInterval(() => {
+  if (!document.hidden && !$("main").hidden && tab === "chat" && !$("#bot-editor").open) refreshBots();
+}, 5000);
+
+async function editBot(bot) {
+  const path = bot ? "bots/" + encode(bot.id) : "bots";
+  if (bot?.archived) {
+    if (confirm("Restore this bot with its default settings?")) {
+      await api(path + "/reset", {});
+      await refreshBots(bot.id);
+    }
+    return;
+  }
+  const {profiles, tools} = await api("bots/tool-profiles");
+  const dialog = $("#bot-editor"), form = $("#bot-form");
+  form.reset();
+  $("#bot-error").textContent = "";
+  $("#editor-title").textContent = bot ? "Edit Bot" : "New Bot";
+  $("#bot-name").value = bot?.name ?? "";
+  $("#bot-description").value = bot?.description ?? "";
+  $("#bot-system").value = bot?.system_prompt ?? "";
+  $("#bot-emoji").value = bot?.avatar.kind === "emoji" ? bot.avatar.value : "";
+  $("#bot-temp").value = bot?.temperature ?? "";
+  $("#bot-cap").value = bot?.max_tokens ?? "";
+  $("#bot-model").value = bot?.model_id ?? "";
+  $("#bot-memory").value = bot?.memory_mode ?? "inherit";
+  $("#bot-profile").replaceChildren(...profiles.map(p => new Option(profileLabels[p.id], p.id)));
+  $("#bot-profile").value = bot?.tool_profile ?? "all";
+  $("#bot-tools").replaceChildren(...tools.map(name => {
+    const label = el("label", "");
+    const check = el("input", "");
+    check.type = "checkbox";
+    check.value = name;
+    check.checked = bot?.allowed_tools?.includes(name) ?? false;
+    label.append(check, name);
+    return label;
+  }));
+  $("#bot-form details").open = false;
+  $("#bot-starters").replaceChildren(...Array.from({length: 4}, (_, i) => {
+    const input = el("input", "");
+    input.maxLength = 200;
+    input.placeholder = "Prompt " + (i + 1);
+    input.setAttribute("aria-label", input.placeholder);
+    input.value = bot?.starter_prompts[i] ?? "";
+    return input;
+  }));
+  let icon = bot?.avatar.kind === "icon" ? bot.avatar.value : "spark";
+  let color = bot?.accent_color ?? colors[0];
+  const choice = () => $("#bot-emoji").value.trim()
+    ? {kind: "emoji", value: $("#bot-emoji").value.trim()} : {kind: "icon", value: icon};
+  function previewBot() {
+    const current = choice();
+    $("#bot-preview").replaceChildren(avatar(current, color), el("b", $("#bot-name").value || "New Bot"),
+      el("small", $("#bot-description").value));
+    $("#prompt-count").textContent = $("#bot-system").value.length + " / 8000";
+    $("#bot-tools").hidden = $("#bot-profile").value !== "custom";
+    for (const item of all("#bot-icons button, #bot-colors button")) {
+      item.setAttribute("aria-pressed", String(item.title === color || (current.kind === "icon" && item.title === icon)));
+    }
+  }
+  function picker(value, action) {
+    const item = button("", () => { action(); previewBot(); });
+    item.type = "button";
+    item.title = value;
+    item.setAttribute("aria-label", value);
+    return item;
+  }
+  $("#bot-icons").replaceChildren(...icons.map(key => {
+    const item = picker(key, () => { icon = key; $("#bot-emoji").value = ""; });
+    item.append(avatar({kind: "icon", value: key}, colors[5]));
+    return item;
+  }));
+  $("#bot-colors").replaceChildren(...colors.map(value => {
+    const item = picker(value, () => color = value);
+    item.style.backgroundColor = value;
+    return item;
+  }));
+  form.oninput = previewBot;
+  previewBot();
+  $("#bot-reset").hidden = !bot?.is_builtin;
+  $("#chat-policy").hidden = $("#bot-delete").hidden = !bot || bot.id === "astra";
+  $("#bot-cancel").onclick = () => dialog.close();
+  async function commit(url, data, method) {
+    if ($("#bot-save").disabled) return;
+    $("#bot-save").disabled = true;
+    try {
+      const result = await api(url, data, method);
+      dialog.close();
+      await refreshBots(result.deleted ? "astra" : result.id);
+    } catch (error) {
+      if (dialog.open) $("#bot-error").textContent = error.message;
+      else notify(error.message);
+    } finally {
+      $("#bot-save").disabled = false;
+    }
+  }
+  $("#bot-delete").onclick = () => {
+    if (confirm("Delete this bot?")) commit(path + "?chats=" + $("#bot-chats").value, undefined, "DELETE");
+  };
+  $("#bot-reset").onclick = () => {
+    if (confirm("Replace this bot’s settings with the original defaults?")) commit(path + "/reset", {});
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    const profile = $("#bot-profile").value;
+    commit(path, {
+      name: $("#bot-name").value.trim(), description: $("#bot-description").value,
+      avatar: choice(), accent_color: color, system_prompt: $("#bot-system").value,
+      tool_profile: profile, memory_mode: $("#bot-memory").value,
+      allowed_tools: profile === "custom" ? Array.from(all("#bot-tools :checked"), node => node.value) : null,
+      temperature: $("#bot-temp").value ? $("#bot-temp").valueAsNumber : null,
+      max_tokens: $("#bot-cap").value ? $("#bot-cap").valueAsNumber : null,
+      model_id: $("#bot-model").value || null,
+      starter_prompts: Array.from(all("#bot-starters input"), node => node.value.trim()).filter(Boolean)
+    }, bot ? "PATCH" : "POST");
+  };
+  dialog.showModal();
+  dialog.scrollTop = 0;
+}
+
 async function historyList() {
-  const {tasks} = await api("tasks");
+  const version = ++historyId;
+  const {tasks} = await api("tasks?bot_id=" + encode(botId));
+  if (version !== historyId) return;
+  const activity = task => Number(["running", "queued"].includes(task.status));
+  tasks.sort((a, b) => activity(b) - activity(a));
   $("#history").replaceChildren(...tasks.map(task => {
     const item = button(task.title, () => openTask(task.id));
     item.title = task.title;
@@ -107,6 +333,7 @@ async function historyList() {
     return item;
   }));
   if (!tasks.length) $("#history").append(el("small", "Your chats will appear here."));
+  return tasks;
 }
 
 function running(value) {
@@ -131,16 +358,19 @@ function stats(metrics) {
 async function openTask(id) {
   chatStream?.close();
   drawer(false);
+  drafts.set(taskId || botId, $("#prompt").value);
   taskId = id;
+  $("#prompt").value = drafts.get(id || botId) || "";
+  $("#composer").hidden = selectedBot()?.archived && !id;
   $("#messages").replaceChildren();
   $("#welcome").hidden = Boolean(id);
   running(Boolean(id));
-  historyList();
   if (!id) {
-    $("#prompt").value = "";
-    $("#prompt").focus();
-    return;
+    if (!selectedBot()?.archived) $("#prompt").focus();
+    return historyList();
   }
+  historyList();
+  refreshBots();
   let task;
   try {
     task = await api("tasks/" + id);
@@ -194,10 +424,6 @@ function streamTask(id, after) {
 }
 
 $("#new").onclick = () => openTask(null);
-for (const chip of all("#chips button")) chip.onclick = () => {
-  $("#prompt").value = chip.textContent;
-  $("#prompt").focus();
-};
 $("#prompt").onkeydown = event => {
   if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
     event.preventDefault();
@@ -209,11 +435,15 @@ $("#composer").onsubmit = async event => {
   const prompt = $("#prompt").value.trim();
   if (!prompt || $("#send").disabled || $("#send").hidden) return;
   $("#send").disabled = true;
-  const options = {temperature: $("#temp").valueAsNumber, max_tokens: $("#cap").valueAsNumber};
+  const currentBot = botId, currentTask = taskId;
+  const options = {};
+  if ($("#temp").value) options.temperature = $("#temp").valueAsNumber;
+  if ($("#cap").value) options.max_tokens = $("#cap").valueAsNumber;
   try {
     const task = taskId
       ? await api("tasks/" + taskId + "/messages", {content: prompt, ...options})
-      : await api("tasks", {prompt, ...options});
+      : await api("tasks", {prompt, bot_id: botId, ...options});
+    if (botId !== currentBot || taskId !== currentTask) return;
     $("#prompt").value = "";
     await openTask(task.task_id);
   } finally {

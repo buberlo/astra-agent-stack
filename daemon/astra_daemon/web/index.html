@@ -14,6 +14,16 @@
     <path fill="#090A0D" d="M32 19 36 28 45 32 36 35 32 45 28 35 19 32 28 28Z"/>
     <circle cx="51" cy="12" r="3" fill="currentColor"/>
   </symbol>
+  <symbol id="spark" viewBox="0 0 64 64"><use href="#star" width="64" height="64"/></symbol>
+  <symbol id="android" viewBox="0 0 24 24"><path d="M3 16a9 9 0 0 1 18 0H3ZM7 8 4 4m13 4 3-4M8 12v1m8-1v1"/></symbol>
+  <symbol id="translate" viewBox="0 0 24 24"><path d="M2 6h12M8 3v3m4 0Q10 14 3 17m2-8 6 6m1 6 5-12 5 12m-8-4h6"/></symbol>
+  <symbol id="pen" viewBox="0 0 24 24"><path d="m3 21 1-5L17 3l4 4L8 20Zm11-15 4 4"/></symbol>
+  <symbol id="code" viewBox="0 0 24 24"><path d="m7 6-5 6 5 6m10-12 5 6-5 6M14 4l-4 16"/></symbol>
+  <symbol id="book" viewBox="0 0 24 24"><path d="M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14"/></symbol>
+  <symbol id="brain" viewBox="0 0 24 24"><path d="M12 5a3 3 0 0 0-6 1 4 4 0 0 0-2 7 4 4 0 0 0 1 6 4 4 0 0 0 7 0V5a3 3 0 0 1 6 1 4 4 0 0 1 2 7 4 4 0 0 1-1 6 4 4 0 0 1-7 0M6 6q0 3 2 3m10-3q0 3-2 3M5 19q0-4 3-4m11 4q0-4-3-4"/></symbol>
+  <symbol id="wrench" viewBox="0 0 24 24"><path d="M21 7a6 6 0 0 1-8 7l-7 7-3-3 7-7a6 6 0 0 1 7-8l-4 4 4 4Z"/></symbol>
+  <symbol id="chat-icon" viewBox="0 0 24 24"><path d="M3 4h18v13H9l-6 4ZM7 9h10M7 13h6"/></symbol>
+  <symbol id="star-icon" viewBox="0 0 24 24"><path d="m12 2 3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1Z"/></symbol>
 </svg>
 <header>
   <strong><svg class="logo"><use href="#star"/></svg>Astra</strong>
@@ -29,28 +39,36 @@
 <main hidden>
   <section id="chat">
     <aside>
+      <div id="bot-sidebar">
+        <h3>Bots</h3>
+        <div id="bot-list"></div>
+        <button class="new-bot">+ New Bot</button>
+      </div>
       <button id="new" class="primary">＋ New Chat</button>
-      <h3>History</h3>
+      <h3 id="history-title">History</h3>
       <div id="history"></div>
     </aside>
     <div class="conversation">
-      <button id="drawer" aria-expanded="false">☰ &nbsp; History</button>
+      <div id="bot-bar" class="row">
+        <button id="drawer" aria-expanded="false" aria-label="History">☰</button>
+        <span id="mobile-avatar"></span>
+        <select id="bot-select" aria-label="Select bot"></select>
+        <button id="edit-bot">Edit</button><button class="new-bot">+ New Bot</button>
+      </div>
       <div id="feed">
         <div id="welcome">
-          <svg class="hero"><use href="#star"/></svg>
-          <h1>What shall we build?</h1>
-          <p>Chat with Astra on your device.</p>
-          <div id="chips" class="row">
-            <button>Explore my workspace</button><button>Build a simple Android app</button><button>Check device health</button>
-          </div>
+          <div id="welcome-avatar"></div>
+          <h1></h1>
+          <p></p>
+          <div id="chips" class="row"></div>
         </div>
         <div id="messages"></div>
       </div>
       <form id="composer">
         <textarea id="prompt" rows="3" placeholder="Message Astra…" aria-label="Message Astra" required></textarea>
         <div class="row">
-          <label>Temperature <input id="temp" type="number" step=".1" min="0" max="2" value="0.3" required></label>
-          <label>Max tokens <input id="cap" type="number" min="1" max="131072" value="2048" required></label>
+          <label>Temperature <input id="temp" type="number" step="any" min="0" max="2" placeholder="0.3"></label>
+          <label>Max tokens <input id="cap" type="number" min="1" max="131072" placeholder="Default"></label>
           <button class="primary" id="send">Send ↑</button>
           <button id="stop" type="button" hidden>■ Stop</button>
         </div>
@@ -84,6 +102,45 @@
     <pre id="lines"></pre>
   </section>
 </main>
+<dialog id="bot-editor" aria-labelledby="editor-title">
+  <form id="bot-form">
+    <h2 id="editor-title">New Bot</h2>
+    <div class="row" id="bot-preview"></div>
+    <label>Name<input id="bot-name" maxlength="40" required></label>
+    <label>Description<input id="bot-description" maxlength="140"></label>
+    <fieldset><legend>Avatar</legend>
+      <div id="bot-icons"></div>
+      <label>Or enter an emoji<input id="bot-emoji" placeholder="Emoji"></label>
+    </fieldset>
+    <fieldset><legend>Accent color</legend><div class="row" id="bot-colors"></div></fieldset>
+    <label>System prompt <output id="prompt-count"></output>
+      <textarea id="bot-system" rows="4" maxlength="8000" placeholder="Use Astra’s default instructions"></textarea>
+    </label>
+    <label>Tool profile<select id="bot-profile"></select></label>
+    <div id="bot-tools" hidden></div>
+    <details><summary>Advanced settings</summary>
+      <div class="row">
+        <label>Temperature<input type="number" id="bot-temp" min="0" max="2" step="any" placeholder="Default"></label>
+        <label>Max tokens<input type="number" id="bot-cap" min="64" max="32768" placeholder="Default"></label>
+        <label>Memory mode<select id="bot-memory">
+          <option value="inherit">Inherit</option><option value="on">On</option><option value="off">Off</option>
+        </select></label>
+      </div>
+      <label>Model ID (reserved for future use)<input id="bot-model" maxlength="128" placeholder="Active model"></label>
+      <fieldset><legend>Starter prompts</legend><div id="bot-starters"></div></fieldset>
+    </details>
+    <label id="chat-policy">When deleting this bot<select id="bot-chats">
+      <option value="keep">Keep chats under Archived bot</option><option value="move_to_astra">Move chats to Astra</option>
+    </select></label>
+    <footer>
+      <div id="bot-error" role="alert"></div>
+      <div class="row">
+        <button type="button" id="bot-delete">Delete</button><button type="button" id="bot-reset">Reset</button>
+        <button type="button" id="bot-cancel">Cancel</button><button class="primary" id="bot-save">Save</button>
+      </div>
+    </footer>
+  </form>
+</dialog>
 <dialog id="preview"><form method="dialog"><button>Close</button></form><h2></h2><pre></pre></dialog>
 <dialog id="gate">
   <form id="login">
