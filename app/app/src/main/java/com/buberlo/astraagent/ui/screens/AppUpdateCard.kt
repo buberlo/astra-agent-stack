@@ -16,6 +16,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -36,133 +37,116 @@ fun AppUpdateCard(vm: AstraViewModel) {
         if (!state.checked && !state.checking) vm.checkForAppUpdate()
     }
 
-    AstraCard {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SectionTitle("App update")
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("Latest release", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
+            Text(
+                state.latestVersion ?: if (state.checking) "checking…" else "—",
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (state.updateAvailable) AstraPalette.Emerald else AstraPalette.Primary,
+            )
+        }
 
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Installed", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
-                Text(
-                    state.currentVersion.ifBlank { "?" },
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontFamily.Monospace,
+        state.releaseNotes?.let { notes ->
+            CollapsibleSection("Release notes") {
+                Text(notes, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
+            }
+        }
+
+        if (state.downloading) {
+            val pct = state.downloadPercent
+            if (pct != null) {
+                LinearProgressIndicator(
+                    progress = { pct / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AstraPalette.Cyan,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AstraPalette.Cyan,
                 )
             }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text("Latest release", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
-                Text(
-                    state.latestVersion ?: if (state.checking) "checking…" else "—",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontFamily.Monospace,
-                    color = if (state.updateAvailable) AstraPalette.Emerald else AstraPalette.Primary,
-                )
-            }
+            val total = state.totalBytes
+            Text(
+                text =
+                    AppUpdateLogic.formatBytes(state.downloadedBytes) +
+                        (if (total > 0L) " / " + AppUpdateLogic.formatBytes(total) else "") +
+                        (if (pct != null) " (${pct}%)" else ""),
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = FontFamily.Monospace,
+                color = AstraPalette.Secondary,
+            )
+        }
 
-            state.releaseNotes?.let { notes ->
-                Text(
-                    notes,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AstraPalette.Secondary,
-                )
+        state.statusMessage?.let { msg ->
+            Text(msg, style = MaterialTheme.typography.labelSmall, color = AstraPalette.Emerald)
+        }
+        state.error?.let { err ->
+            Text(err, style = MaterialTheme.typography.labelSmall, color = AstraPalette.Crimson)
+        }
+
+        WrapRow {
+            TextButton(
+                onClick = { vm.checkForAppUpdate() },
+                enabled = !state.checking && !state.downloading,
+            ) {
+                if (state.checking) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = AstraPalette.Primary,
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text("Check for updates")
             }
 
             if (state.downloading) {
-                val pct = state.downloadPercent
-                if (pct != null) {
-                    LinearProgressIndicator(
-                        progress = { pct / 100f },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AstraPalette.Cyan,
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AstraPalette.Cyan,
-                    )
-                }
-                val total = state.totalBytes
-                Text(
-                    text =
-                        AppUpdateLogic.formatBytes(state.downloadedBytes) +
-                            (if (total > 0L) " / " + AppUpdateLogic.formatBytes(total) else "") +
-                            (if (pct != null) " (${pct}%)" else ""),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = AstraPalette.Secondary,
-                )
-            }
-
-            state.statusMessage?.let { msg ->
-                Text(msg, style = MaterialTheme.typography.labelSmall, color = AstraPalette.Emerald)
-            }
-            state.error?.let { err ->
-                Text(err, style = MaterialTheme.typography.labelSmall, color = AstraPalette.Crimson)
-            }
-
-            WrapRow {
                 OutlinedButton(
-                    onClick = { vm.checkForAppUpdate() },
-                    enabled = !state.checking && !state.downloading,
+                    onClick = { vm.cancelAppUpdateDownload() },
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, AstraPalette.Outline),
                 ) {
-                    if (state.checking) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = AstraPalette.Primary,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text("Check for updates")
+                    Text("Cancel")
                 }
-
-                if (state.downloading) {
-                    OutlinedButton(
-                        onClick = { vm.cancelAppUpdateDownload() },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, AstraPalette.Outline),
-                    ) {
-                        Text("Cancel")
-                    }
-                } else if (state.needsInstallPermission) {
-                    Button(
-                        onClick = { vm.installDownloadedAppUpdate() },
-                        shape = RoundedCornerShape(10.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = AstraPalette.Amber,
-                                contentColor = AstraPalette.OnPrimary,
-                            ),
-                    ) {
-                        Text("Install update")
-                    }
-                } else if (state.updateAvailable && state.apkAvailable) {
-                    Button(
-                        enabled = !state.checking,
-                        onClick = {
-                            if (state.downloadedApk != null) vm.installDownloadedAppUpdate() else vm.downloadAndInstallAppUpdate()
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        colors =
-                            ButtonDefaults.buttonColors(
-                                containerColor = AstraPalette.Primary,
-                                contentColor = AstraPalette.OnPrimary,
-                            ),
-                    ) {
-                        Text(if (state.downloadedApk != null) "Install update" else "Download & install")
-                    }
+            } else if (state.needsInstallPermission) {
+                Button(
+                    onClick = { vm.installDownloadedAppUpdate() },
+                    shape = RoundedCornerShape(10.dp),
+                    colors =
+                        ButtonDefaults.buttonColors(
+                            containerColor = AstraPalette.Amber,
+                            contentColor = AstraPalette.OnPrimary,
+                        ),
+                ) {
+                    Text("Install update")
+                }
+            } else if (state.updateAvailable && state.apkAvailable) {
+                Button(
+                    enabled = !state.checking,
+                    onClick = {
+                        if (state.downloadedApk != null) vm.installDownloadedAppUpdate() else vm.downloadAndInstallAppUpdate()
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors =
+                        ButtonDefaults.buttonColors(
+                            containerColor = AstraPalette.Primary,
+                            contentColor = AstraPalette.OnPrimary,
+                        ),
+                ) {
+                    Text(if (state.downloadedApk != null) "Install update" else "Download & install")
                 }
             }
+        }
 
-            if (state.needsInstallPermission) {
-                OutlinedButton(
-                    onClick = { vm.openInstallPermissionSettings() },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, AstraPalette.Outline),
-                ) {
-                    Text("Open install permission settings")
-                }
+        if (state.needsInstallPermission) {
+            OutlinedButton(
+                onClick = { vm.openInstallPermissionSettings() },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, AstraPalette.Outline),
+            ) {
+                Text("Open install permission settings")
             }
         }
     }

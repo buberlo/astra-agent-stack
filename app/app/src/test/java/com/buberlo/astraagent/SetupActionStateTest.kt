@@ -51,7 +51,7 @@ class SetupActionStateTest {
             bootstrapActionState(true, false),
             llamaBuildActionState(true, false, true, false),
         )
-        assertEquals(listOf("Reinstall Termux", "Reinstall Termux:API", "Reinstall stack", "Rebuild llama-server"), actions.map { it.label })
+        assertEquals(listOf("Reinstall Termux", "Reinstall Termux:API", "Reinstall Background Engine", "Rebuild Local AI Engine"), actions.map { it.label })
         actions.forEach {
             assertEquals("Installed", it.statusLabel)
             assertEquals(SetupActionEmphasis.SECONDARY, it.emphasis)
@@ -177,7 +177,7 @@ class SetupActionStateTest {
         val state = externalAppsBannerState(allowExternalAppsEnabled = false)
         assertFalse(state.enabled)
         assertTrue(state.warning)
-        assertEquals("Enable allow-external-apps", state.title)
+        assertEquals("Allow Termux commands", state.title)
         assertEquals("Enable", state.buttonLabel)
         assertTrue(state.buttonEnabled)
         assertNull(state.statusPill)

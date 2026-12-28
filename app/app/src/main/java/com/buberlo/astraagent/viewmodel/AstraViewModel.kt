@@ -113,7 +113,7 @@ sealed interface TimelineItem {
 data class AgentUiState(
     val tasks: List<TaskSummary> = emptyList(),
     val activeTaskId: String? = null,
-    val activeTaskTitle: String = "New Task",
+    val activeTaskTitle: String = "New chat",
     val activeTaskStatus: String = "idle",
     val timeline: List<TimelineItem> = emptyList(),
     val isStreaming: Boolean = false,
@@ -173,7 +173,7 @@ data class SetupUiState(
 enum class LogSource(val apiValue: String, val label: String) {
     ALL("all", "All"),
     DAEMON("daemon", "Daemon"),
-    LLAMA("llama", "llama-server"),
+    LLAMA("llama", "llama"),
 }
 
 data class LogsUiState(
@@ -213,7 +213,10 @@ data class WorkspaceApksState(
     val pending: Pair<WorkspaceApk, File>? = null,
     val listError: String? = null,
     val installError: String? = null,
-)
+) {
+    val featured: WorkspaceApk?
+        get() = pending?.first ?: apks.maxByOrNull { it.modifiedAt }
+}
 
 class AstraViewModel(app: Application) : AndroidViewModel(app) {
     val prefs = AstraPreferences(app)
@@ -340,6 +343,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
+    fun stopAll() = serverAction { api.stopAll() }
+
     fun stopServer() = serverAction { api.stopServer() }
 
     fun restartServer() =
@@ -417,7 +422,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         _agent.update {
             it.copy(
                 activeTaskId = null,
-                activeTaskTitle = "New Task",
+                activeTaskTitle = "New chat",
                 activeTaskStatus = "idle",
                 timeline = emptyList(),
                 isStreaming = false,
@@ -841,7 +846,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 _setup.update {
                     it.copy(
                         fallbackBanner = null,
-                        statusMessage = "Sent '${action.label}' to Termux via RUN_COMMAND.",
+                        statusMessage = "Sent '${action.label}' to Termux.",
                         error = null,
                     )
                 }
@@ -855,7 +860,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             }
             TermuxCommandResult.TermuxNotInstalled -> {
                 _setup.update {
-                    it.copy(error = "Termux is not installed. Tap 'Install Termux (F-Droid)' in Step 1 first.")
+                    it.copy(error = "Termux is not installed. Install Termux in Setup first.")
                 }
                 false
             }

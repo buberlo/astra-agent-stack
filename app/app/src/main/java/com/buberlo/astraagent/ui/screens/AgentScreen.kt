@@ -1,6 +1,7 @@
 package com.buberlo.astraagent.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -32,12 +34,14 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.StopCircle
@@ -45,16 +49,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,16 +64,20 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.buberlo.astraagent.ui.starterPrompts
 import com.buberlo.astraagent.ui.theme.AstraPalette
+import com.buberlo.astraagent.ui.toolLabel
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.TimelineItem
 
@@ -79,8 +85,12 @@ import com.buberlo.astraagent.viewmodel.TimelineItem
 @Composable
 fun AgentScreen(vm: AstraViewModel) {
     val state by vm.agent.collectAsState()
-    LaunchedEffect(vm) { vm.refreshWorkspaceApks() }
-    var prompt by remember { mutableStateOf("") }
+    val apks by vm.workspaceApks.collectAsState()
+    val dashboard by vm.dashboard.collectAsState()
+    LaunchedEffect(dashboard.daemonReachable, state.isStreaming) {
+        if (dashboard.daemonReachable && !state.isStreaming) vm.loadWorkspaceFiles()
+    }
+    var prompt by rememberSaveable { mutableStateOf("") }
     var showTasksSheet by remember { mutableStateOf(false) }
     var showWorkspaceSheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -97,89 +107,44 @@ fun AgentScreen(vm: AstraViewModel) {
                 .fillMaxSize()
                 .padding(horizontal = if (LocalWideLayout.current) 48.dp else 0.dp),
     ) {
-        // Task switcher, workspace and cancellation
-        Surface(
-            color = AstraPalette.Surface,
-            modifier = Modifier.fillMaxWidth(),
+        Row(
+            Modifier.fillMaxWidth().height(48.dp).padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Box(Modifier.weight(1f)) {
                 Surface(
-                    modifier =
-                        Modifier
-                            .weight(1f)
-                            .clickable {
-                                vm.refreshTasks()
-                                showTasksSheet = true
-                            },
+                    onClick = {
+                        vm.refreshTasks()
+                        showTasksSheet = true
+                    },
                     color = AstraPalette.SurfaceVariant,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, AstraPalette.Outline),
+                    shape = CircleShape,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Icon(
-                            Icons.Default.History,
-                            contentDescription = "Tasks",
-                            tint = AstraPalette.Secondary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = state.activeTaskTitle,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = AstraPalette.Primary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Icon(
-                            Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            tint = AstraPalette.Muted,
-                            modifier = Modifier.size(16.dp),
-                        )
+                    Row(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(state.activeTaskTitle, Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Icon(Icons.Default.ExpandMore, "Task History", Modifier.size(18.dp))
                     }
                 }
-
-                // Workspace Inspector Button
-                OutlinedButton(
-                    onClick = {
-                        vm.closeWorkspaceFile()
-                        vm.loadWorkspaceFiles()
-                        showWorkspaceSheet = true
-                    },
-                    border = BorderStroke(1.dp, AstraPalette.Cyan.copy(alpha = 0.5f)),
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    Icon(
-                        Icons.Default.Folder,
-                        contentDescription = "Workspace",
-                        tint = AstraPalette.Cyan,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("Workspace", color = AstraPalette.Cyan, fontSize = 12.sp)
-                }
-
-                if (state.isStreaming) {
-                    IconButton(enabled = state.activeTaskId != null, onClick = { vm.cancelActiveTask() }) {
-                        Icon(
-                            Icons.Default.StopCircle,
-                            contentDescription = "Cancel Task",
-                            tint = AstraPalette.Crimson,
-                        )
+            }
+            IconButton(onClick = {
+                vm.startNewTask()
+                prompt = ""
+            }) { Icon(Icons.Default.Add, "New chat") }
+            IconButton(onClick = {
+                vm.closeWorkspaceFile()
+                vm.loadWorkspaceFiles()
+                vm.refreshWorkspaceApks()
+                showWorkspaceSheet = true
+            }) {
+                Box {
+                    Icon(Icons.Default.FolderOpen, "Workspace")
+                    if (!state.workspaceListing?.entries.isNullOrEmpty() || apks.featured != null) {
+                        Box(Modifier.align(Alignment.TopEnd).size(7.dp).background(AstraPalette.Cyan, CircleShape))
                     }
                 }
             }
         }
-        HorizontalDivider(color = AstraPalette.Outline, thickness = 1.dp)
 
         state.error?.takeUnless { it == (state.timeline.lastOrNull() as? TimelineItem.ErrorCard)?.message }?.let { message ->
             val reconnecting = message.startsWith("Stream interrupted")
@@ -197,25 +162,30 @@ fun AgentScreen(vm: AstraViewModel) {
 
         // Timeline
         if (state.timeline.isEmpty()) {
-            Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
-                contentAlignment = Alignment.Center,
+            val columns = if (LocalWideLayout.current) 2 else 1
+            Column(
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterVertically),
             ) {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "What would you like to build?",
-                        style = MaterialTheme.typography.titleLarge,
-                        color = AstraPalette.Primary,
-                    )
-                    Text(
-                        text = "Astra runs code and tools on this device.\nFind generated files in Workspace.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = AstraPalette.Secondary,
-                    )
-                    BuiltApksCard(vm)
+                Text("What can I help you build?", style = MaterialTheme.typography.headlineSmall)
+                Text("Runs privately on this device.", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
+                Spacer(Modifier.height(12.dp))
+                starterPrompts.chunked(columns).forEach { prompts ->
+                    Row(Modifier.widthIn(max = if (columns == 2) 640.dp else 360.dp).fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        prompts.forEach { starter ->
+                            Surface(
+                                onClick = { vm.sendAgentPrompt(starter.prompt) },
+                                enabled = !state.isStreaming,
+                                modifier = Modifier.weight(1f),
+                                shape = MaterialTheme.shapes.large,
+                                color = AstraPalette.SurfaceVariant,
+                            ) {
+                                Text(starter.label, Modifier.padding(14.dp), style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -234,20 +204,26 @@ fun AgentScreen(vm: AstraViewModel) {
                         is TimelineItem.ErrorCard -> ErrorCardView(item)
                     }
                 }
-                item { BuiltApksCard(vm) }
                 item { Spacer(Modifier.height(6.dp)) }
             }
         }
 
-        // Composer
-        HorizontalDivider(color = AstraPalette.Outline, thickness = 1.dp)
-        Surface(color = AstraPalette.Surface, modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
+        // Reserve room for the composer when the keyboard reduces the available height.
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val bannerHeight = (maxHeight - 96.dp).coerceIn(0.dp, 240.dp)
+            if (bannerHeight >= 48.dp) {
+                Box(Modifier.heightIn(max = bannerHeight).verticalScroll(rememberScrollState())) {
+                    BuiltApksCard(vm)
+                }
+            }
+        }
+        Surface(
+            color = AstraPalette.SurfaceVariant,
+            shape = RoundedCornerShape(28.dp),
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                TextField(
                     value = prompt,
                     onValueChange = { prompt = it },
                     modifier = Modifier.weight(1f),
@@ -264,9 +240,9 @@ fun AgentScreen(vm: AstraViewModel) {
                     maxLines = 4,
                     shape = RoundedCornerShape(24.dp),
                     colors =
-                        OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AstraPalette.Cyan,
-                            unfocusedBorderColor = AstraPalette.Outline,
+                        TextFieldDefaults.colors(
+                            focusedIndicatorColor = Color.Transparent,
+                            unfocusedIndicatorColor = Color.Transparent,
                             focusedContainerColor = AstraPalette.SurfaceVariant,
                             unfocusedContainerColor = AstraPalette.SurfaceVariant,
                         ),
@@ -287,7 +263,7 @@ fun AgentScreen(vm: AstraViewModel) {
                         containerColor = if (state.isStreaming) AstraPalette.Crimson else AstraPalette.Primary,
                         contentColor = AstraPalette.OnPrimary,
                     ),
-                    modifier = Modifier.size(56.dp),
+                    modifier = Modifier.size(40.dp),
                 ) {
                     if (state.isStreaming) {
                         Icon(Icons.Default.StopCircle, contentDescription = "Stop task")
@@ -323,6 +299,7 @@ fun AgentScreen(vm: AstraViewModel) {
                     Button(
                         onClick = {
                             vm.startNewTask()
+                            prompt = ""
                             showTasksSheet = false
                         },
                         shape = RoundedCornerShape(10.dp),
@@ -334,7 +311,7 @@ fun AgentScreen(vm: AstraViewModel) {
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("New Task")
+                        Text("New chat")
                     }
                 }
 
@@ -369,11 +346,6 @@ fun AgentScreen(vm: AstraViewModel) {
                                         },
                                 color = if (selected) AstraPalette.Cyan.copy(alpha = 0.08f) else AstraPalette.SurfaceVariant,
                                 shape = RoundedCornerShape(12.dp),
-                                border =
-                                    BorderStroke(
-                                        1.dp,
-                                        if (selected) AstraPalette.Cyan else AstraPalette.Outline,
-                                    ),
                             ) {
                                 Row(
                                     modifier = Modifier.padding(12.dp),
@@ -399,7 +371,6 @@ fun AgentScreen(vm: AstraViewModel) {
                                         Text(
                                             text = "${task.status} · turn ${task.currentTurn}",
                                             style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
                                             color = AstraPalette.Secondary,
                                         )
                                     }
@@ -489,7 +460,10 @@ private fun WorkspaceInspectorSheetContent(
                         Icon(Icons.Default.ContentCopy, contentDescription = "Copy file")
                     }
                 } else {
-                    IconButton(onClick = { vm.loadWorkspaceFiles() }) {
+                    IconButton(onClick = {
+                        vm.loadWorkspaceFiles()
+                        vm.refreshWorkspaceApks()
+                    }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Refresh workspace")
                     }
                 }
@@ -499,6 +473,11 @@ private fun WorkspaceInspectorSheetContent(
             }
         }
 
+        if (selectedFile == null) {
+            BuiltApksCard(vm, workspace = true)
+            val apkState by vm.workspaceApks.collectAsState()
+            apkState.listError?.let { Text(it, color = AstraPalette.Crimson) }
+        }
         state.workspaceError?.let { err ->
             Text(err, color = AstraPalette.Crimson, style = MaterialTheme.typography.bodySmall)
         }
@@ -515,7 +494,6 @@ private fun WorkspaceInspectorSheetContent(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     color = AstraPalette.Background,
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, AstraPalette.Outline),
                 ) {
                     if (selectedFile.isBinary) {
                         Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
@@ -571,7 +549,6 @@ private fun WorkspaceInspectorSheetContent(
                                         },
                                 color = AstraPalette.SurfaceVariant,
                                 shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, AstraPalette.Outline),
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
@@ -623,7 +600,6 @@ private fun UserBubbleView(item: TimelineItem.UserBubble) {
             modifier = Modifier.widthIn(max = maxWidth * 0.84f),
         ) {
             Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {
-                Text("You", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
                 Text(item.text, style = MaterialTheme.typography.bodyLarge)
             }
         }
@@ -635,84 +611,29 @@ private fun AssistantBubbleView(item: TimelineItem.AssistantBubble) {
     var reasoningExpanded by remember(item.itemId) { mutableStateOf(false) }
 
     Column(Modifier.fillMaxWidth().padding(4.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                "ASTRA",
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                color = AstraPalette.Cyan,
-            )
-            if (item.streaming) {
-                Text(
-                    "● streaming",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = AstraPalette.Emerald,
-                )
-            }
-        }
-
         if (item.reasoning.isNotBlank()) {
-            Surface(
-                color = AstraPalette.SurfaceVariant,
-                shape = RoundedCornerShape(10.dp),
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { reasoningExpanded = !reasoningExpanded },
-            ) {
-                Column(modifier = Modifier.padding(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            "Reasoning",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = AstraPalette.Secondary,
-                        )
-                        Icon(
-                            if (reasoningExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                            contentDescription = null,
-                            tint = AstraPalette.Muted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    AnimatedVisibility(visible = reasoningExpanded) {
-                        Text(
-                            text = item.reasoning,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = AstraPalette.Secondary,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
-                    }
-                }
+            Row(Modifier.clickable { reasoningExpanded = !reasoningExpanded }.padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                Text("Thought process", style = MaterialTheme.typography.labelMedium, color = AstraPalette.Secondary)
+                Icon(if (reasoningExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null,
+                    Modifier.size(16.dp), tint = AstraPalette.Secondary)
+            }
+            AnimatedVisibility(reasoningExpanded) {
+                Text(item.reasoning, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
             }
         }
-
-        val displayText = if (item.streaming) "${item.text}▌" else item.text
-        if (displayText.isNotBlank()) {
-            Text(
-                text = displayText,
-                style = MaterialTheme.typography.bodyLarge,
-                color = AstraPalette.Primary,
-            )
+        if (item.text.isNotBlank()) Text(item.text, style = MaterialTheme.typography.bodyLarge, lineHeight = 26.sp)
+        if (item.streaming) {
+            val pulse = rememberInfiniteTransition(label = "Streaming")
+            val alpha by pulse.animateFloat(0.3f, 1f, infiniteRepeatable(tween(700), RepeatMode.Reverse), label = "Opacity")
+            StatusDot(AstraPalette.Emerald.copy(alpha = alpha))
         }
-
         item.metrics?.let { m ->
+            var details by rememberSaveable { mutableStateOf(false) }
             Text(
-                text =
-                    "${"%.1f".format(m.genTokPerSec)} tok/s · ${m.completionTokens} tok · " +
-                        "${m.ttftMs} ms TTFT",
+                "%.1f tok/s".format(m.genTokPerSec) + if (details) " · ${m.completionTokens} tok · ${m.ttftMs} ms TTFT" else "",
+                Modifier.clickable { details = !details }.padding(vertical = 4.dp),
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
                 color = AstraPalette.Secondary,
             )
         }
@@ -732,107 +653,85 @@ private fun ToolCallCardView(
         else -> "No result" to AstraPalette.Secondary
     }
 
-    Surface(
-        color = AstraPalette.SurfaceVariant,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, AstraPalette.Outline),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(10.dp)) {
+    Column {
+        Surface(color = AstraPalette.SurfaceVariant, shape = CircleShape, onClick = { expanded = !expanded }) {
             Row(
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { expanded = !expanded },
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    Icons.Default.Build,
-                    contentDescription = null,
-                    tint = AstraPalette.Secondary,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = item.name,
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    color = AstraPalette.Primary,
-                    modifier = Modifier.weight(1f),
-                )
-                StatusPill(status, accent)
-                item.durationMs?.let { ms ->
+                if (item.inProgress) {
+                    CircularProgressIndicator(Modifier.size(14.dp), color = accent, strokeWidth = 2.dp)
+                } else {
+                    val icon = when (item.ok) {
+                        true -> Icons.Default.Check
+                        false -> Icons.Default.Close
+                        null -> Icons.Default.Build
+                    }
+                    Icon(icon, status, Modifier.size(16.dp), tint = accent)
+                }
+                Text(toolLabel(item.name, item.ok), Modifier.weight(1f, fill = false),
+                    style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                item.durationMs?.let {
+                    Text("$it ms", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
+                }
+                Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null, Modifier.size(16.dp))
+            }
+        }
+        AnimatedVisibility(visible = expanded) {
+            Column(
+                modifier = Modifier.padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("${item.name} · Arguments", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
+                    IconButton(
+                        onClick = {
+                            val combined =
+                                "Tool: ${item.name}\nArgs:\n${item.argumentsJson}\nResult:\n${item.resultJson ?: "(running)"}"
+                            vm.termuxBridge.copyToClipboard(item.name, combined)
+                        },
+                        modifier = Modifier.size(24.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = "Copy",
+                            tint = AstraPalette.Secondary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
+                Surface(
+                    color = AstraPalette.Background,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Text(
-                        text = "${ms} ms",
-                        style = MaterialTheme.typography.labelSmall,
+                        text = remember(item.argumentsJson) { formattedJson(item.argumentsJson) },
                         fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
                         color = AstraPalette.Secondary,
+                        modifier = Modifier.padding(8.dp),
                     )
                 }
-                Icon(
-                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = null,
-                    tint = AstraPalette.Muted,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-
-            AnimatedVisibility(visible = expanded) {
-                Column(
-                    modifier = Modifier.padding(top = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("ARGUMENTS", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
-                        IconButton(
-                            onClick = {
-                                val combined =
-                                    "Tool: ${item.name}\nArgs:\n${item.argumentsJson}\nResult:\n${item.resultJson ?: "(running)"}"
-                                vm.termuxBridge.copyToClipboard(item.name, combined)
-                            },
-                            modifier = Modifier.size(24.dp),
-                        ) {
-                            Icon(
-                                Icons.Default.ContentCopy,
-                                contentDescription = "Copy",
-                                tint = AstraPalette.Secondary,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                    }
+                item.resultJson?.let { res ->
+                    Text("Result", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
                     Surface(
                         color = AstraPalette.Background,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
-                            text = remember(item.argumentsJson) { formattedJson(item.argumentsJson) },
+                            text = remember(res) { formattedJson(res) },
                             fontFamily = FontFamily.Monospace,
                             fontSize = 11.sp,
-                            color = AstraPalette.Secondary,
+                            color = if (item.ok == false) AstraPalette.Crimson else AstraPalette.Primary,
                             modifier = Modifier.padding(8.dp),
                         )
-                    }
-                    item.resultJson?.let { res ->
-                        Text("RESULT", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
-                        Surface(
-                            color = AstraPalette.Background,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                text = remember(res) { formattedJson(res) },
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = if (item.ok == false) AstraPalette.Crimson else AstraPalette.Primary,
-                                modifier = Modifier.padding(8.dp),
-                            )
-                        }
                     }
                 }
             }
@@ -870,7 +769,6 @@ private fun StepChipView(item: TimelineItem.StepChip) {
             Text(
                 text = item.message.ifBlank { item.phase },
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
                 color = AstraPalette.Secondary,
             )
         }
@@ -889,7 +787,6 @@ private fun ErrorCardView(item: TimelineItem.ErrorCard) {
             Text(
                 "ERROR · ${item.code}",
                 style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
                 color = AstraPalette.Crimson,
             )
             Text(item.message, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Primary)

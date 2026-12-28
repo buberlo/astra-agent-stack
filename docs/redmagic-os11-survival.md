@@ -70,7 +70,7 @@ Set daemon keys in `~/.astra-agent-stack/config/daemon.json` or export environme
 | `llama_threads` | `THREADS` | 6 | Generation threads (`--threads`) |
 | `llama_threads_batch` | `THREADS_BATCH` | 6 | Prompt threads (`--threads-batch`) |
 | `enable_thinking` | `ASTRA_ENABLE_THINKING` | false | Set to true or export `ASTRA_ENABLE_THINKING=1` for agent reasoning. |
-| `default_max_tokens` | `ASTRA_DEFAULT_MAX_TOKENS` | 1024 | Per-completion cap. Use 0 or JSON `null` to omit the cap. |
+| `default_max_tokens` | `ASTRA_DEFAULT_MAX_TOKENS` | 2048 | Per-completion cap. Use 0 or JSON `null` to omit the cap. |
 
 Both launchers pass `--reasoning-budget 0` when supported. When the daemon starts the server with `enable_thinking` true, it omits that flag unless `LLAMA_REASONING_BUDGET` is set explicitly. For standalone launches, set `LLAMA_REASONING_BUDGET=off` to omit the flag or choose a positive token budget.
 
