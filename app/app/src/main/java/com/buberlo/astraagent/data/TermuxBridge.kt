@@ -136,14 +136,18 @@ object TermuxCommandHelper {
             "if [ -f \"\$candidate/astra_daemon/__main__.py\" ]; then ASTRA_DAEMON_DIR=\"\$candidate\"; break; fi; " +
             "done; " +
             // Do not kill a healthy daemon when no daemon sources can be found.
+            // Skip the restart instead of calling exit, so pasting the clipboard
+            // fallback into an interactive Termux shell does not close that shell.
             "if [ -z \"\$ASTRA_DAEMON_DIR\" ]; then " +
-            "echo \"Astra daemon sources not found in ~/.astra-agent-stack/repo or ~/astra-agent-stack\" " +
-            ">> \"\$HOME/.astra-agent-stack/logs/daemon.log\"; exit 1; fi; " +
+            "echo \"Astra daemon sources not found in ~/.astra-agent-stack/repo or ~/astra-agent-stack; daemon left unchanged\" " +
+            "| tee -a \"\$HOME/.astra-agent-stack/logs/daemon.log\"; " +
+            "else " +
             "tmux kill-session -t astra-daemon 2>/dev/null || true; " +
             "(termux-wake-lock && touch \"\$HOME/.astra-agent-stack/state/wakelock.active\") || true; " +
             "tmux new-session -d -s astra-daemon " +
             "\"export ASTRA_HOME=\\\"\$HOME/.astra-agent-stack\\\" PYTHONPATH=\\\"\$ASTRA_DAEMON_DIR\\\"; " +
-            "exec python -m astra_daemon >>\\\"\$HOME/.astra-agent-stack/logs/daemon.log\\\" 2>&1\""
+            "exec python -m astra_daemon >>\\\"\$HOME/.astra-agent-stack/logs/daemon.log\\\" 2>&1\"; " +
+            "fi"
 
     fun buildLlamaBuildCommand(): String =
         RESOLVE_REPO +

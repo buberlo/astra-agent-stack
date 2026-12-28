@@ -314,7 +314,7 @@ class AstraApiTest {
         // Termux command must look there before ~/astra-agent-stack.
         assertTrue(daemonCmd.contains("\$HOME/.astra-agent-stack/repo/daemon"))
         assertTrue(daemonCmd.indexOf("\$HOME/.astra-agent-stack/repo/daemon") < daemonCmd.indexOf("\$HOME/astra-agent-stack/daemon"))
-        assertTrue(daemonCmd.indexOf("exit 1") < daemonCmd.indexOf("tmux kill-session"))
+        assertTrue(daemonCmd.indexOf("daemon left unchanged") < daemonCmd.indexOf("tmux kill-session"))
         assertTrue(bootstrapCmd.contains("\$HOME/.astra-agent-stack/repo/termux/bootstrap.sh"))
         assertTrue(buildCmd.contains("\$HOME/.astra-agent-stack/repo"))
         assertTrue(TermuxCommandHelper.ENABLE_EXTERNAL_APPS_COMMAND.contains("allow-external-apps=true"))
