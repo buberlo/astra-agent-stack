@@ -80,6 +80,51 @@ async def mock_llama_app() -> web.Application:
             while request.transport and not request.transport.is_closing():
                 await asyncio.sleep(0.01)
             return resp
+        if any("bad_args" in (m.get("content") or "") for m in messages if m.get("role") == "user"):
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            if not tool_msgs:
+                # Truncated JSON arguments, as small local models sometimes emit.
+                chunk = {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_bad",
+                                        "function": {"name": "read_file", "arguments": '{"path": "notes.txt"'},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            elif "Invalid JSON" in (tool_msgs[-1].get("content") or ""):
+                prior = [m for m in messages if m.get("role") == "assistant" and m.get("tool_calls")]
+                # The replayed assistant tool call must carry valid JSON arguments.
+                json.loads(prior[-1]["tool_calls"][0]["function"]["arguments"])
+                assert tool_msgs[-1].get("tool_call_id") == "call_bad"
+                chunk = {
+                    "choices": [
+                        {
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_ok",
+                                        "function": {"name": "list_dir", "arguments": "{}"},
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            else:
+                chunk = {"choices": [{"delta": {"content": "Recovered after bad arguments."}}]}
+            await resp.write(f"data: {json.dumps(chunk)}\n\n".encode())
+            await resp.write(b"data: [DONE]\n\n")
+            return resp
+
         if "use_tool" in last_user:
             chunk = {
                 "choices": [
