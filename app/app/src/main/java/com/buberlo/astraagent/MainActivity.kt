@@ -5,13 +5,17 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.buberlo.astraagent.service.AstraForegroundService
+import com.buberlo.astraagent.service.InferenceAwake
 import com.buberlo.astraagent.ui.AstraRootApp
 import com.buberlo.astraagent.ui.theme.AstraTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -23,11 +27,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ensureNotificationPermission()
+        lifecycleScope.launch {
+            InferenceAwake.status.collect { work ->
+                if (work != null) window.addFlags(FLAG_KEEP_SCREEN_ON)
+                else window.clearFlags(FLAG_KEEP_SCREEN_ON)
+            }
+        }
         setContent {
             AstraTheme {
                 AstraRootApp()
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        InferenceAwake.windowStarted()
+    }
+
+    override fun onStop() {
+        InferenceAwake.windowStopped()
+        super.onStop()
     }
 
     private fun ensureNotificationPermission() {

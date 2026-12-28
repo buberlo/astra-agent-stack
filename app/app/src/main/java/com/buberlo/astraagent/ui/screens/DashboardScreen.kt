@@ -101,7 +101,7 @@ fun DashboardScreen(vm: AstraViewModel) {
                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
                         Text("Keep screen awake while tasks run", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            "Screen-off power policy caps CPU to ~30%; keeping the screen dimly on keeps full inference speed.",
+                            "Screen-off power limits can slow inference. If Astra is in the background, tap Keep awake in the notification to open a dim screen.",
                             style = MaterialTheme.typography.bodySmall,
                             color = AstraPalette.Secondary,
                         )
