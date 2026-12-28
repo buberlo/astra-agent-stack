@@ -28,16 +28,24 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class AstraForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var screenLock: PowerManager.WakeLock? = null
+    private lateinit var prefs: AstraPreferences
+    private lateinit var stopObserving: () -> Unit
     private lateinit var api: AstraApi
 
     override fun onCreate() {
         super.onCreate()
-        api = AstraApi(AstraPreferences(this))
+        prefs = AstraPreferences(this)
+        api = AstraApi(prefs)
+        stopObserving = prefs.observeKeepScreenAwake { enabled ->
+            if (!enabled) releaseScreenLock()
+        }
         acquireWakeLock()
         createChannel()
         startForegroundSpecialUse(buildNotification("Supervising local Astra daemon…"))
@@ -59,13 +67,13 @@ class AstraForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int) {
-        releaseWakeLock()
+        stopSupervision()
         _isRunning.value = false
         stopSelf(startId)
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        releaseWakeLock()
+        stopSupervision()
         _isRunning.value = false
         stopSelf(startId)
     }
@@ -73,8 +81,8 @@ class AstraForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
-        scope.cancel()
-        releaseWakeLock()
+        stopObserving()
+        stopSupervision()
         _isRunning.value = false
         super.onDestroy()
     }
@@ -92,13 +100,44 @@ class AstraForegroundService : Service() {
     private suspend fun pollStatusLoop() {
         val nm = getSystemService(NotificationManager::class.java)
         while (scope.isActive) {
-            val summary =
-                runCatching { api.fetchStatusSummary() }
-                    .getOrElse { "Daemon unreachable" }
+            val status = runCatching { api.status() }.getOrNull()
+            val summary = status?.let(api::statusSummary) ?: "Daemon unreachable"
+            val busy = prefs.keepScreenAwake && status != null &&
+                (status.benchmarkRunning || hasRunningTasksOrJobs())
+            // Serialize acquisition with preference changes and service shutdown.
+            withContext(Dispatchers.Main.immediate) {
+                if (busy && prefs.keepScreenAwake) renewScreenLock() else releaseScreenLock()
+            }
             _wakeLockHeld.value = wakeLock?.isHeld == true
             runCatching { nm.notify(NOTIFICATION_ID, buildNotification(summary)) }
             delay(5_000)
         }
+    }
+
+    private fun hasRunningTasksOrJobs(): Boolean {
+        // Chat turns run as daemon tasks. Throughput can reflect a previous generation.
+        return runCatching { api.listTasks().any { it.status == "running" } }.getOrDefault(false) ||
+            runCatching { api.listJobs(status = "running").isNotEmpty() }.getOrDefault(false)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun renewScreenLock() {
+        runCatching {
+            val lock = screenLock ?: getSystemService(PowerManager::class.java).newWakeLock(
+                PowerManager.SCREEN_DIM_WAKE_LOCK or PowerManager.ON_AFTER_RELEASE,
+                "AstraAgent::TaskScreen",
+            ).apply {
+                // Each poll replaces the timeout and a single release ends the hold.
+                setReferenceCounted(false)
+                screenLock = this
+            }
+            lock.acquire(10 * 60 * 1_000L)
+        }
+    }
+
+    private fun releaseScreenLock() {
+        runCatching { screenLock?.let { if (it.isHeld) it.release() } }
+        screenLock = null
     }
 
     private fun acquireWakeLock() {
@@ -118,7 +157,9 @@ class AstraForegroundService : Service() {
         }
     }
 
-    private fun releaseWakeLock() {
+    private fun stopSupervision() {
+        scope.cancel()
+        releaseScreenLock()
         runCatching {
             wakeLock?.let { if (it.isHeld) it.release() }
         }
