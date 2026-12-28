@@ -15,10 +15,21 @@ from yarl import URL
 
 from .android_sdk import build_android_apk
 from .config import DaemonConfig
+from .device_action import FIELDS, propose
+from .memory import CATEGORIES, MemoryStore
 from .shell_commands import COMMANDS, command_args
 from .system import battery_status, read_cpu, read_meminfo, read_thermal, summarize_zones
 
 SPECS = {
+    "memory_save": ("Remember personal information (1-500 characters). Optional comma-separated tags.", "content", "category tags"),
+    "memory_search": ("Search personal memories, default limit 5", "query", "limit"),
+    "memory_forget": ("Delete a saved memory by ID", "memory_id", ""),
+    "device_action": (
+        "Propose an action. Tell the user to tap Run on the card. Never claim execution. "
+        "params by action: copy_clipboard(text), set_alarm(hour,minute,message?), "
+        "create_calendar_event(title,start_iso,end_iso?,description?) using ISO-8601 datetimes, "
+        "open_url(url) HTTP(S) only, share_text(text,subject?).", "action params", "",
+    ),
     "build_android_apk": ("Compile and debug-sign an Android Java project in the workspace", "project_dir", "output_name"),
     "shell_exec": (
         "Run one workspace command: " + ", ".join(sorted(COMMANDS))
@@ -43,6 +54,15 @@ def tool_specs():
         for k in ["start_line", "max_lines", "max_entries", "max_matches", "max_bytes", "timeout_s"]
     }
     types.update({k: "boolean" for k in ["create_dirs", "recursive", "replace_all", "regex", "verbose"]})
+    schemas = {
+        "limit": {"type": "integer"},
+        "category": {"type": "string", "enum": list(CATEGORIES)},
+        "action": {"type": "string", "enum": list(FIELDS)},
+        "params": {"type": "object", "properties": {
+            key: {"type": "integer" if key in ("hour", "minute") else "string"}
+            for key in sorted(set.union(*FIELDS.values()))
+        }},
+    }
     return [
         {
             "type": "function",
@@ -52,7 +72,7 @@ def tool_specs():
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        k: {"type": types.get(k, "string")} for k in (required + " " + optional).split()
+                        k: schemas.get(k, {"type": types.get(k, "string")}) for k in (required + " " + optional).split()
                     },
                     "required": required.split(),
                 },
@@ -380,11 +400,22 @@ async def device_status(cfg, llama, verbose: bool = False):
     }
 
 
-async def run_tool(name, arguments, cfg=None, llama=None):
+async def run_tool(name, arguments, cfg=None, llama=None, *, memory=None, incognito=False, emit=None):
     try:
         cfg = cfg or DaemonConfig.load()
         if name not in SPECS:
             raise ValueError(f"Unknown tool: {name}")
+        if name.startswith("memory_"):
+            if incognito:
+                raise ValueError("Personal memory is disabled in incognito mode")
+            memory = memory or await asyncio.to_thread(MemoryStore, cfg.memory_db_path)
+            return await asyncio.to_thread(getattr(memory, name.removeprefix("memory_")), **arguments)
+        if name == "device_action":
+            proposal = propose(**arguments)
+            if emit is None:
+                raise ValueError("A task is required to propose a device action")
+            emit("device_action", params=arguments["params"], **proposal)
+            return dict(proposal, status="proposed", requires_user_tap=True)
         if name == "http_get":
             return await http_get(arguments, cfg.allow_private_http)
         if name == "device_status":

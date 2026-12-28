@@ -1,6 +1,17 @@
 package com.buberlo.astraagent.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.ui.platform.LocalContext
+import com.buberlo.astraagent.data.DeviceActionProposal
+import com.buberlo.astraagent.data.DeviceActionType
+import com.buberlo.astraagent.ui.runDeviceAction
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.BorderStroke
@@ -137,8 +148,32 @@ fun AgentScreen(vm: AstraViewModel) {
                     }
                 }
             }
+            var confirmMode by remember { mutableStateOf(false) }
+            FilterChip(
+                selected = state.incognito,
+                enabled = !state.isStreaming,
+                onClick = {
+                    if (state.activeTaskId == null) vm.startNewTask(!state.incognito) else confirmMode = true
+                },
+                leadingIcon = { Icon(Icons.Default.VisibilityOff, null, Modifier.size(16.dp)) },
+                label = { Text(if (state.incognito) "Incognito · On" else "Incognito") },
+            )
+            if (confirmMode) {
+                AlertDialog(
+                    onDismissRequest = { confirmMode = false },
+                    title = { Text(if (state.incognito) "Resume memory?" else "Pause memory?") },
+                    text = { Text("Switching modes starts a new chat. Your current chat stays in history.") },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmMode = false
+                            vm.startNewTask(!state.incognito)
+                        }) { Text("New chat") }
+                    },
+                    dismissButton = { TextButton(onClick = { confirmMode = false }) { Text("Cancel") } },
+                )
+            }
             IconButton(onClick = {
-                vm.startNewTask()
+                vm.startNewTask(state.incognito)
                 prompt = ""
             }) { Icon(Icons.Default.Add, "New chat") }
             IconButton(onClick = {
@@ -207,6 +242,9 @@ fun AgentScreen(vm: AstraViewModel) {
                 item { Spacer(Modifier.height(4.dp)) }
                 items(state.timeline, key = { it.itemId }) { item ->
                     when (item) {
+                        is TimelineItem.Confirmation -> if (item.proposal.id !in state.handledActions) {
+                            ConfirmationCard(item.proposal) { vm.handleAction(item.proposal.id) }
+                        }
                         is TimelineItem.UserBubble -> UserBubbleView(item)
                         is TimelineItem.AssistantBubble -> AssistantBubbleView(item)
                         is TimelineItem.ToolCallCard -> ToolCallCardView(item, vm)
@@ -245,7 +283,9 @@ fun AgentScreen(vm: AstraViewModel) {
                     modifier = Modifier.weight(1f),
                     placeholder = {
                         Text(
-                            if (state.activeTaskId == null) {
+                            if (state.incognito) {
+                                "Memory paused · Chat history saved"
+                            } else if (state.activeTaskId == null) {
                                 "Ask Astra to build or run something…"
                             } else {
                                 "Send follow-up reply…"
@@ -842,3 +882,33 @@ fun formatByteSize(bytes: Long): String =
         bytes >= 1_024L -> "%.1f KB".format(bytes / 1_024.0)
         else -> "$bytes B"
     }
+
+@Composable
+private fun ConfirmationCard(action: DeviceActionProposal, onHandled: () -> Unit) {
+    val context = LocalContext.current
+    val icon = when (action.type) {
+        DeviceActionType.COPY_CLIPBOARD -> Icons.Default.ContentCopy
+        DeviceActionType.SET_ALARM -> Icons.Default.Alarm
+        DeviceActionType.CREATE_CALENDAR_EVENT -> Icons.Default.CalendarToday
+        DeviceActionType.OPEN_URL -> Icons.Default.Link
+        DeviceActionType.SHARE_TEXT -> Icons.Default.Share
+    }
+    AstraCard(border = BorderStroke(1.dp, AstraPalette.Cyan.copy(alpha = 0.4f))) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Icon(icon, null, tint = AstraPalette.Cyan)
+                Text(action.summary, style = MaterialTheme.typography.titleSmall)
+            }
+            if (action.details.isNotBlank()) {
+                Text(
+                    action.details, Modifier.heightIn(max = 144.dp).verticalScroll(rememberScrollState()),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onHandled) { Text("Dismiss") }
+                Button(onClick = { if (context.runDeviceAction(action)) onHandled() }) { Text("Run") }
+            }
+        }
+    }
+}

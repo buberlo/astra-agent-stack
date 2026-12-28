@@ -12,7 +12,13 @@ from astra_daemon.tools import run_tool, tool_specs
 
 
 async def test_tools(cfg):
-    assert len(tool_specs()) == 9
+    names = [spec["function"]["name"] for spec in tool_specs()]
+    assert len(names) == len(set(names))
+    assert {
+        "build_android_apk", "shell_exec", "read_file", "write_file", "edit_file", "list_dir",
+        "search_files", "http_get", "device_status", "memory_save", "memory_search", "memory_forget",
+        "device_action",
+    } <= set(names)
 
     async def tool(name, **kwargs):
         return await run_tool(name, kwargs, cfg)
