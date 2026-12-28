@@ -86,6 +86,16 @@ fun DashboardScreen(vm: AstraViewModel) {
                         prominent = true,
                     )
                 }
+                if (state.daemonReachable) {
+                    state.system.throttledCpuRatio?.let { ratio ->
+                        Text(
+                            text = "CPU capped to ${"%.0f".format(ratio * 100)}% (screen off or power policy). " +
+                                "Generation may be ~5× slower. Keep the screen on for full speed.",
+                            color = AstraPalette.Amber,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
                 WrapRow {
                     MetaChip(backendDisplayLabel(state.llama.backend))
                     MetaChip("CTX ${state.llama.ctxSize}")

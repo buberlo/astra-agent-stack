@@ -21,6 +21,54 @@ def read_meminfo() -> dict[str, int]:
     return info
 
 
+def _frequency(path: Path) -> int | None:
+    try:
+        value = int(path.read_bytes())
+        return value if value > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def read_cpu(root: Path = Path("/sys/devices/system/cpu")) -> dict[str, Any]:
+    """Group cores by hardware maximum and give each cluster equal weight."""
+    groups = {}
+    try:
+        cores = sorted(root.glob("cpu[0-9]*"), key=lambda p: (len(p.name), p.name))
+    except OSError:
+        cores = []
+    for core in cores:
+        if not core.name[3:].isdigit():
+            continue
+        freq = core / "cpufreq"
+        maximum = _frequency(freq / "cpuinfo_max_freq")
+        cap = _frequency(freq / "scaling_max_freq")
+        if maximum is None or cap is None:
+            continue
+        groups.setdefault(maximum, []).append(
+            (int(core.name[3:]), cap, _frequency(freq / "scaling_cur_freq"))
+        )
+
+    clusters = []
+    ratios = []
+    for maximum, readings in groups.items():
+        cpus, caps, currents = zip(*readings)
+        cap = max(caps)
+        ratios.append(cap / maximum)
+        clusters.append({
+            "cpus": list(cpus),
+            "cpuinfo_max_khz": maximum,
+            "scaling_max_khz": cap,
+            "scaling_cur_khz": max(filter(None, currents), default=None),
+            "cap_ratio": round(cap / maximum, 4),
+        })
+    ratio = sum(ratios) / len(ratios) if ratios else None
+    return {
+        "clusters": clusters,
+        "cap_ratio": round(ratio, 4) if ratio is not None else None,
+        "throttled": ratio is not None and ratio < 0.6,
+    }
+
+
 THERMAL_ROOT = Path("/sys/class/thermal")
 
 # Linux thermal sysfs reports millidegrees Celsius.
