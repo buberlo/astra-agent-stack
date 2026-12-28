@@ -328,10 +328,11 @@ async def test_daemon_start_reattaches_and_api_reports_and_stops(cfg, tmp_path):
     finally:
         await client.close()
         await server.close()
-    # Graceful daemon shutdown stops llama-server (existing behaviour).
-    fake.proc.wait(timeout=5)
-    assert not fake.alive()
-    assert not port_open(port)
+    # Graceful daemon shutdown leaves llama-server running (re-attachable).
+    time.sleep(0.3)
+    assert fake.alive()
+    assert port_open(port)
+    assert (cfg.astra_home / "state" / "llama-server.json").exists()
 
 
 async def test_api_stop_and_restart_control_adopted_server(cfg, tmp_path):

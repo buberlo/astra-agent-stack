@@ -8,7 +8,9 @@
 # this script. It stages and verifies the tarball, backs up the current
 # ~/.astra-agent-stack/repo (keeping the last 2 backups), replaces the repo
 # contents in place, restarts only the daemon tmux session (the daemon is killed
-# with SIGKILL so its graceful-shutdown hook cannot stop llama-server), and
+# with SIGKILL: current daemons leave llama-server running on graceful shutdown,
+# but an older installed daemon or a rollback target may still stop it from its
+# cleanup hook, so SIGKILL keeps llama-server alive in every case), and
 # re-checks /api/health. If the new daemon does not become healthy, the backup
 # is restored and the previous daemon restarted.
 #
@@ -109,7 +111,9 @@ start_daemon() {
 
 stop_daemon() {
   if tmux has-session -t "$DAEMON_SESSION" 2>/dev/null; then
-    # SIGKILL so aiohttp does not run its cleanup (which stops llama-server).
+    # SIGKILL rather than SIGTERM: daemons before the shutdown decoupling stop
+    # llama-server from their aiohttp cleanup hook, and a rollback can restore
+    # such a daemon. SIGKILL skips that hook for old and new daemons alike.
     for pane_pid in $(tmux list-panes -t "$DAEMON_SESSION" -F '#{pane_pid}' 2>/dev/null); do
       # Also kill python children of a pane shell before the shell itself.
       for child in $(ps -A -o pid,ppid,args 2>/dev/null | awk -v p="$pane_pid" '$2 == p && $3 ~ /(^|\/)python[0-9.]*$/ && / -m astra_daemon( |$)/ { print $1 }'); do

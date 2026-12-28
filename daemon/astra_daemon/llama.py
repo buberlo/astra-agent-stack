@@ -251,6 +251,64 @@ class LlamaController:
         self.state.pid = None
 
 
+    async def detach(self) -> int | None:
+        """Daemon shutdown: release llama-server without stopping it.
+
+        The process keeps running and stays re-attachable through the state
+        file (refreshed here so the next daemon can verify pid, start time and
+        cmdline). Returns the pid left running, if any.
+        """
+        async with self._op_lock:
+            pid: int | None = None
+            if (
+                self._proc is not None
+                and self._proc.returncode is None
+                and await asyncio.to_thread(self.procs.info, self._proc.pid) is not None
+            ):
+                pid = self._proc.pid
+            elif self._external_pid is not None and await asyncio.to_thread(self._external_alive):
+                pid = self._external_pid
+            if pid is None:
+                return None
+            if self._proc is not None and self._proc.pid == pid:
+                self._disown_transport(self._proc)
+            # Keep the port the process actually listens on (it may differ from
+            # the configured URL if llama_server_url changed between runs).
+            info = await asyncio.to_thread(self.procs.info, pid)
+            actual_port = cmdline_port(info.cmdline) if info is not None else None
+            await asyncio.to_thread(
+                self._persist_state, pid, actual_port or port_of_url(self.cfg.llama_server_url)
+            )
+            logger.info("Leaving llama-server pid %s running after daemon shutdown", pid)
+            return pid
+
+    @staticmethod
+    def _disown_transport(proc: asyncio.subprocess.Process) -> None:
+        """Keep an owned llama-server alive when the daemon interpreter exits.
+
+        asyncio's subprocess transport kills a still-running child from
+        close()/__del__ when it is garbage-collected at interpreter shutdown.
+        Marking the transport closed skips that kill; the child is in its own
+        session (start_new_session=True) and is reparented to init.
+        """
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport._closed = True
+
+    async def shutdown(self) -> int | None:
+        """Daemon lifecycle cleanup.
+
+        By default llama-server is left running (see detach()). It is stopped
+        only when stop_llama_on_exit is enabled (config "stop_llama_on_exit" or
+        ASTRA_STOP_LLAMA_ON_EXIT). Explicit stops (/api/server/stop, stop-all)
+        call stop() directly.
+        """
+        if self.cfg.stop_llama_on_exit:
+            logger.info("stop_llama_on_exit enabled: stopping llama-server on daemon shutdown")
+            await self.stop()
+            return None
+        return await self.detach()
+
     # ---- persistence and re-attach -------------------------------------
 
     def _set_attachment(self, kind: str | None) -> None:
@@ -377,6 +435,9 @@ class LlamaController:
         self._set_attachment(kind)
         self._persist_state(info.pid, cmdline_port(info.cmdline) or port)
         logger.info("llama-server pid %s %s after daemon start", info.pid, kind)
+
+    async def health_answers(self) -> bool:
+        return await self._probe_health()
 
     async def _probe_health(self) -> bool:
         """True if something speaking llama-server's /health answers on the configured URL."""

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import signal
 import os
 import json
 import logging
@@ -36,6 +37,11 @@ class AstraApp:
         self.workspace = Workspace(cfg)
         self.benchmark_lock = asyncio.Lock()
         self.server_lock = asyncio.Lock()
+        # Set by POST /api/daemon/stop-all: llama-server must not be started
+        # again, and lifecycle cleanup stops it instead of leaving it running.
+        self.stop_all_requested = False
+        self._exit_scheduled = False
+        self._exit_handle: asyncio.TimerHandle | None = None
 
     def create_app(self) -> web.Application:
         app = web.Application(middlewares=[self._auth_middleware])
@@ -46,6 +52,7 @@ class AstraApp:
             web.get("/api/status", self.handle_status),
             web.post("/api/server/start", self.handle_server_start),
             web.post("/api/server/stop", self.handle_server_stop),
+            web.post("/api/daemon/stop-all", self.handle_stop_all),
             web.post("/api/server/restart", self.handle_server_start),
             web.get("/api/models", self.handle_models_list),
             web.post("/api/models/download", self.handle_models_download),
@@ -95,7 +102,13 @@ class AstraApp:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await self.llama.stop()
+            if self._exit_handle is not None:
+                # Already shutting down; do not signal this process again.
+                self._exit_handle.cancel()
+            if self.stop_all_requested:
+                await self.llama.stop()
+            else:
+                await self.llama.shutdown()
 
     async def handle_health(self, request):
         # Report cached tracking state only: /api/health must stay fast because
@@ -142,6 +155,8 @@ class AstraApp:
             kv = body.get("kv_cache") or self.cfg.default_kv_cache_type
             if backend not in ("cpu", "hexagon", "vulkan") or kv not in ("q4_0", "q8_0", "f16"):
                 raise ValueError("Invalid backend or cache type")
+            if self.stop_all_requested:
+                raise web.HTTPConflict(text="Daemon is stopping (stop-all)")
             state = await self.llama.start(
                 model=model,
                 backend=backend,
@@ -154,6 +169,33 @@ class AstraApp:
         async with self.server_lock:
             await self.llama.stop()
         return web.json_response({"ok": True})
+
+    def request_daemon_exit(self) -> None:
+        # SIGTERM makes aiohttp run its graceful shutdown (lifecycle cleanup).
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    async def handle_stop_all(self, request):
+        """Stop llama-server and then shut the daemon down ("Stop all")."""
+        async with self.server_lock:
+            if not self._exit_scheduled:
+                self.stop_all_requested = True
+                # Pick up a llama-server started outside the daemon since the last poll.
+                try:
+                    await self.llama.reattach()
+                    if self.llama.state.pid is None and await self.llama.health_answers():
+                        self.stop_all_requested = False
+                        raise web.HTTPConflict(
+                            text="llama-server answers on the configured port but its pid is unknown; not stopping"
+                        )
+                    await self.llama.stop()
+                except Exception:
+                    if not self._exit_scheduled:
+                        self.stop_all_requested = False
+                    raise
+                # Reply first, then terminate the daemon (once, even if retried).
+                self._exit_scheduled = True
+                self._exit_handle = asyncio.get_running_loop().call_later(0.2, self.request_daemon_exit)
+        return web.json_response({"ok": True, "llama_stopped": True, "daemon_stopping": True})
 
     def installed(self):
         names = {Path(url).name: mid for mid, url in CATALOG.items()}
