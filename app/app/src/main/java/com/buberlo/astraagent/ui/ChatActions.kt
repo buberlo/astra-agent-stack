@@ -15,6 +15,10 @@ internal fun toolLabel(name: String, success: Boolean?) = when (name) {
     "read_file" -> "Read file"
     "edit_file" -> if (success == true) "Edited file" else "Edit file"
     "build_android_apk" -> if (success == true) "Built Android APK" else "Build Android APK"
+    "memory_save" -> if (success == true) "Saved memory" else "Save memory"
+    "memory_search" -> "Search memories"
+    "memory_forget" -> "Forget memory"
+    "device_action" -> "Propose device action"
     "device_status" -> "Tablet status"
     "list_dir" -> "Workspace files"
     else -> name

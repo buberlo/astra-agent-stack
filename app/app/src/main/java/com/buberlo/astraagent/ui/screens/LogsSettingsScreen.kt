@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -23,6 +24,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import com.buberlo.astraagent.data.MemoryPage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.material.icons.filled.VerticalAlignBottom
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -251,6 +260,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
     }
 
     val settings: @Composable () -> Unit = {
+        MemoryManager(vm)
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionTitle("AI Engine & Performance")
@@ -487,6 +497,137 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 if (showLogs) logs() else settings()
             }
         }
+    }
+}
+
+@Composable
+private fun MemoryManager(vm: AstraViewModel) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var adding by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var page by remember { mutableStateOf<MemoryPage?>(null) }
+    var limit by remember(query) { mutableStateOf(50) }
+    var refresh by remember { mutableStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    fun change(block: suspend () -> Unit) {
+        busy = true
+        error = null
+        scope.launch {
+            try {
+                block()
+                refresh++
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error = e.message ?: "Could not update memory"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    AstraCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { SectionTitle("Personal memory") }
+                TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "Close" else "Manage") }
+            }
+            if (expanded) {
+                LaunchedEffect(query, refresh, limit) {
+                    page = null
+                    error = null
+                    if (query.isNotEmpty()) delay(250)
+                    try {
+                        page = vm.listMemories(query, limit)
+                    } catch (e: Exception) {
+                        if (e is CancellationException) throw e
+                        error = e.message ?: "Could not load memories"
+                    }
+                }
+                OutlinedTextField(
+                    value = query, onValueChange = { query = it }, singleLine = true,
+                    modifier = Modifier.fillMaxWidth(), label = { Text("Search memories") },
+                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val count = page?.let { "${it.items.size} of ${it.total}" } ?: ""
+                    Text(count, Modifier.weight(1f), color = AstraPalette.Secondary)
+                    Button(onClick = { adding = true }, enabled = !busy) { Text("Add memory") }
+                }
+                error?.let { Text(it, color = AstraPalette.Crimson) }
+                page?.let { result ->
+                    if (result.items.isEmpty()) Text("No memories found")
+                    LazyColumn(Modifier.heightIn(max = 320.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        items(result.items, key = { it.id }) { memory ->
+                            Row(Modifier.fillMaxWidth()) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Surface(shape = RoundedCornerShape(8.dp), color = AstraPalette.SurfaceVariant) {
+                                        Text(memory.category, Modifier.padding(6.dp), color = AstraPalette.Cyan,
+                                            style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    Text(memory.content)
+                                    if (memory.tags.isNotBlank()) {
+                                        Text(memory.tags, color = AstraPalette.Secondary, style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                                IconButton(enabled = !busy, onClick = { change { vm.deleteMemory(memory.id) } }) {
+                                    Icon(Icons.Default.Delete, "Delete memory")
+                                }
+                            }
+                        }
+                        if (result.items.size < result.total && limit < 500) {
+                            item { TextButton(onClick = { limit += 50 }) { Text("Show more") } }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (adding) {
+        var content by remember { mutableStateOf("") }
+        var tags by remember { mutableStateOf("") }
+        var category by remember { mutableStateOf("fact") }
+        var saveError by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!busy) adding = false },
+            title = { Text("Add memory") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(content, { content = it }, label = { Text("Memory (up to 500 characters)") }, maxLines = 5)
+                    WrapRow {
+                        listOf("fact", "preference", "project", "note").forEach { value ->
+                            FilterChip(category == value, { category = value }, label = { Text(value) })
+                        }
+                    }
+                    OutlinedTextField(tags, { tags = it }, label = { Text("Tags (optional, comma-separated)") })
+                    saveError?.let { Text(it, color = AstraPalette.Crimson) }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !busy && content.isNotBlank() && content.trim().length <= 500 && tags.length <= 500,
+                    onClick = {
+                        busy = true
+                        saveError = null
+                        scope.launch {
+                            try {
+                                vm.saveMemory(content, category, tags)
+                                query = ""
+                                adding = false
+                                refresh++
+                            } catch (e: Exception) {
+                                if (e is CancellationException) throw e
+                                saveError = e.message ?: "Could not save memory"
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
+                ) { Text("Save") }
+            },
+            dismissButton = { TextButton(enabled = !busy, onClick = { adding = false }) { Text("Cancel") } },
+        )
     }
 }
 

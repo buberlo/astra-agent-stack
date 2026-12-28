@@ -78,6 +78,7 @@ class TaskStore:
             """)
             for table, columns in {
                 "tasks": {
+                    "incognito": "INTEGER NOT NULL DEFAULT 0",
                     "title": "TEXT",
                     "system_prompt": "TEXT",
                     "current_turn": "INTEGER DEFAULT 1",
@@ -105,14 +106,14 @@ class TaskStore:
                 WHERE status IN ('queued','running')"""
             )
 
-    def create_task(self, prompt, title=None, system_prompt=None):
+    def create_task(self, prompt, title=None, system_prompt=None, incognito=False):
         task_id = str(uuid.uuid4())
         now = time.time()
         with self._connect() as conn:
             conn.execute(
-                """INSERT INTO tasks(id,status,title,prompt,system_prompt,created_at,updated_at)
-                VALUES (?,'running',?,?,?,?,?)""",
-                (task_id, title or prompt[:80], prompt, system_prompt, now, now),
+                """INSERT INTO tasks(id,status,title,prompt,system_prompt,incognito,created_at,updated_at)
+                VALUES (?,'running',?,?,?,?,?,?)""",
+                (task_id, title or prompt[:80], prompt, system_prompt, incognito, now, now),
             )
             self._user(conn, task_id, 1, prompt)
         return task_id
@@ -197,7 +198,7 @@ class TaskStore:
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             return None
-        return dict(row)
+        return dict(row, incognito=bool(row["incognito"]))
 
     def list_tasks(self, limit=50) -> list[dict[str, Any]]:
         with self._connect() as conn:

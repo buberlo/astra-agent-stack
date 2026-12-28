@@ -9,6 +9,7 @@ import com.buberlo.astraagent.data.ApkInstallResult
 import com.buberlo.astraagent.data.AppUpdateLogic
 import com.buberlo.astraagent.data.AppUpdater
 import com.buberlo.astraagent.data.AstraApi
+import com.buberlo.astraagent.data.DeviceActionProposal
 import com.buberlo.astraagent.data.AstraJobEvent
 import com.buberlo.astraagent.data.AstraLogEvent
 import com.buberlo.astraagent.data.AstraPreferences
@@ -111,6 +112,10 @@ sealed interface TimelineItem {
         val inProgress: Boolean = true,
     ) : TimelineItem
 
+    data class Confirmation(val proposal: DeviceActionProposal) : TimelineItem {
+        override val itemId = "action_${proposal.id}"
+    }
+
     data class StepChip(
         override val itemId: String,
         val phase: String,
@@ -125,6 +130,8 @@ sealed interface TimelineItem {
 }
 
 data class AgentUiState(
+    val incognito: Boolean = false,
+    val handledActions: Set<String> = emptySet(),
     val tasks: List<TaskSummary> = emptyList(),
     val activeTaskId: String? = null,
     val activeTaskTitle: String = "New chat",
@@ -503,11 +510,24 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun startNewTask() {
+    suspend fun listMemories(query: String, limit: Int = 50) =
+        withContext(Dispatchers.IO) { api.listMemories(query, limit) }
+
+    suspend fun saveMemory(content: String, category: String, tags: String) =
+        withContext(Dispatchers.IO) { api.saveMemory(content, category, tags) }
+
+    suspend fun deleteMemory(id: String) = withContext(Dispatchers.IO) { api.deleteMemory(id) }
+
+    fun handleAction(id: String) {
+        _agent.update { it.copy(handledActions = it.handledActions + id) }
+    }
+
+    fun startNewTask(incognito: Boolean = false) {
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
         _agent.update {
             it.copy(
+                incognito = incognito,
                 activeTaskId = null,
                 activeTaskTitle = "New chat",
                 activeTaskStatus = "idle",
@@ -531,6 +551,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     val stillRunning = detail.status == "running"
                     _agent.update {
                         it.copy(
+                            incognito = detail.incognito,
                             activeTaskId = detail.id,
                             activeTaskTitle = detail.title,
                             activeTaskStatus = detail.status,
@@ -553,6 +574,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         val text = input.trim()
         if (text.isEmpty() || _agent.value.isStreaming) return
 
+        val incognito = _agent.value.incognito
         val existingTaskId = _agent.value.activeTaskId
         val userBubble = TimelineItem.UserBubble(itemId = "user_${UUID.randomUUID()}", text = text)
         _agent.update {
@@ -568,7 +590,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 withContext(Dispatchers.IO) {
                     if (existingTaskId == null) {
-                        api.createTask(prompt = text)
+                        api.createTask(prompt = text, incognito = incognito)
                     } else {
                         api.sendTaskMessage(id = existingTaskId, content = text)
                     }
@@ -1492,7 +1514,9 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
         }
     }
 
-    for (msg in detail.messages) {
+    val actions = detail.events.filterIsInstance<AstraTaskEvent.DeviceAction>()
+        .distinctBy { it.proposal.id }.groupBy { it.turn }.toMutableMap()
+    for ((index, msg) in detail.messages.withIndex()) {
         when (msg.role) {
             "user" ->
                 items.add(
@@ -1531,7 +1555,11 @@ internal fun buildTimelineFromDetail(detail: TaskDetail): List<TimelineItem> {
                 }
             }
         }
+        if (detail.messages.getOrNull(index + 1)?.turn != msg.turn) {
+            actions.remove(msg.turn)?.forEach { items.add(TimelineItem.Confirmation(it.proposal)) }
+        }
     }
+    actions.values.flatten().forEach { items.add(TimelineItem.Confirmation(it.proposal)) }
 
     // The daemon persists tool messages only once the entire batch finishes.
     items.addAll(cards.values)
@@ -1642,6 +1670,11 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
     val nextSeq = maxOf(state.lastSeq, event.seq)
     val list = state.timeline.toMutableList()
     return when (event) {
+        is AstraTaskEvent.DeviceAction -> {
+            val card = TimelineItem.Confirmation(event.proposal)
+            if (list.none { it.itemId == card.itemId }) list.add(card)
+            state.copy(lastSeq = nextSeq, timeline = list)
+        }
         is AstraTaskEvent.Step -> {
             val lastIdx = list.lastIndex
             if (lastIdx >= 0 && list[lastIdx] is TimelineItem.StepChip) {

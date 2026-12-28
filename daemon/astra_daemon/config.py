@@ -51,6 +51,7 @@ class DaemonConfig:
     default_ctx_size: int = 8192
     default_kv_cache_type: str = "q8_0"
     db_path: Path | None = None
+    memory_db_path: Path | None = None
     workspace_dir: Path = field(
         default_factory=lambda: _expand(os.getenv("ASTRA_WORKSPACE", "~/astra-workspace"))
     )
@@ -58,6 +59,14 @@ class DaemonConfig:
     # Stop llama-server when the daemon shuts down gracefully. Default off:
     # llama-server keeps running and the next daemon re-attaches to it.
     stop_llama_on_exit: bool = False
+
+    @property
+    def data_dir(self) -> Path:
+        return self.astra_home / "data"
+
+    def __post_init__(self) -> None:
+        if self.memory_db_path is None:
+            self.memory_db_path = _expand(os.getenv("ASTRA_MEMORY_DB_PATH") or str(self.data_dir / "memory.db"))
 
     @classmethod
     def load(cls) -> DaemonConfig:
@@ -67,6 +76,7 @@ class DaemonConfig:
         if cfg_path.is_file():
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
         cap = os.getenv("ASTRA_DEFAULT_MAX_TOKENS", data.get("default_max_tokens", 2048))
+        memory_path = os.getenv("ASTRA_MEMORY_DB_PATH") or data.get("memory_db_path")
         cfg = cls(
             host=data.get("host", "127.0.0.1"),
             port=int(data.get("port", 8765)),
@@ -76,6 +86,7 @@ class DaemonConfig:
             llama_server_url=data.get("llama_server_url", "http://127.0.0.1:8080"),
             models_dir=_expand(data.get("models_dir", str(home / "models"))),
             astra_home=home,
+            memory_db_path=_expand(memory_path) if memory_path else None,
             workspace_dir=_expand(
                 os.getenv("ASTRA_WORKSPACE", data.get("workspace_dir", "~/astra-workspace"))
             ),

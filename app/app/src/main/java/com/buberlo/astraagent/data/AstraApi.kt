@@ -199,6 +199,20 @@ data class TaskMetrics(
     val elapsedMs: Long = 0L,
 )
 
+data class Memory(
+    val id: String, val category: String, val content: String, val tags: String,
+    val createdAt: String, val updatedAt: String,
+)
+
+data class MemoryPage(val items: List<Memory>, val total: Int)
+
+internal fun taskPayload(prompt: String, title: String? = null, incognito: Boolean = false) =
+    JSONObject().apply {
+        put("prompt", prompt)
+        put("incognito", incognito)
+        if (!title.isNullOrBlank()) put("title", title)
+    }
+
 data class TaskDetail(
     val id: String,
     val title: String,
@@ -210,6 +224,7 @@ data class TaskDetail(
     val messages: List<TaskMessage>,
     val events: List<AstraTaskEvent>,
     val metrics: TaskMetrics?,
+    val incognito: Boolean = false,
 )
 
 data class CreatedTask(
@@ -252,6 +267,12 @@ data class SseFrame(
 
 sealed interface AstraTaskEvent {
     val seq: Int
+
+    data class DeviceAction(
+        override val seq: Int,
+        val turn: Int,
+        val proposal: DeviceActionProposal,
+    ) : AstraTaskEvent
 
     data class Step(
         override val seq: Int,
@@ -390,6 +411,16 @@ class SseLineParser {
 }
 
 object AstraJsonParser {
+    fun parseMemory(obj: JSONObject) = Memory(
+        obj.getString("id"), obj.getString("category"), obj.getString("content"), obj.getString("tags"),
+        obj.getString("created_at"), obj.getString("updated_at"),
+    )
+
+    fun parseMemories(obj: JSONObject): MemoryPage {
+        val items = obj.getJSONArray("items")
+        return MemoryPage(List(items.length()) { parseMemory(items.getJSONObject(it)) }, obj.getInt("total"))
+    }
+
     fun parseRemoteInfo(json: JSONObject): RemoteAccessInfo {
         fun urls(key: String): List<String> {
             val array = json.optJSONArray(key) ?: return emptyList()
@@ -657,6 +688,7 @@ object AstraJsonParser {
             currentTurn = obj.optInt("current_turn", 1),
             result = obj.optNullableString("result"),
             error = obj.optNullableString("error"),
+            incognito = obj.optBoolean("incognito", false),
             messages = messages,
             events = events,
             metrics = metricsObj?.let { parseMetricsObject(it) },
@@ -709,6 +741,7 @@ object AstraJsonParser {
         val seq = payload.optInt("seq", fallbackSeq)
         val turn = payload.optInt("turn", 1)
         return when (eventType) {
+            "device_action" -> DeviceActionProposal.parse(payload)?.let { AstraTaskEvent.DeviceAction(seq, turn, it) }
             "step" ->
                 AstraTaskEvent.Step(
                     seq = seq,
@@ -1100,12 +1133,24 @@ class AstraApi(private val prefs: AstraPreferences) {
         return AstraJsonParser.parseTaskDetail(json)
     }
 
-    fun createTask(prompt: String, title: String? = null): CreatedTask {
-        val payload =
-            JSONObject().apply {
-                put("prompt", prompt)
-                if (!title.isNullOrBlank()) put("title", title)
-            }
+    fun listMemories(query: String = "", limit: Int = 50): MemoryPage {
+        val request = baseRequest("/api/memory", mapOf("q" to query, "limit" to limit.toString()))
+        return AstraJsonParser.parseMemories(executeJson(request.build()))
+    }
+
+    fun saveMemory(content: String, category: String, tags: String): Memory {
+        val body = JSONObject().put("content", content).put("category", category).put("tags", tags)
+        val request = baseRequest("/api/memory").post(body.toString().toRequestBody(jsonType))
+        return AstraJsonParser.parseMemory(executeJson(request.build()))
+    }
+
+    fun deleteMemory(id: String) {
+        require(id.matches(Regex("[a-zA-Z0-9_-]+")))
+        check(executeJson(baseRequest("/api/memory/$id").delete().build()).getBoolean("deleted"))
+    }
+
+    fun createTask(prompt: String, title: String? = null, incognito: Boolean = false): CreatedTask {
+        val payload = taskPayload(prompt, title, incognito)
         val json =
             executeJson(
                 baseRequest("/api/tasks")

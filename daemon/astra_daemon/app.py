@@ -90,6 +90,9 @@ class AstraApp:
             web.get("/api/jobs/{job_id}/stream", self.handle_job_stream),
             web.post("/api/jobs/{job_id}/cancel", self.handle_job_cancel),
             web.get("/api/logs/stream", self.handle_logs_stream),
+            web.get("/api/memory", self.list_memories),
+            web.post("/api/memory", self.save_memory),
+            web.delete("/api/memory/{id}", self.delete_memory),
             web.post("/api/tasks", self.handle_tasks_create),
             web.get("/api/tasks", self.handle_tasks_list),
             web.get("/api/tasks/{task_id}", self.handle_tasks_get),
@@ -511,6 +514,19 @@ class AstraApp:
     async def handle_logs_stream(self, request):
         return await stream_logs(request, self.cfg.astra_home / "logs")
 
+    async def list_memories(self, request):
+        result = await asyncio.to_thread(self.worker.memory.search, request.query.get("q", ""),
+                                         int(request.query.get("limit", 50)))
+        return web.json_response(result)
+
+    async def save_memory(self, request):
+        item = await asyncio.to_thread(self.worker.memory.save, **await body_json(request))
+        return web.json_response(item, status=200 if item["deduplicated"] else 201)
+
+    async def delete_memory(self, request):
+        result = await asyncio.to_thread(self.worker.memory.forget, request.match_info["id"])
+        return web.json_response(result, status=200 if result["deleted"] else 404)
+
     async def handle_tasks_create(self, request):
         body = await body_json(request)
         prompt = required(body, "prompt")
@@ -518,7 +534,10 @@ class AstraApp:
         for field in ("title", "system_prompt"):
             if body.get(field) is not None and not isinstance(body[field], str):
                 raise ValueError(f"{field} must be a string")
-        key = self.store.create_task(prompt, body.get("title"), body.get("system_prompt"))
+        incognito = body.get("incognito", False)
+        if not isinstance(incognito, bool):
+            raise ValueError("incognito must be a boolean")
+        key = self.store.create_task(prompt, body.get("title"), body.get("system_prompt"), incognito)
         self.worker.start(key, 1, **options)
         return web.json_response({"task_id": key, "turn": 1, "status": "running"}, status=201)
 
