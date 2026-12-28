@@ -158,6 +158,7 @@ data class SetupUiState(
     val deletingModelId: String? = null,
     val activeJobs: Map<String, JobUiState> = emptyMap(),
     val downloadingModels: Map<String, String> = emptyMap(), // modelId -> jobId
+    val modelErrors: Map<String, String> = emptyMap(), // modelId -> last failed/cancelled download message
     val fallbackBanner: FallbackBanner? = null,
     val statusMessage: String? = null,
     val error: String? = null,
@@ -832,6 +833,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun downloadModel(model: ModelInfo) {
         if (_setup.value.downloadingModels.containsKey(model.id)) return
+        _setup.update { it.copy(modelErrors = it.modelErrors - model.id) }
         startDaemonJob(
             kind = "download-model",
             title = "Download ${model.displayName}",
@@ -904,6 +906,17 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     watchJobStream(jobId, modelId)
                 }.onFailure { err ->
                     _setup.update { it.copy(error = "$title failed: ${err.message}") }
+                }
+        }
+    }
+
+    fun cancelJob(jobId: String) {
+        viewModelScope.launch {
+            runCatching { withContext(Dispatchers.IO) { api.cancelJob(jobId) } }
+                .onSuccess { cancelled ->
+                    if (!cancelled) _setup.update { it.copy(error = "Job is no longer running.") }
+                }.onFailure { err ->
+                    _setup.update { it.copy(error = "Cancel failed: " + err.message) }
                 }
         }
     }
@@ -994,7 +1007,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         _setup.update { state ->
                             // A newer job may own the lock by now; only release our own.
                             if (state.downloadingModels[modelId] == jobId) {
-                                state.copy(downloadingModels = state.downloadingModels - modelId)
+                                val finished = state.activeJobs[jobId]
+                                state.copy(
+                                    downloadingModels = state.downloadingModels - modelId,
+                                    modelErrors =
+                                        if (finished != null && finished.status != "running" && finished.status != "completed") {
+                                            state.modelErrors + (modelId to finished.message)
+                                        } else {
+                                            state.modelErrors - modelId
+                                        },
+                                )
                             } else {
                                 state
                             }
@@ -1378,11 +1400,22 @@ internal fun applyJobEvent(state: SetupUiState, jobId: String, ev: AstraJobEvent
                     status = ev.status,
                     exitCode = ev.exitCode,
                     percent = if (ev.status == "completed") 100f else current.percent,
-                    message = if (ev.status == "completed") "Completed" else "Failed (exit " + ev.exitCode + ")",
+                    message = jobDoneMessage(ev.status, ev.exitCode, current.logTail.lastOrNull()),
                 )
         }
     return state.copy(activeJobs = state.activeJobs + (jobId to updated))
 }
+
+/** Final card text; failures surface the script's last line (e.g. "Not enough free storage…"). */
+internal fun jobDoneMessage(status: String, exitCode: Int, lastLog: String?): String =
+    when (status) {
+        "completed" -> "Completed"
+        "cancelled" -> "Cancelled"
+        else -> {
+            val hint = lastLog?.trim()?.takeIf { it.isNotEmpty() }?.take(160)
+            if (hint != null) "Failed (exit $exitCode): $hint" else "Failed (exit $exitCode)"
+        }
+    }
 
 internal fun daemonJobTitle(kind: String, target: String?): String =
     when (kind) {

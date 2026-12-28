@@ -54,12 +54,31 @@ download_one() {
 
   # HEAD for size when possible
   local total=0
-  total=$(curl --proto '=https' -fsI -L "$url" | awk '/[Cc]ontent-[Ll]ength/ {n=$2} END {printf "%.0f",n+0}' | tr -d '\r' || echo 0)
+  total=$(curl --proto '=https' -fsI -L "$url" | awk '/^HTTP\// {n=0} /[Cc]ontent-[Ll]ength/ {n=$2} END {printf "%.0f",n+0}' | tr -d '\r' || echo 0)
 
   [[ "$total" =~ ^[0-9]+$ ]] || total=0
+
+  local have=0
+  if [[ -f "$partial" ]]; then
+    have=$(stat -c%s "$partial" 2>/dev/null || stat -f%z "$partial" 2>/dev/null || echo 0)
+  fi
+  if [[ "$total" -gt 0 ]]; then
+    # Refuse early instead of filling /data mid-download; keep 512 MiB headroom.
+    local need_kb=$(( (total - have) / 1024 + 524288 ))
+    local free_kb
+    free_kb=$({ df -Pk "$MODELS_DIR" 2>/dev/null || df -k "$MODELS_DIR" 2>/dev/null || true; } | awk 'NR==2 {print $4}' || true)
+    if [[ "$free_kb" =~ ^[0-9]+$ && "$free_kb" -lt "$need_kb" ]]; then
+      echo "Not enough free storage: need $((need_kb / 1024)) MiB incl. 512 MiB headroom, $((free_kb / 1024)) MiB free"
+      exit 3
+    fi
+  fi
+
   curl --proto '=https' -fsSL --continue-at - "$url" -o "$partial" &
   local curl_pid=$!
 
+  # Stop curl too when the daemon cancels the job (SIGTERM to the process group).
+  trap 'kill "$curl_pid" 2>/dev/null; exit 143' TERM INT
+  local prev=$have
   while kill -0 "$curl_pid" 2>/dev/null; do
     local cur=0
     if [[ -f "$partial" ]]; then
@@ -69,9 +88,11 @@ download_one() {
     if [[ "$total" -gt 0 ]]; then
       pct=$((cur * 100 / total))
     fi
-    progress "$model_id" "$pct" "Downloaded ${cur} bytes"
+    progress "$model_id" "$pct" "$(awk -v c="$cur" -v t="$total" -v r="$((cur - prev))"       'BEGIN { g = 1073741824; m = 1048576; s = sprintf("%.2f", c / g); if (t > 0) s = s sprintf(" / %.2f", t / g); printf "%s GB · %.1f MB/s", s, (r > 0 ? r : 0) / m }')"
+    prev=$cur
     sleep 1
   done
+  trap - TERM INT
   wait "$curl_pid"
 
   [[ "$(head -c 4 "$partial")" == GGUF ]] || { echo "Invalid GGUF download"; exit 1; }

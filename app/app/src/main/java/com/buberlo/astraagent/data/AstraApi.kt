@@ -1004,6 +1004,11 @@ class AstraApi(private val prefs: AstraPreferences) {
         )
     }
 
+    fun cancelJob(id: String): Boolean {
+        val json = executeJson(baseRequest("/api/jobs/$id/cancel").post("{}".toRequestBody(jsonType)).build())
+        return json.optBoolean("cancelled", false)
+    }
+
     fun cancelTask(id: String): Boolean {
         val json = executeJson(baseRequest("/api/tasks/$id/cancel").post("{}".toRequestBody(jsonType)).build())
         return json.optBoolean("cancelled", false)
