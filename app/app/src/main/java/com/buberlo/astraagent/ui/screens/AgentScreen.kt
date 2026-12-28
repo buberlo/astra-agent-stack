@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -212,15 +211,6 @@ fun AgentScreen(vm: AstraViewModel) {
             }
         }
 
-        // Reserve room for the composer when the keyboard reduces the available height.
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val bannerHeight = (maxHeight - 96.dp).coerceIn(0.dp, 240.dp)
-            if (bannerHeight >= 48.dp) {
-                Box(Modifier.heightIn(max = bannerHeight).verticalScroll(rememberScrollState())) {
-                    BuiltApksCard(vm)
-                }
-            }
-        }
         Surface(
             color = AstraPalette.SurfaceVariant,
             shape = RoundedCornerShape(28.dp),
@@ -486,7 +476,7 @@ private fun WorkspaceInspectorSheetContent(
         }
 
         if (selectedFile == null) {
-            BuiltApksCard(vm, workspace = true)
+            BuiltApksCard(vm)
             val apkState by vm.workspaceApks.collectAsState()
             apkState.listError?.let { Text(it, color = AstraPalette.Crimson) }
         }
