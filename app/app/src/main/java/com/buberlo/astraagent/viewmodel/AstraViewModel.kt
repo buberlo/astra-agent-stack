@@ -10,6 +10,7 @@ import com.buberlo.astraagent.data.AppUpdater
 import com.buberlo.astraagent.data.UpdateCheckResult
 import com.buberlo.astraagent.data.UpdateDownloadResult
 import com.buberlo.astraagent.data.AstraApi
+import com.buberlo.astraagent.data.DaemonSyncManager
 import com.buberlo.astraagent.data.AstraJobEvent
 import com.buberlo.astraagent.data.AstraLogEvent
 import com.buberlo.astraagent.data.AstraPreferences
@@ -228,8 +229,23 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     private var logStreamJob: Job? = null
     private val jobStreamJobs = mutableMapOf<String, Job>()
 
+    val daemonSync = DaemonSyncManager.state
+
+    /** Explicit "Update daemon": reinstall the daemon sources bundled in this APK. */
+    fun updateDaemonSources() {
+        DaemonSyncManager.request(getApplication(), force = true)
+    }
+
     init {
         refreshTermuxStatus()
+        DaemonSyncManager.autoSyncOnStart(app)
+        viewModelScope.launch {
+            DaemonSyncManager.state.collect { sync ->
+                if (!sync.inProgress && sync.phase == com.buberlo.astraagent.data.DaemonSyncPhase.DONE) {
+                    refreshStatus()
+                }
+            }
+        }
         viewModelScope.launch {
             AstraForegroundService.isRunning.collect { running ->
                 _dashboard.update { it.copy(appServiceRunning = running) }

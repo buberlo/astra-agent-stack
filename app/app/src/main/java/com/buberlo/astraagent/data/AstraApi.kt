@@ -25,6 +25,8 @@ data class HealthResponse(
     val ok: Boolean,
     val version: String,
     val latencyMs: Long,
+    /** Daemon process id (reported since daemon 1.4.0); 0 if unknown. */
+    val pid: Long = 0,
 )
 
 data class LlamaServerStatus(
@@ -754,6 +756,7 @@ class AstraApi(private val prefs: AstraPreferences) {
                 ok = json.optString("status") == "ok",
                 version = json.optString("version", ""),
                 latencyMs = elapsedMs,
+                pid = json.optLong("pid", 0L),
             )
         }.getOrElse {
             HealthResponse(ok = false, version = "", latencyMs = (System.nanoTime() - startNs) / 1_000_000L)

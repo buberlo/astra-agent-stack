@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import re
@@ -93,7 +94,7 @@ class AstraApp:
             await self.llama.stop()
 
     async def handle_health(self, request):
-        return web.json_response({"status": "ok", "version": __version__})
+        return web.json_response({"status": "ok", "version": __version__, "pid": os.getpid()})
 
     async def handle_status(self, request):
         system = await device_status(self.cfg, self.llama, verbose=True)

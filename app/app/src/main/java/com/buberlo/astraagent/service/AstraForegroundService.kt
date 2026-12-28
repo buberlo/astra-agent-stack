@@ -17,6 +17,7 @@ import com.buberlo.astraagent.MainActivity
 import com.buberlo.astraagent.R
 import com.buberlo.astraagent.data.AstraApi
 import com.buberlo.astraagent.data.AstraPreferences
+import com.buberlo.astraagent.data.DaemonSyncManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,6 +43,7 @@ class AstraForegroundService : Service() {
         startForegroundSpecialUse(buildNotification("Supervising local Astra daemon…"))
         _isRunning.value = true
         scope.launch { pollStatusLoop() }
+        DaemonSyncManager.autoSyncOnStart(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
