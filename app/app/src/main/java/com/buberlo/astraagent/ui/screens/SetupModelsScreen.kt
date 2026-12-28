@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
@@ -54,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -64,6 +66,7 @@ import com.buberlo.astraagent.data.TermuxCommandHelper
 import com.buberlo.astraagent.ui.SetupActionEmphasis
 import com.buberlo.astraagent.ui.SetupActionState
 import com.buberlo.astraagent.ui.bootstrapActionState
+import com.buberlo.astraagent.ui.externalAppsBannerState
 import com.buberlo.astraagent.ui.hasLiveServer
 import com.buberlo.astraagent.ui.llamaBuildActionState
 import com.buberlo.astraagent.ui.termuxAppActionState
@@ -76,6 +79,13 @@ fun SetupModelsScreen(vm: AstraViewModel) {
     val setup by vm.setup.collectAsState()
     val dash by vm.dashboard.collectAsState()
     var pendingAction by remember { mutableStateOf<TermuxAction?>(null) }
+    var externalAppsCopied by remember { mutableStateOf(false) }
+    LaunchedEffect(externalAppsCopied) {
+        if (externalAppsCopied) {
+            delay(2_500)
+            externalAppsCopied = false
+        }
+    }
 
     val runCommandPermissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -98,6 +108,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
             LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_RESUME) {
                     vm.refreshTermuxStatus()
+                    vm.refreshStatus()
                 }
             }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -251,11 +262,14 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                     }
                 }
 
-                // Compact 1-tap Enable allow-external-apps helper banner
+                // 1-tap Enable allow-external-apps helper banner. Once the daemon reports
+                // allow-external-apps=true it becomes a muted "Enabled" confirmation.
+                val externalApps = externalAppsBannerState(dash.allowExternalApps, externalAppsCopied)
+                val bannerAccent = if (externalApps.warning) AstraPalette.Amber else AstraPalette.Outline
                 Surface(
                     color = AstraPalette.SurfaceVariant,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, AstraPalette.Amber.copy(alpha = 0.4f)),
+                    border = BorderStroke(1.dp, bannerAccent.copy(alpha = if (externalApps.warning) 0.4f else 1f)),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
@@ -264,31 +278,50 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    externalApps.title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (externalApps.warning) AstraPalette.Amber else AstraPalette.Secondary,
+                                )
+                                externalApps.statusPill?.let { StatusPill(it, AstraPalette.Emerald) }
+                            }
                             Text(
-                                "Enable allow-external-apps",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = AstraPalette.Amber,
-                            )
-                            Text(
-                                "Copies one-liner & opens Termux so 1-tap RUN_COMMAND works.",
+                                externalApps.subtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = AstraPalette.Secondary,
                             )
                         }
+                        val buttonColor = if (externalApps.warning) AstraPalette.Amber else AstraPalette.Muted
                         OutlinedButton(
-                            onClick = { vm.copyEnableExternalAppsAndOpenTermux() },
+                            onClick = {
+                                vm.copyEnableExternalAppsAndOpenTermux()
+                                externalAppsCopied = true
+                            },
+                            enabled = externalApps.buttonEnabled,
                             shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, AstraPalette.Amber.copy(alpha = 0.6f)),
+                            border =
+                                BorderStroke(
+                                    1.dp,
+                                    if (externalApps.buttonEnabled) {
+                                        AstraPalette.Amber.copy(alpha = 0.6f)
+                                    } else {
+                                        AstraPalette.Muted.copy(alpha = 0.4f)
+                                    },
+                                ),
                         ) {
                             Icon(
-                                Icons.Default.ContentCopy,
+                                if (externalApps.enabled) Icons.Default.Check else Icons.Default.ContentCopy,
                                 contentDescription = null,
-                                tint = AstraPalette.Amber,
+                                tint = buttonColor,
                                 modifier = Modifier.size(14.dp),
                             )
                             Spacer(Modifier.width(4.dp))
-                            Text("Enable", color = AstraPalette.Amber, fontSize = 12.sp)
+                            Text(externalApps.buttonLabel, color = buttonColor, fontSize = 12.sp)
                         }
                     }
                 }

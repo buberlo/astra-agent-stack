@@ -3,6 +3,7 @@ package com.buberlo.astraagent
 import com.buberlo.astraagent.data.AstraJsonParser
 import com.buberlo.astraagent.data.DaemonSyncLogic
 import com.buberlo.astraagent.ui.daemonSyncActionState
+import com.buberlo.astraagent.ui.externalAppsBannerState
 import com.buberlo.astraagent.data.LlamaServerStatus
 import com.buberlo.astraagent.ui.SetupActionEmphasis
 import com.buberlo.astraagent.ui.bootstrapActionState
@@ -123,5 +124,43 @@ class SetupActionStateTest {
         val state = daemonSyncActionState(DaemonSyncLogic.Decision.UP_TO_DATE, true, true)
         assertEquals("Updating…", state.label)
         assertFalse(state.enabled)
+    }
+
+    @Test
+    fun externalAppsEnabledShowsMutedDisabledEnabledButton() {
+        val state = externalAppsBannerState(allowExternalAppsEnabled = true)
+        assertTrue(state.enabled)
+        assertFalse(state.warning)
+        assertEquals("Enabled", state.buttonLabel)
+        assertFalse(state.buttonEnabled)
+        assertEquals("Enabled", state.statusPill)
+        assertEquals("RUN_COMMAND is enabled in ~/.termux/termux.properties.", state.subtitle)
+    }
+
+    @Test
+    fun externalAppsEnabledIgnoresCopiedFeedback() {
+        val state = externalAppsBannerState(allowExternalAppsEnabled = true, copied = true)
+        assertEquals("Enabled", state.buttonLabel)
+        assertFalse(state.buttonEnabled)
+    }
+
+    @Test
+    fun externalAppsDisabledKeepsAmberEnablePrompt() {
+        val state = externalAppsBannerState(allowExternalAppsEnabled = false)
+        assertFalse(state.enabled)
+        assertTrue(state.warning)
+        assertEquals("Enable allow-external-apps", state.title)
+        assertEquals("Enable", state.buttonLabel)
+        assertTrue(state.buttonEnabled)
+        assertNull(state.statusPill)
+    }
+
+    @Test
+    fun externalAppsTapShowsCopiedFeedback() {
+        val state = externalAppsBannerState(allowExternalAppsEnabled = false, copied = true)
+        assertEquals("Copied", state.buttonLabel)
+        assertTrue(state.buttonEnabled)
+        assertTrue(state.warning)
+        assertTrue(state.subtitle.startsWith("Copied."))
     }
 }

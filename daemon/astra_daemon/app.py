@@ -22,6 +22,7 @@ from .lock import DaemonAlreadyRunning, acquire_singleton_lock
 from .logs import stream_logs
 from .models_catalog import CATALOG
 from .tasks import AgentWorker
+from .termux_props import allow_external_apps_enabled
 from .tools import Workspace, device_status, limit
 
 logger = logging.getLogger(__name__)
@@ -149,6 +150,7 @@ class AstraApp:
                 "models": self._scan_models(),
                 "benchmark_running": self.benchmark_lock.locked(),
                 "last_benchmark": latest[0] if latest else None,
+                "termux": {"allow_external_apps": allow_external_apps_enabled()},
             }
         )
 

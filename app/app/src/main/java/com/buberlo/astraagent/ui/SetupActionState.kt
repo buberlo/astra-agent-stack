@@ -105,3 +105,53 @@ fun daemonSyncActionState(
         emphasisOverride = if (upToDate || newer) SetupActionEmphasis.SECONDARY else SetupActionEmphasis.PRIMARY,
     )
 }
+
+/**
+ * "Enable allow-external-apps" banner in Setup step 1.
+ *
+ * The daemon reports whether `allow-external-apps=true` is the effective entry in
+ * ~/.termux/termux.properties. Once it is enabled the banner turns into a muted
+ * confirmation with a disabled "Enabled" button instead of the amber "Enable" prompt.
+ * While not enabled, a tap copies the one-liner and the button briefly reads "Copied"
+ * so the tap visibly responds even before Termux has been updated.
+ */
+data class ExternalAppsBannerState(
+    val enabled: Boolean,
+    val title: String,
+    val subtitle: String,
+    val buttonLabel: String,
+    val buttonEnabled: Boolean,
+    val warning: Boolean,
+    val statusPill: String?,
+)
+
+fun externalAppsBannerState(
+    allowExternalAppsEnabled: Boolean,
+    copied: Boolean = false,
+): ExternalAppsBannerState =
+    if (allowExternalAppsEnabled) {
+        ExternalAppsBannerState(
+            enabled = true,
+            title = "allow-external-apps",
+            subtitle = "RUN_COMMAND is enabled in ~/.termux/termux.properties.",
+            buttonLabel = "Enabled",
+            buttonEnabled = false,
+            warning = false,
+            statusPill = "Enabled",
+        )
+    } else {
+        ExternalAppsBannerState(
+            enabled = false,
+            title = "Enable allow-external-apps",
+            subtitle =
+                if (copied) {
+                    "Copied. Paste the one-liner in Termux and press Enter."
+                } else {
+                    "Copies one-liner & opens Termux so 1-tap RUN_COMMAND works."
+                },
+            buttonLabel = if (copied) "Copied" else "Enable",
+            buttonEnabled = true,
+            warning = true,
+            statusPill = null,
+        )
+    }

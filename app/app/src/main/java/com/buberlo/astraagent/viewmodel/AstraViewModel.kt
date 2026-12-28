@@ -63,6 +63,7 @@ data class DashboardUiState(
     val lastBenchmark: BenchmarkResult? = null,
     val busy: Boolean = false,
     val error: String? = null,
+    val allowExternalApps: Boolean = false,
 )
 
 // --- Agent Timeline & Workspace State ---
@@ -283,6 +284,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         system = status.system,
                         benchmarkRunning = benchmarkJob?.isActive == true || status.benchmarkRunning,
                         lastBenchmark = status.lastBenchmark ?: cur.lastBenchmark,
+                        allowExternalApps = status.allowExternalApps,
                         error = null,
                     )
                 }
@@ -300,6 +302,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         daemonReachable = false,
                         llama = LlamaServerStatus(),
+                        allowExternalApps = false,
                         error = err.message ?: "Daemon unreachable",
                     )
                 }

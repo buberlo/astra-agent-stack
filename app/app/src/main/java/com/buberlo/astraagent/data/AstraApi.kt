@@ -127,6 +127,8 @@ data class DaemonStatus(
     val models: List<ModelInfo> = emptyList(),
     val benchmarkRunning: Boolean = false,
     val lastBenchmark: BenchmarkResult? = null,
+    /** True when ~/.termux/termux.properties enables allow-external-apps (daemon >= 1.6.2). */
+    val allowExternalApps: Boolean = false,
 )
 
 data class TaskSummary(
@@ -414,6 +416,7 @@ object AstraJsonParser {
             models = models,
             benchmarkRunning = json.optBoolean("benchmark_running", false),
             lastBenchmark = lastBenchObj?.let { parseBenchmark(it) },
+            allowExternalApps = json.optJSONObject("termux")?.optBoolean("allow_external_apps", false) ?: false,
         )
     }
 
