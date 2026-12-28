@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.buberlo.astraagent.data.BenchmarkResult
+import com.buberlo.astraagent.BuildConfig
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
@@ -93,10 +94,10 @@ fun DashboardScreen(vm: AstraViewModel) {
                 )
                 Text(
                     text =
-                        if (state.daemonVersion.isNotBlank()) {
-                            "Daemon v${state.daemonVersion} · SM8750"
+                        if (state.daemonVersion.isNotBlank() && state.daemonReachable) {
+                            "Daemon v${state.daemonVersion} · App v${BuildConfig.VERSION_NAME} · SM8750"
                         } else {
-                            "RedMagic Astra · On-Device Stack"
+                            "Daemon offline · App v${BuildConfig.VERSION_NAME}"
                         },
                     style = MaterialTheme.typography.labelSmall,
                     color = AstraPalette.Muted,

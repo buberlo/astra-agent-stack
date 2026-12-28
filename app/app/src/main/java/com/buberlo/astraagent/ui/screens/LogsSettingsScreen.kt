@@ -516,6 +516,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
         }
 
         // In-app update from GitHub Releases
+        DaemonSyncCard(vm)
         AppUpdateCard(vm)
     }
 }

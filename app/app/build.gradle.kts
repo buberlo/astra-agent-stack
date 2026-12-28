@@ -107,3 +107,52 @@ dependencies {
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
 }
+
+// Bundle the daemon/Termux runtime sources (same file list as scripts/provision-astra-adb.sh)
+// and the sync script into the APK assets so the app can update ~/.astra-agent-stack/repo itself.
+val astraRepoRoot: File = rootProject.projectDir.parentFile
+val generatedAstraAssets = layout.buildDirectory.dir("generated/astraAssets")
+val packageDaemonSources =
+    tasks.register("packageDaemonSources") {
+        val daemonPy = fileTree(astraRepoRoot.resolve("daemon/astra_daemon")) { include("*.py") }
+        val termuxSh = fileTree(astraRepoRoot.resolve("termux")) { include("*.sh") }
+        val meta = files(
+            astraRepoRoot.resolve("daemon/pyproject.toml"),
+            astraRepoRoot.resolve("daemon/README.md"),
+        )
+        inputs.files(daemonPy, termuxSh, meta)
+        outputs.dir(generatedAstraAssets)
+        doLast {
+            val outDir = generatedAstraAssets.get().asFile
+            outDir.deleteRecursively()
+            outDir.mkdirs()
+            val names =
+                (daemonPy.files.map { "daemon/astra_daemon/${it.name}" } +
+                    listOf("daemon/pyproject.toml", "daemon/README.md") +
+                    termuxSh.files.map { "termux/${it.name}" }).sorted()
+            val process =
+                ProcessBuilder(
+                    listOf("tar", "-czf", outDir.resolve("astra-repo.tgz").absolutePath) + names,
+                ).directory(astraRepoRoot)
+                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .apply { environment()["COPYFILE_DISABLE"] = "1" }
+                    .start()
+            if (process.waitFor() != 0) {
+                throw GradleException("packageDaemonSources: tar failed")
+            }
+            astraRepoRoot.resolve("termux/sync-daemon-sources.sh")
+                .copyTo(outDir.resolve("sync-daemon-sources.sh"), overwrite = true)
+        }
+    }
+
+android {
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(generatedAstraAssets)
+        }
+    }
+}
+
+tasks.matching { it.name.matches(Regex("^(merge|package).*Assets$")) || it.name.contains("lint", ignoreCase = true) }
+    .configureEach { dependsOn(packageDaemonSources) }
+tasks.named("preBuild") { dependsOn(packageDaemonSources) }
