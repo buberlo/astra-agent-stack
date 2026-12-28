@@ -390,6 +390,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
             }
         }
     }, second = {
+        VoiceModelCard(vm)
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(
