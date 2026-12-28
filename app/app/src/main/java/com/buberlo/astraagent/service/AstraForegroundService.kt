@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.buberlo.astraagent.InferenceAwakeActivity
@@ -19,6 +20,7 @@ import com.buberlo.astraagent.R
 import com.buberlo.astraagent.data.AstraApi
 import com.buberlo.astraagent.data.AstraPreferences
 import com.buberlo.astraagent.data.DaemonSyncManager
+import com.buberlo.astraagent.data.hasFullScreenIntentAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -112,6 +114,8 @@ class AstraForegroundService : Service() {
                 InferenceAwake.update(work.takeIf { prefs.keepScreenAwake })
             }
             _wakeLockHeld.value = wakeLock?.isHeld == true
+            // The full-screen-intent app-op can change while the awake notification is showing.
+            withContext(Dispatchers.Main.immediate) { refreshAwakeNotificationAccess() }
             runCatching { nm.notify(NOTIFICATION_ID, buildNotification(summary)) }
             delay(5_000)
         }
@@ -132,26 +136,48 @@ class AstraForegroundService : Service() {
         // Let Android decide whether to launch or present a heads-up notification.
         InferenceAwake.notificationNeeded.collect { needed ->
             if (needed) {
-                val fullScreen = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE ||
-                    manager.canUseFullScreenIntent()
-                manager.notify(AWAKE_NOTIFICATION_ID, awakeNotification(fullScreen))
+                runCatching {
+                    manager.notify(AWAKE_NOTIFICATION_ID, awakeNotification(hasFullScreenIntentAccess()))
+                }
             } else {
+                awakeNotificationPosted = false
+                awakeNotificationFullScreen = null
                 manager.cancel(AWAKE_NOTIFICATION_ID)
             }
         }
     }
 
+    private var awakeNotificationPosted = false
+    private var awakeNotificationFullScreen: Boolean? = null
+
+    /** Re-posts the awake notification only when full-screen-intent access changed since it was posted. */
+    private fun refreshAwakeNotificationAccess() {
+        if (!awakeNotificationPosted || InferenceAwake.status.value == null) return
+        val fullScreen = hasFullScreenIntentAccess()
+        if (fullScreen != awakeNotificationFullScreen) {
+            val manager = getSystemService(NotificationManager::class.java)
+            // An in-place update with onlyAlertOnce would not fire a newly attached full-screen intent.
+            if (fullScreen) manager.cancel(AWAKE_NOTIFICATION_ID)
+            runCatching { manager.notify(AWAKE_NOTIFICATION_ID, awakeNotification(fullScreen)) }
+        }
+    }
+
     private fun awakeNotification(fullScreen: Boolean): Notification {
+        awakeNotificationPosted = true
+        awakeNotificationFullScreen = fullScreen
         val open = PendingIntent.getActivity(
             this,
             3,
             Intent(this, InferenceAwakeActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val text = awakeNotificationText(fullScreen)
+        if (!fullScreen) Log.w("AstraForegroundService", text)
         return NotificationCompat.Builder(this, AWAKE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Inference running")
-            .setContentText("Tap to keep the screen dim and awake.")
+            .setContentText(text)
+            .apply { if (!fullScreen) setStyle(NotificationCompat.BigTextStyle().bigText(text)) }
             .setContentIntent(open)
             .addAction(0, "Keep awake", open)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -258,3 +284,7 @@ class AstraForegroundService : Service() {
         val wakeLockHeld: StateFlow<Boolean> = _wakeLockHeld.asStateFlow()
     }
 }
+
+internal fun awakeNotificationText(fullScreen: Boolean): String =
+    if (fullScreen) "Tap to keep the screen dim and awake."
+    else "Full-screen intent not allowed: tap Keep awake to open the dim screen"

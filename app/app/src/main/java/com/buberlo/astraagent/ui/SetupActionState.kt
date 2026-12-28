@@ -106,16 +106,7 @@ fun daemonSyncActionState(
     )
 }
 
-/**
- * "Enable allow-external-apps" banner in Setup step 1.
- *
- * The daemon reports whether `allow-external-apps=true` is the effective entry in
- * ~/.termux/termux.properties. Once it is enabled the banner turns into a muted
- * confirmation with a disabled "Enabled" button instead of the amber "Enable" prompt.
- * While not enabled, a tap copies the one-liner and the button briefly reads "Copied"
- * so the tap visibly responds even before Termux has been updated.
- */
-data class ExternalAppsBannerState(
+data class SetupBannerState(
     val enabled: Boolean,
     val title: String,
     val subtitle: String,
@@ -125,12 +116,21 @@ data class ExternalAppsBannerState(
     val statusPill: String?,
 )
 
+/**
+ * "Enable allow-external-apps" banner in Setup step 1.
+ *
+ * The daemon reports whether `allow-external-apps=true` is the effective entry in
+ * ~/.termux/termux.properties. Once it is enabled the banner turns into a muted
+ * confirmation with a disabled "Enabled" button instead of the amber "Enable" prompt.
+ * While not enabled, a tap copies the one-liner and the button briefly reads "Copied"
+ * so the tap visibly responds even before Termux has been updated.
+ */
 fun externalAppsBannerState(
     allowExternalAppsEnabled: Boolean,
     copied: Boolean = false,
-): ExternalAppsBannerState =
+): SetupBannerState =
     if (allowExternalAppsEnabled) {
-        ExternalAppsBannerState(
+        SetupBannerState(
             enabled = true,
             title = "allow-external-apps",
             subtitle = "RUN_COMMAND is enabled in ~/.termux/termux.properties.",
@@ -140,7 +140,7 @@ fun externalAppsBannerState(
             statusPill = "Enabled",
         )
     } else {
-        ExternalAppsBannerState(
+        SetupBannerState(
             enabled = false,
             title = "Enable allow-external-apps",
             subtitle =
@@ -155,3 +155,22 @@ fun externalAppsBannerState(
             statusPill = null,
         )
     }
+
+fun fullScreenIntentBannerState(granted: Boolean) =
+    SetupBannerState(
+        enabled = granted,
+        title = "Full-screen intent (keep awake over lock screen)",
+        subtitle = if (granted) {
+            "Astra can open the dim awake screen over the lock screen."
+        } else {
+            "Without this permission, Astra can't automatically open the dim awake screen over the lock screen. " +
+                "Screen-off power limits can slow inference."
+        },
+        buttonLabel = if (granted) "Enabled" else "Allow",
+        buttonEnabled = !granted,
+        warning = !granted,
+        statusPill = if (granted) "Enabled" else null,
+    )
+
+fun showFullScreenIntentWarning(keepScreenAwake: Boolean, granted: Boolean) =
+    keepScreenAwake && !granted
