@@ -96,8 +96,14 @@ class TaskStore:
             conn.execute("""INSERT INTO task_messages(task_id,turn,role,content,created_at)
                 SELECT id,1,'assistant',result,updated_at FROM tasks WHERE result IS NOT NULL AND NOT EXISTS
                 (SELECT 1 FROM task_messages WHERE task_id=tasks.id AND role='assistant')""")
-            for table in ("tasks", "jobs"):
-                conn.execute(f"UPDATE {table} SET status='failed' WHERE status IN ('queued','running')")
+            conn.execute(
+                """UPDATE tasks SET status='failed',error=coalesce(error,'Interrupted: daemon restarted')
+                WHERE status IN ('queued','running')"""
+            )
+            conn.execute(
+                """UPDATE jobs SET status='failed',message='Interrupted: daemon restarted'
+                WHERE status IN ('queued','running')"""
+            )
 
     def create_task(self, prompt, title=None, system_prompt=None):
         task_id = str(uuid.uuid4())

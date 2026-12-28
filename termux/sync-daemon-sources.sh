@@ -106,7 +106,7 @@ start_daemon() {
   (termux-wake-lock && touch "$STATE_DIR/wakelock.active") >/dev/null 2>&1 || true
   printf -v run_cmd 'export ASTRA_HOME=%q PYTHONPATH=%q; exec %q -m astra_daemon >>%q 2>&1' \
     "$ASTRA_HOME" "$REPO/daemon" "$PYTHON" "$LOG_DIR/daemon.log"
-  tmux new-session -d -s astra-daemon bash -lc "$run_cmd"
+  env -u ASTRA_JOB_ID -u ASTRA_DAEMON_PID tmux new-session -d -s astra-daemon bash -lc "$run_cmd"
 }
 
 stop_daemon() {
