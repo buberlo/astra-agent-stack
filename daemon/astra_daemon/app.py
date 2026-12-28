@@ -65,6 +65,7 @@ class AstraApp:
             web.get("/api/benchmarks", self.handle_benchmarks),
             web.get("/api/jobs", self.handle_jobs_list),
             web.get("/api/jobs/{job_id}/stream", self.handle_job_stream),
+            web.post("/api/jobs/{job_id}/cancel", self.handle_job_cancel),
             web.get("/api/logs/stream", self.handle_logs_stream),
             web.post("/api/tasks", self.handle_tasks_create),
             web.get("/api/tasks", self.handle_tasks_list),
@@ -254,6 +255,7 @@ class AstraApp:
         if existing:
             return web.json_response({"job_id": existing, "existing": True})
         job_id = self.store.create_job(kind, target)
+        self.jobs.reserve(job_id)
         task = asyncio.create_task(self.jobs.run_script(job_id, script, args))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
@@ -282,9 +284,15 @@ class AstraApp:
 
     async def handle_jobs_list(self, request):
         status = request.query.get("status") or None
-        if status is not None and status not in ("running", "completed", "failed"):
+        if status is not None and status not in ("running", "completed", "failed", "cancelled"):
             raise ValueError("Invalid job status filter")
         return web.json_response({"jobs": self.store.list_jobs(status, limit(request.query.get("limit", 50), 500))})
+
+    async def handle_job_cancel(self, request):
+        job_id = request.match_info["job_id"]
+        if not self.store.job(job_id):
+            raise web.HTTPNotFound()
+        return web.json_response({"cancelled": self.jobs.cancel(job_id)})
 
     async def handle_job_stream(self, request):
         return await stream(request, self.jobs.broker, request.match_info["job_id"], self.store, job=True)

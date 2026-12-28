@@ -43,6 +43,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -458,7 +460,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                 // Active / Recent SSE Job Progress Cards
                 val nonModelJobs = setup.activeJobs.values.filter { it.kind != "download-model" }
                 nonModelJobs.forEach { job ->
-                    JobProgressCard(job)
+                    JobProgressCard(job, onCancel = { vm.cancelJob(job.jobId) })
                 }
             }
         }
@@ -504,10 +506,12 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                         ModelRowCard(
                             model = model,
                             downloadJob = downloadJob,
+                            lastError = setup.modelErrors[model.id],
                             deleting = setup.deletingModelId == model.id,
                             onDownload = { vm.downloadModel(model) },
                             onLoad = { vm.loadModel(model) },
                             onDelete = { vm.deleteModel(model) },
+                            onCancelDownload = { downloadJobId?.let { vm.cancelJob(it) } },
                         )
                     }
                 }
@@ -561,12 +565,13 @@ private fun PackageStatusChip(
 }
 
 @Composable
-private fun JobProgressCard(job: JobUiState) {
+private fun JobProgressCard(job: JobUiState, onCancel: () -> Unit) {
     var showLogs by remember(job.jobId) { mutableStateOf(false) }
     val accent =
         when (job.status) {
             "completed" -> AstraPalette.Emerald
             "failed" -> AstraPalette.Crimson
+            "cancelled" -> AstraPalette.Amber
             else -> AstraPalette.Cyan
         }
 
@@ -607,6 +612,9 @@ private fun JobProgressCard(job: JobUiState) {
                     fontFamily = FontFamily.Monospace,
                     color = accent,
                 )
+                if (job.status == "running") {
+                    TextButton(onClick = onCancel) { Text("Cancel", fontSize = 12.sp) }
+                }
                 Icon(
                     if (showLogs) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                     contentDescription = null,
@@ -646,10 +654,12 @@ private fun JobProgressCard(job: JobUiState) {
 private fun ModelRowCard(
     model: ModelInfo,
     downloadJob: JobUiState?,
+    lastError: String?,
     deleting: Boolean,
     onDownload: () -> Unit,
     onLoad: () -> Unit,
     onDelete: () -> Unit,
+    onCancelDownload: () -> Unit,
 ) {
     Surface(
         color = AstraPalette.SurfaceVariant,
@@ -718,6 +728,16 @@ private fun ModelRowCard(
                 }
             }
 
+            if (downloadJob == null && lastError != null) {
+                Text(
+                    text = lastError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = AstraPalette.Crimson,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
             if (downloadJob != null) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
@@ -739,6 +759,13 @@ private fun ModelRowCard(
                             fontFamily = FontFamily.Monospace,
                             color = AstraPalette.Cyan,
                         )
+                        if (downloadJob.status == "running") {
+                            TextButton(
+                                onClick = onCancelDownload,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier.height(24.dp),
+                            ) { Text("Cancel", fontSize = 12.sp) }
+                        }
                     }
                     LinearProgressIndicator(
                         progress = { (downloadJob.percent / 100f).coerceIn(0f, 1f) },

@@ -11,6 +11,39 @@ class JobRunner:
     def __init__(self, cfg, store):
         self.cfg, self.store = cfg, store
         self.broker = Broker()
+        self.procs = {}
+        self.pending = set()
+        self.cancelled = set()
+
+    def reserve(self, job_id):
+        """Mark a job as launched before its subprocess exists so an early cancel is honoured."""
+        self.pending.add(job_id)
+
+    def cancel(self, job_id):
+        """Stop a running job's whole process group; partial downloads stay resumable."""
+        proc = self.procs.get(job_id)
+        if proc is None:
+            if job_id in self.pending:
+                # Not spawned yet: run_script kills it right after spawn.
+                self.cancelled.add(job_id)
+                return True
+            return False
+        if proc.returncode is not None:
+            return False
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return False
+        self.cancelled.add(job_id)
+
+        # The group can outlive bash (e.g. a child ignoring SIGTERM holding stdout open).
+        asyncio.get_running_loop().call_later(5, lambda: self._kill_group(proc.pid))
+        return True
+
+    @staticmethod
+    def _kill_group(pid):
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(pid, signal.SIGKILL)
 
     async def run_script(self, job_id, script, args=None):
         proc = None
@@ -35,6 +68,12 @@ class JobRunner:
                     os.environ, ASTRA_HOME=str(self.cfg.astra_home), MODELS_DIR=str(self.cfg.models_dir)
                 ),
             )
+            self.procs[job_id] = proc
+            self.pending.discard(job_id)
+            if job_id in self.cancelled:
+                with suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGTERM)
+                asyncio.get_running_loop().call_later(5, lambda: self._kill_group(proc.pid))
             async for raw in proc.stdout:
                 line = raw.decode(errors="replace").rstrip()
                 if line.startswith("ASTRA_PROGRESS|"):
@@ -56,9 +95,15 @@ class JobRunner:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 await proc.communicate()
-            status = "completed" if code == 0 else "failed"
+            self.procs.pop(job_id, None)
+            self.pending.discard(job_id)
+            if job_id in self.cancelled:
+                self.cancelled.discard(job_id)
+                status = "cancelled"
+            else:
+                status = "completed" if code == 0 else "failed"
             self.store.update_job(
-                job_id, 100 if code == 0 else 0, f"exit {code}", status=status, exit_code=code
+                job_id, 100 if code == 0 else 0, f"{status} (exit {code})", status=status, exit_code=code
             )
             emit("done", status=status, exit_code=code)
 
