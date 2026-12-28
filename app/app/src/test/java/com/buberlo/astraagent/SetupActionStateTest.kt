@@ -6,6 +6,7 @@ import com.buberlo.astraagent.ui.daemonSyncActionState
 import com.buberlo.astraagent.ui.externalAppsBannerState
 import com.buberlo.astraagent.data.LlamaServerStatus
 import com.buberlo.astraagent.ui.SetupActionEmphasis
+import com.buberlo.astraagent.ui.androidSdkActionState
 import com.buberlo.astraagent.ui.bootstrapActionState
 import com.buberlo.astraagent.ui.hasLiveServer
 import com.buberlo.astraagent.ui.llamaBuildActionState
@@ -15,6 +16,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SetupActionStateTest {
+    @Test
+    fun androidSdkActionsCoverInstallReinstallAndBusyStates() {
+        val missing = androidSdkActionState(installed = false, busy = false)
+        assertEquals("Install Android SDK", missing.label)
+        assertEquals("Missing", missing.statusLabel)
+        assertEquals(SetupActionEmphasis.PRIMARY, missing.emphasis)
+        assertTrue(missing.enabled)
+        assertFalse(missing.requiresConfirmation)
+
+        val installed = androidSdkActionState(installed = true, busy = false)
+        assertEquals("Reinstall Android SDK", installed.label)
+        assertEquals("Installed", installed.statusLabel)
+        assertEquals(SetupActionEmphasis.SECONDARY, installed.emphasis)
+        assertTrue(installed.enabled)
+        assertTrue(installed.requiresConfirmation)
+        assertTrue(installed.confirmation.contains("signing key"))
+
+        for (previous in listOf(missing, installed)) {
+            val running = androidSdkActionState(previous.installed, busy = true)
+            assertFalse(running.enabled)
+            assertTrue(running.busy)
+            assertEquals("Installing…", running.label)
+            assertEquals(previous.emphasis, running.emphasis)
+            assertEquals(previous.requiresConfirmation, running.requiresConfirmation)
+        }
+    }
+
     @Test
     fun installedActionsNeedConfirmation() {
         val actions = listOf(

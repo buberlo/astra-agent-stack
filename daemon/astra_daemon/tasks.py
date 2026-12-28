@@ -163,6 +163,8 @@ class AgentWorker:
         system = (
             self.store.get_task(task_id)["system_prompt"]
             or "You are Astra, an on-device assistant. Use tools when needed. Be concise."
+            " Use build_android_apk(project_dir) to compile and sign native Android APKs on-device."
+            " Create AndroidManifest.xml (package, targetSdkVersion 35), src/ Java files and optional res/ first."
         )
         messages = [{"role": "system", "content": system}]
         for row in self.store.messages(task_id):

@@ -174,3 +174,15 @@ fun fullScreenIntentBannerState(granted: Boolean) =
 
 fun showFullScreenIntentWarning(keepScreenAwake: Boolean, granted: Boolean) =
     keepScreenAwake && !granted
+
+fun androidSdkActionState(installed: Boolean, busy: Boolean) =
+    SetupActionState(
+        label = when {
+            busy -> "Installing…"
+            installed -> "Reinstall Android SDK"
+            else -> "Install Android SDK"
+        },
+        installed = installed,
+        busy = busy,
+        confirmation = "Check the build tools and download Android 35 again. Your debug signing key will be kept.",
+    )

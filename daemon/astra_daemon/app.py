@@ -11,8 +11,10 @@ from typing import Any
 
 import aiohttp
 from aiohttp import web
+from aiohttp.helpers import content_disposition_header
 
 from . import __version__
+from .android_sdk import android_sdk_status
 from .config import DaemonConfig
 from .db import TaskStore
 from .events import stream
@@ -61,6 +63,8 @@ class AstraApp:
             web.delete("/api/models/{id}", self.handle_models_delete),
             web.post("/api/setup/{kind}", self.handle_setup_run),
             web.post("/api/tasks/{task_id}/messages", self.handle_messages),
+            web.get("/api/workspace/apks", self.handle_apks),
+            web.get("/api/workspace/download", self.handle_download),
             web.get("/api/workspace/files", self.handle_files),
             web.get("/api/workspace/file", self.handle_file),
             web.post("/api/benchmarks/run", self.handle_benchmark),
@@ -147,6 +151,7 @@ class AstraApp:
                 "daemon": {"host": self.cfg.host, "port": self.cfg.port, "version": __version__},
                 "llama_server": server,
                 "system": system,
+                "android_sdk": android_sdk_status(),
                 "models": self._scan_models(),
                 "benchmark_running": self.benchmark_lock.locked(),
                 "last_benchmark": latest[0] if latest else None,
@@ -283,8 +288,12 @@ class AstraApp:
 
     async def handle_setup_run(self, request):
         kind = request.match_info["kind"]
+        body = await body_json(request) if kind in ("run", "android-sdk") else {}
         if kind == "run":
-            kind = (await body_json(request)).get("kind", "bootstrap")
+            kind = body.get("kind", "bootstrap")
+        if kind == "android-sdk":
+            force = body.get("force") is True
+            return self.launch("install-android-sdk", ["--force"] if force else [])
         if kind not in ("bootstrap", "install-llama"):
             raise ValueError("Invalid setup kind")
         return self.launch(kind)
@@ -351,6 +360,53 @@ class AstraApp:
     async def handle_tasks_cancel(self, request):
         cancelled = await self.worker.cancel_task(self.task(request)["id"])
         return web.json_response({"cancelled": cancelled})
+
+    def _scan_apks(self):
+        apks = []
+        for parent, dirs, names in os.walk(self.workspace.root):
+            if "build" in dirs:
+                dirs.remove("build")
+            for name in names:
+                if not name.lower().endswith(".apk"):
+                    continue
+                path = Path(parent) / name
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    stat = path.stat()
+                except FileNotFoundError:
+                    continue
+                apks.append({
+                    "name": name,
+                    "path": self.workspace.rel(path),
+                    "size_bytes": stat.st_size,
+                    "modified_at": stat.st_mtime,
+                })
+        return sorted(apks, key=lambda item: item["modified_at"], reverse=True)
+
+    async def handle_apks(self, request):
+        return web.json_response({"apks": await asyncio.to_thread(self._scan_apks)})
+
+    async def handle_download(self, request):
+        relative = request.query.get("path", "")
+        if not relative:
+            raise ValueError("path required")
+        path = self.workspace.resolve(relative)
+        if not path.is_file():
+            raise ValueError("Expected a regular workspace file")
+        mime = "application/octet-stream"
+        if path.suffix.lower() == ".apk":
+            mime = "application/vnd.android.package-archive"
+        response = web.StreamResponse(headers={
+            "Content-Type": mime,
+            "Content-Disposition": content_disposition_header("attachment", filename=path.name),
+        })
+        with path.open("rb") as source:
+            response.content_length = os.fstat(source.fileno()).st_size
+            await response.prepare(request)
+            while chunk := await asyncio.to_thread(source.read, 65536):
+                await response.write(chunk)
+        return response
 
     async def handle_files(self, request):
         q = request.query

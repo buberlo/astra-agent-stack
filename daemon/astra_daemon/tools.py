@@ -13,6 +13,7 @@ from pathlib import Path
 import aiohttp
 from yarl import URL
 
+from .android_sdk import build_android_apk
 from .config import DaemonConfig
 from .system import battery_status, read_cpu, read_meminfo, read_thermal, summarize_zones
 
@@ -33,6 +34,7 @@ COMMANDS = {
     "touch",
 }
 SPECS = {
+    "build_android_apk": ("Compile and debug-sign an Android Java project in the workspace", "project_dir", "output_name"),
     "shell_exec": (
         "Run one workspace command: " + ", ".join(sorted(COMMANDS)) + ". No expansions or pipelines.",
         "command",
@@ -407,6 +409,8 @@ async def run_tool(name, arguments, cfg=None, llama=None):
         if name == "device_status":
             return await device_status(cfg, llama, verbose=arguments.get("verbose", False))
         workspace = await asyncio.to_thread(Workspace, cfg)
+        if name == "build_android_apk":
+            return await asyncio.to_thread(build_android_apk, workspace, **arguments)
         if name == "shell_exec":
             return await shell_exec(workspace, arguments)
         return await asyncio.to_thread(getattr(workspace, name), **arguments)

@@ -31,6 +31,7 @@ import com.buberlo.astraagent.data.TermuxCommandHelper
 import com.buberlo.astraagent.data.TermuxCommandResult
 import com.buberlo.astraagent.data.TermuxPackageStatus
 import com.buberlo.astraagent.data.WorkspaceFileContent
+import com.buberlo.astraagent.data.WorkspaceApk
 import com.buberlo.astraagent.data.WorkspaceListing
 import com.buberlo.astraagent.service.AstraForegroundService
 import kotlinx.coroutines.CancellationException
@@ -54,6 +55,7 @@ import java.util.UUID
 data class DashboardUiState(
     val daemonReachable: Boolean = false,
     val daemonVersion: String = "",
+    val androidSdkInstalled: Boolean = false,
     val llama: LlamaServerStatus = LlamaServerStatus(),
     val system: SystemStatus = SystemStatus(),
     val keepScreenAwake: Boolean = true,
@@ -205,6 +207,14 @@ data class AppUpdateUiState(
     val error: String? = null,
 )
 
+data class WorkspaceApksState(
+    val apks: List<WorkspaceApk> = emptyList(),
+    val downloading: String? = null,
+    val pending: Pair<WorkspaceApk, File>? = null,
+    val listError: String? = null,
+    val installError: String? = null,
+)
+
 class AstraViewModel(app: Application) : AndroidViewModel(app) {
     val prefs = AstraPreferences(app)
     val termuxBridge = TermuxBridge(app)
@@ -281,6 +291,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         daemonReachable = true,
                         daemonVersion = status.daemonVersion,
                         llama = status.llamaServer,
+                        androidSdkInstalled = status.androidSdk.installed,
                         system = status.system,
                         benchmarkRunning = benchmarkJob?.isActive == true || status.benchmarkRunning,
                         lastBenchmark = status.lastBenchmark ?: cur.lastBenchmark,
@@ -288,6 +299,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         error = null,
                     )
                 }
+                refreshWorkspaceApks()
                 reattachRunningJobs()
                 if (status.models.isNotEmpty()) {
                     _setup.update { it.copy(models = status.models) }
@@ -596,8 +608,54 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         it.copy(isStreaming = false, timeline = finalized)
                     }
                     refreshTasks()
+                    refreshWorkspaceApks()
                 }
             }
+    }
+
+    private val _workspaceApks = MutableStateFlow(WorkspaceApksState())
+    val workspaceApks = _workspaceApks.asStateFlow()
+    private var apkListJob: Job? = null
+
+    fun refreshWorkspaceApks() {
+        if (apkListJob?.isActive == true) return
+        apkListJob = viewModelScope.launch {
+            try {
+                val list = withContext(Dispatchers.IO) { api.listWorkspaceApks() }
+                _workspaceApks.update { it.copy(apks = list, listError = null) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _workspaceApks.update { it.copy(apks = emptyList(), listError = "Could not load APKs. Check the daemon connection and version.") }
+            }
+        }
+    }
+
+    fun installWorkspaceApk(apk: WorkspaceApk) {
+        if (_workspaceApks.value.downloading != null) return
+        viewModelScope.launch {
+            val cached = _workspaceApks.value.pending?.takeIf { it.first == apk && it.second.isFile }?.second
+            _workspaceApks.update { it.copy(downloading = apk.path, pending = null, installError = null) }
+            try {
+                val file = cached ?: withContext(Dispatchers.IO) {
+                    api.downloadWorkspaceApk(apk, getApplication<Application>().cacheDir)
+                }
+                when (val result = termuxBridge.launchPackageInstaller(file, apk.name)) {
+                    is ApkInstallResult.InstallerLaunched -> Unit
+                    is ApkInstallResult.NeedsInstallPermission -> _workspaceApks.update { it.copy(pending = apk to file) }
+                    is ApkInstallResult.Failed -> _workspaceApks.update { it.copy(installError = result.message) }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _workspaceApks.update { it.copy(installError = e.message ?: "APK download failed.") }
+            } finally {
+                _workspaceApks.update { it.copy(downloading = null) }
+            }
+        }
+    }
+
+    fun installAndroidSdk() {
+        val force = dashboard.value.androidSdkInstalled
+        startDaemonJob("install-android-sdk", "Install Android SDK") { api.installAndroidSdk(force) }
     }
 
     // --- Workspace Inspector ---
@@ -1430,6 +1488,7 @@ internal fun daemonJobTitle(kind: String, target: String?): String =
     when (kind) {
         "download-model" -> "Download " + (target ?: "model")
         "bootstrap" -> "Bootstrap Stack"
+        "install-android-sdk" -> "Install Android SDK"
         "install-llama" -> "Build llama-server"
         else -> kind.replace('-', ' ').replaceFirstChar { it.uppercase() }
     }
