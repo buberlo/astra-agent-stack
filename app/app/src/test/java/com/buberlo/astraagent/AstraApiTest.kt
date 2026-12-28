@@ -310,6 +310,13 @@ class AstraApiTest {
         assertTrue(daemonCmd.contains("python -m astra_daemon"))
         val buildCmd = TermuxCommandHelper.buildCommand(TermuxAction.BUILD_LLAMA)
         assertTrue(buildCmd.contains("termux/install-llama.sh"))
+        // The ADB provisioner installs sources into ~/.astra-agent-stack/repo, so every
+        // Termux command must look there before ~/astra-agent-stack.
+        assertTrue(daemonCmd.contains("\$HOME/.astra-agent-stack/repo/daemon"))
+        assertTrue(daemonCmd.indexOf("\$HOME/.astra-agent-stack/repo/daemon") < daemonCmd.indexOf("\$HOME/astra-agent-stack/daemon"))
+        assertTrue(daemonCmd.indexOf("daemon left unchanged") < daemonCmd.indexOf("tmux kill-session"))
+        assertTrue(bootstrapCmd.contains("\$HOME/.astra-agent-stack/repo/termux/bootstrap.sh"))
+        assertTrue(buildCmd.contains("\$HOME/.astra-agent-stack/repo"))
         assertTrue(TermuxCommandHelper.ENABLE_EXTERNAL_APPS_COMMAND.contains("allow-external-apps=true"))
 
         assertEquals("http://127.0.0.1:8765", AstraPreferences.normalizeBaseUrl(" 127.0.0.1:8765/ "))
