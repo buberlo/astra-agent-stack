@@ -39,7 +39,31 @@ data class LlamaServerStatus(
     val kvCache: String = "q8_0",
     val tokPerSec: Double? = null,
     val promptTokPerSec: Double? = null,
+    val pid: Int? = null,
+    /** "owned", "attached" (from the state file after a daemon restart) or "adopted" (found via /health). */
+    val attachment: String? = null,
+    val attached: Boolean = false,
+    val adopted: Boolean = false,
 )
+
+/**
+ * English status line for the llama-server process, e.g. "llama-server PID 1234 · attached".
+ * Returns null when no llama-server pid is known.
+ */
+fun llamaAttachmentLabel(llama: LlamaServerStatus): String? {
+    val pid = llama.pid?.takeIf { it > 0 } ?: return null
+    val kind =
+        when (llama.attachment?.lowercase()) {
+            "owned", "attached", "adopted" -> llama.attachment.lowercase()
+            else ->
+                when {
+                    llama.attached -> "attached"
+                    llama.adopted -> "adopted"
+                    else -> null
+                }
+        }
+    return if (kind != null) "llama-server PID $pid · $kind" else "llama-server PID $pid"
+}
 
 data class ThermalStatus(
     val cpuC: Double? = null,
@@ -352,6 +376,10 @@ object AstraJsonParser {
                     kvCache = llamaObj.optString("kv_cache", "q8_0"),
                     tokPerSec = llamaObj.optNullableDouble("tok_per_sec"),
                     promptTokPerSec = llamaObj.optNullableDouble("prompt_tok_per_sec"),
+                    pid = llamaObj.optNullableInt("pid"),
+                    attachment = llamaObj.optNullableString("attachment"),
+                    attached = llamaObj.optBoolean("attached", false),
+                    adopted = llamaObj.optBoolean("adopted", false),
                 ),
             system =
                 SystemStatus(
@@ -686,6 +714,15 @@ object AstraJsonParser {
 
     private fun JSONObject.optNullableString(key: String): String? =
         if (isNull(key)) null else optString(key, "").takeIf { it.isNotEmpty() }
+
+    private fun JSONObject.optNullableInt(key: String): Int? {
+        if (isNull(key)) return null
+        return when (val v = opt(key)) {
+            is Number -> v.toInt()
+            is String -> v.trim().toIntOrNull()
+            else -> null
+        }
+    }
 
     private fun JSONObject.optNullableDouble(key: String): Double? {
         if (isNull(key)) return null

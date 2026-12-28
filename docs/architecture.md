@@ -47,6 +47,7 @@ Base URL default: `http://127.0.0.1:8765` (optional `Authorization: Bearer <toke
 | GET | `/api/status` | Daemon, llama-server, RAM/thermal/battery |
 | POST | `/api/server/start` | Start `llama-server` (`model`, `backend`, `ctx_size`, `kv_cache`) |
 | POST | `/api/server/stop` | Stop server |
+| POST | `/api/daemon/stop-all` | Stop llama-server, then shut the daemon down ("Stop all") |
 | POST | `/api/server/restart` | Restart with body |
 | GET | `/api/models` | Installed + catalog |
 | POST | `/api/models/download` | Start download job (`id`, optional `url`) |

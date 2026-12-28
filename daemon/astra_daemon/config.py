@@ -51,6 +51,9 @@ class DaemonConfig:
         default_factory=lambda: _expand(os.getenv("ASTRA_WORKSPACE", "~/astra-workspace"))
     )
     allow_private_http: bool = False
+    # Stop llama-server when the daemon shuts down gracefully. Default off:
+    # llama-server keeps running and the next daemon re-attaches to it.
+    stop_llama_on_exit: bool = False
 
     @classmethod
     def load(cls) -> DaemonConfig:
@@ -87,6 +90,10 @@ class DaemonConfig:
             default_max_tokens=_cap(cap),
             default_ctx_size=int(data.get("default_ctx_size", 8192)),
             default_kv_cache_type=data.get("default_kv_cache_type", "q8_0"),
+            stop_llama_on_exit=_flag(
+                os.environ.get("ASTRA_STOP_LLAMA_ON_EXIT"),
+                _flag(data.get("stop_llama_on_exit"), False),
+            ),
         )
         cfg.db_path = home / "state" / "daemon.sqlite"
         cfg.models_dir.mkdir(parents=True, exist_ok=True)

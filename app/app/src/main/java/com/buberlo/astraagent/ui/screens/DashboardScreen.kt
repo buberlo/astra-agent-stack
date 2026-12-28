@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.buberlo.astraagent.data.BenchmarkResult
 import com.buberlo.astraagent.BuildConfig
+import com.buberlo.astraagent.data.llamaAttachmentLabel
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
@@ -180,6 +181,19 @@ fun DashboardScreen(vm: AstraViewModel) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+
+                if (state.daemonReachable) {
+                    llamaAttachmentLabel(state.llama)?.let { label ->
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = AstraPalette.Muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
 
                 // Start / Stop / Restart Controls
                 Row(
