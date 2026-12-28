@@ -22,6 +22,21 @@ import java.util.concurrent.TimeUnit
 
 // --- Typed API Models ---
 
+data class RemoteAccessInfo(
+    val enabled: Boolean,
+    val host: String,
+    val port: Int,
+    val urls: List<String>,
+    val tailscaleUrls: List<String>,
+    val openaiBaseUrls: List<String>,
+    val token: String,
+) {
+    fun displayedToken(visible: Boolean): String =
+        if (visible || token.isEmpty()) token else "••••••••••••"
+
+    override fun toString() = "RemoteAccessInfo(enabled=$enabled, host=$host, port=$port)"
+}
+
 data class HealthResponse(
     val ok: Boolean,
     val version: String,
@@ -373,6 +388,23 @@ class SseLineParser {
 }
 
 object AstraJsonParser {
+    fun parseRemoteInfo(json: JSONObject): RemoteAccessInfo {
+        fun urls(key: String): List<String> {
+            val array = json.optJSONArray(key) ?: return emptyList()
+            return (0 until array.length()).mapNotNull { array.opt(it) as? String }
+                .filter { it.isNotBlank() }.distinct()
+        }
+        return RemoteAccessInfo(
+            enabled = json.optBoolean("enabled"),
+            host = json.optString("host", "127.0.0.1"),
+            port = json.optInt("port", 8765),
+            urls = urls("urls"),
+            tailscaleUrls = urls("tailscale_urls"),
+            openaiBaseUrls = urls("openai_base_urls"),
+            token = json.opt("token") as? String ?: "",
+        )
+    }
+
     fun parseStatus(json: JSONObject): DaemonStatus {
         val daemonObj = json.optJSONObject("daemon")
         val llamaObj = json.optJSONObject("llama_server") ?: JSONObject()
@@ -879,6 +911,19 @@ class AstraApi(private val prefs: AstraPreferences) {
         }.getOrElse {
             HealthResponse(ok = false, version = "", latencyMs = (System.nanoTime() - startNs) / 1_000_000L)
         }
+    }
+
+    fun getRemoteInfo(): RemoteAccessInfo =
+        AstraJsonParser.parseRemoteInfo(executeJson(baseRequest("/api/remote/info").get().build()))
+
+    fun setRemoteAccess(enabled: Boolean): RemoteAccessInfo {
+        val body = JSONObject().put("enabled", enabled).toString().toRequestBody(jsonType)
+        return AstraJsonParser.parseRemoteInfo(executeJson(baseRequest("/api/remote/config").post(body).build()))
+    }
+
+    fun rotateRemoteToken(): String {
+        val request = baseRequest("/api/remote/token/rotate").post("{}".toRequestBody(jsonType)).build()
+        return executeJson(request).getString("token")
     }
 
     fun status(): DaemonStatus {

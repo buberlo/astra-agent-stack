@@ -155,7 +155,7 @@ val astraRepoRoot: File = rootProject.projectDir.parentFile
 val generatedAstraAssets = layout.buildDirectory.dir("generated/astraAssets")
 val packageDaemonSources =
     tasks.register("packageDaemonSources") {
-        val daemonPy = fileTree(astraRepoRoot.resolve("daemon/astra_daemon")) { include("*.py") }
+        val daemonPy = fileTree(astraRepoRoot.resolve("daemon/astra_daemon")) { include("*.py", "web/*") }
         val termuxSh = fileTree(astraRepoRoot.resolve("termux")) { include("*.sh") }
         val meta = files(
             astraRepoRoot.resolve("daemon/pyproject.toml"),
@@ -168,7 +168,7 @@ val packageDaemonSources =
             outDir.deleteRecursively()
             outDir.mkdirs()
             val names =
-                (daemonPy.files.map { "daemon/astra_daemon/${it.name}" } +
+                (daemonPy.files.map { it.relativeTo(astraRepoRoot).invariantSeparatorsPath } +
                     listOf("daemon/pyproject.toml", "daemon/README.md") +
                     termuxSh.files.map { "termux/${it.name}" }).sorted()
             val process =

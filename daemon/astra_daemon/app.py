@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import secrets
 import signal
 import os
 import json
@@ -13,7 +15,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.helpers import content_disposition_header
 
-from . import __version__
+from . import __version__, remote
 from .android_sdk import android_sdk_status
 from .config import DaemonConfig
 from .db import TaskStore
@@ -33,6 +35,11 @@ logger = logging.getLogger(__name__)
 class AstraApp:
     def __init__(self, cfg: DaemonConfig) -> None:
         self.cfg = cfg
+        cfg.ensure_remote_token()
+        self.remote_lock = asyncio.Lock()
+        self.runner: web.AppRunner | None = None
+        self.site: web.TCPSite | None = None
+        self.remote_connections: set[asyncio.Transport] = set()
         self.store = TaskStore(cfg.db_path or cfg.astra_home / "state/daemon.sqlite")
         self.llama = LlamaController(cfg)
         self.jobs = JobRunner(cfg, self.store)
@@ -52,6 +59,16 @@ class AstraApp:
         app[ASTRA_KEY] = self
         app.cleanup_ctx.append(self.lifecycle)
         routes = [
+            web.get("/", self.handle_web),
+            web.get("/web/{filename}", self.handle_web),
+            web.get("/favicon.ico", self.handle_web),
+            web.get("/api/remote/info", self.handle_remote_info),
+            web.post("/api/remote/config", self.handle_remote_config),
+            web.post("/api/remote/token/rotate", self.handle_rotate),
+            web.post("/api/remote/login", self.handle_login),
+            web.post("/api/remote/logout", self.handle_logout),
+            web.get("/v1/models", self.handle_openai),
+            web.post("/v1/chat/completions", self.handle_openai),
             web.get("/api/health", self.handle_health),
             web.get("/api/status", self.handle_status),
             web.post("/api/server/start", self.handle_server_start),
@@ -84,11 +101,32 @@ class AstraApp:
 
     @web.middleware
     async def _auth_middleware(self, request: web.Request, handler):  # type: ignore[no-untyped-def]
-        token = self.cfg.bearer_token
-        if token:
+        cfg = self.cfg
+        local = remote.is_loopback(request)
+        if not local and not cfg.remote_access_enabled:
+            return web.json_response({"error": "Remote access is disabled"}, status=403)
+        if local and not remote.local_host(request.host) and request.host != f"{cfg.host}:{cfg.port}":
+            return web.json_response({"error": "Invalid local host"}, status=403)
+        origin = request.headers.get("Origin")
+        if origin and origin != f"{request.scheme}://{request.host}":
+            return web.json_response({"error": "Cross-origin request denied"}, status=403)
+        public = (
+            request.method in ("GET", "HEAD")
+            and (request.path in ("/", "/favicon.ico") or request.path.startswith("/web/"))
+        ) or (request.method == "POST" and request.path in ("/api/remote/login", "/api/remote/logout"))
+        if not public and (not local or cfg.bearer_token):
             auth = request.headers.get("Authorization", "")
-            if auth != f"Bearer {token}":
+            bearer = auth[7:] if auth.startswith("Bearer ") else ""
+            allowed = remote.matches(bearer, cfg.bearer_token)
+            if not local:
+                allowed = allowed or remote.matches(bearer, cfg.remote_token) or remote.valid_session(
+                    cfg.remote_token, request.cookies.get(remote.COOKIE, "")
+                )
+            if not allowed:
                 return web.json_response({"error": "unauthorized"}, status=401)
+        transport = request.transport
+        if not local and transport is not None:
+            self.remote_connections.add(transport)
         try:
             return await handler(request)
         except PermissionError as exc:
@@ -97,6 +135,146 @@ class AstraApp:
             return web.json_response({"error": str(exc)}, status=404)
         except (KeyError, ValueError, TypeError, NotADirectoryError) as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        finally:
+            self.remote_connections.discard(transport)
+
+    async def handle_web(self, request):
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "DENY",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'",
+        }
+        if request.path == "/favicon.ico":
+            return web.Response(status=204, headers=headers)
+        name = request.match_info.get("filename", "index.html")
+        if name not in ("index.html", "styles.css", "app.js"):
+            raise web.HTTPNotFound()
+        return web.FileResponse(Path(__file__).parent / "web" / name, headers=headers)
+
+    async def handle_remote_info(self, request):
+        # Only authenticated or loopback requests reach this handler.
+        data = await asyncio.to_thread(remote.info, self.cfg)
+        return web.json_response(dict(data, token=self.cfg.remote_token), headers={"Cache-Control": "no-store"})
+
+    async def handle_login(self, request):
+        if not remote.matches((await body_json(request)).get("token"), self.cfg.remote_token):
+            return web.json_response({"error": "Invalid access token"}, status=401)
+        response = web.json_response({"ok": True})
+        response.set_cookie(remote.COOKIE, remote.session(self.cfg.remote_token),
+                            httponly=True, samesite="Strict", path="/")
+        return response
+
+    async def handle_logout(self, request):
+        response = web.json_response({"ok": True})
+        response.del_cookie(remote.COOKIE, path="/")
+        return response
+
+    def close_remote_streams(self, request):
+        for transport in self.remote_connections:
+            if transport is not request.transport:
+                transport.close()
+
+    async def handle_rotate(self, request):
+        async with self.remote_lock:
+            token = secrets.token_urlsafe(24)
+            self.cfg.save_remote_config(self.cfg.remote_access_enabled, token)
+            self.close_remote_streams(request)
+            return web.json_response({"ok": True, "token": token}, headers={"Cache-Control": "no-store"})
+
+    async def listen(self, runner, host):
+        for attempt in range(5):
+            site = web.TCPSite(runner, host, self.cfg.port)
+            try:
+                await site.start()
+            except OSError as exc:
+                if site in runner.sites:
+                    await site.stop()
+                if exc.errno != errno.EADDRINUSE or attempt == 4:
+                    raise
+                await asyncio.sleep(0.05)
+            else:
+                self.site = site
+                if not self.cfg.port:
+                    self.cfg.port = runner.addresses[0][1]
+                return
+
+    async def change_access(self, request, enabled):
+        async with self.remote_lock:
+            old_host = self.cfg.bind_host
+            host = "0.0.0.0" if enabled else self.cfg.host
+            runner = self.runner if self.site and host != old_host else None
+            if runner:
+                await self.site.stop()
+                self.site = None
+            try:
+                if runner:
+                    await self.listen(runner, host)
+                self.cfg.save_remote_config(enabled, self.cfg.remote_token)
+            except Exception:
+                if runner:
+                    if self.site:
+                        await self.site.stop()
+                    await self.listen(runner, old_host)
+                raise
+            if not enabled:
+                self.close_remote_streams(request)
+
+    async def handle_remote_config(self, request):
+        enabled = (await body_json(request)).get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        # A disconnect must not interrupt the transition between sockets.
+        try:
+            await asyncio.shield(self.change_access(request, enabled))
+        except OSError:
+            logger.exception("Could not change remote access")
+            return web.json_response({"error": "Could not change remote access"}, status=500)
+        return await self.handle_remote_info(request)
+
+    async def handle_openai(self, request):
+        body = await body_json(request) if request.method == "POST" else None
+        url = self.cfg.llama_server_url.rstrip("/") + request.path
+        response = None
+        try:
+            async with self.llama.session.request(
+                request.method, url, json=body, allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=None, sock_connect=5, sock_read=300),
+            ) as upstream:
+                if not (body and body.get("stream") is True and upstream.status == 200):
+                    return web.Response(body=await upstream.read(), status=upstream.status,
+                                        content_type="application/json")
+                response = web.StreamResponse(headers={
+                    "Content-Type": "text/event-stream", "Cache-Control": "no-cache",
+                    "X-Accel-Buffering": "no",
+                })
+                await response.prepare(request)
+                async for chunk in upstream.content.iter_any():
+                    await response.write(chunk)
+                await response.write_eof()
+                return response
+        except (aiohttp.ClientError, TimeoutError):
+            if response and response.prepared:
+                raise
+            return web.json_response(
+                {"error": {"message": "llama-server is not running", "type": "server_error"}}, status=503
+            )
+
+    async def serve(self, stop: asyncio.Event | None = None):
+        self.runner = web.AppRunner(self.create_app(), handler_cancellation=True)
+        loop = asyncio.get_running_loop()
+        signals = [] if stop else [signal.SIGINT, signal.SIGTERM]
+        stop = stop or asyncio.Event()
+        for sig in signals:
+            loop.add_signal_handler(sig, stop.set)
+        try:
+            await self.runner.setup()
+            await self.listen(self.runner, self.cfg.bind_host)
+            await stop.wait()
+        finally:
+            for sig in signals:
+                loop.remove_signal_handler(sig)
+            await self.runner.cleanup()
 
     async def lifecycle(self, app):
         async with aiohttp.ClientSession() as session:
@@ -148,7 +326,7 @@ class AstraApp:
         latest = self.store.benchmarks(1)
         return web.json_response(
             {
-                "daemon": {"host": self.cfg.host, "port": self.cfg.port, "version": __version__},
+                "daemon": {"host": self.cfg.bind_host, "port": self.cfg.port, "version": __version__},
                 "llama_server": server,
                 "system": system,
                 "android_sdk": android_sdk_status(),
@@ -485,6 +663,7 @@ def required(body, key):
 
 def turn_options(body):
     return {
+        "max_tokens": limit(body["max_tokens"], 131072) if body.get("max_tokens") is not None else None,
         "max_turns": limit(body.get("max_turns", 8), 32),
         "temperature": float(body.get("temperature", 0.3)),
     }
@@ -504,4 +683,4 @@ def run_server(cfg: DaemonConfig | None = None) -> None:
         logger.error("%s; exiting", exc)
         raise SystemExit(1) from None
     logger.info("Holding daemon lock (fd %d)", cfg_lock_fd)
-    web.run_app(AstraApp(cfg).create_app(), host=cfg.host, port=cfg.port, handler_cancellation=True)
+    asyncio.run(AstraApp(cfg).serve())

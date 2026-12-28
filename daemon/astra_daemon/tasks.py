@@ -129,7 +129,7 @@ class AgentWorker:
         self.start(task_id, turn, **options)
         return turn
 
-    def start(self, task_id, turn, max_turns=8, temperature=0.3):
+    def start(self, task_id, turn, max_turns=8, temperature=0.3, max_tokens=None):
         seq = self.store.last_seq(task_id)
 
         def emit(kind, **fields):
@@ -140,7 +140,7 @@ class AgentWorker:
                 self.store.append_event(task_id, kind, data)
             self.broker.publish(task_id, seq, kind, data, remember=kind == "token")
 
-        task = asyncio.create_task(self.run_task(task_id, turn, max_turns, temperature, emit))
+        task = asyncio.create_task(self.run_task(task_id, turn, max_turns, temperature, emit, max_tokens))
         self.active[task_id] = task
 
         def finish(future):
@@ -175,12 +175,12 @@ class AgentWorker:
             messages.append(msg)
         return messages
 
-    async def run_task(self, task_id, turn, max_turns, temperature, emit):
+    async def run_task(self, task_id, turn, max_turns, temperature, emit, max_tokens=None):
         try:
             messages = self.history(task_id)
             for _ in range(max_turns):
                 emit("step", phase="llm_request", message="Requesting completion")
-                assistant = await self.complete(messages, temperature, emit)
+                assistant = await self.complete(messages, temperature, emit, max_tokens)
                 messages.append(assistant)
                 calls = assistant.get("tool_calls", [])
                 if not calls:
@@ -234,7 +234,7 @@ class AgentWorker:
                 code = "bad_response"
             emit("error", code=code, message=str(exc) or type(exc).__name__)
 
-    async def complete(self, messages, temperature, emit):
+    async def complete(self, messages, temperature, emit, max_tokens=None):
         payload = {
             "model": "local",
             "messages": messages,
@@ -244,8 +244,10 @@ class AgentWorker:
             "temperature": temperature,
             "chat_template_kwargs": {"enable_thinking": self.cfg.enable_thinking},
         }
-        if self.cfg.default_max_tokens:
-            payload["max_tokens"] = self.cfg.default_max_tokens
+        if max_tokens is None:
+            max_tokens = self.cfg.default_max_tokens
+        if max_tokens:
+            payload["max_tokens"] = max_tokens
         url = f"{self.cfg.llama_server_url}/v1/chat/completions"
         msg = {"role": "assistant", "content": ""}
         calls = {}
