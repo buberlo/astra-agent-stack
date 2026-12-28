@@ -129,6 +129,15 @@ object TermuxCommandHelper {
             "git clone $REPO_URL \"\$ASTRA_REPO\"; fi && " +
             "bash \"\$ASTRA_REPO/termux/bootstrap.sh\""
 
+    /** Recheck inside Termux before replacing a hung session. Even HTTP 401 means it is alive. */
+    fun buildRecoveryCommand(): String =
+        "port=8765; config=\"\$HOME/.astra-agent-stack/config/daemon.json\"; " +
+            "if [ -f \"\$config\" ]; then port=\$(jq -er '.port // 8765' \"\$config\") || exit 1; fi; " +
+            "[[ \$port =~ ^[0-9]+\$ ]] || exit 1; " +
+            "command -v curl >/dev/null || exit 1; " +
+            "curl -s --noproxy '*' --max-time 5 \"http://127.0.0.1:\$port/api/health\" >/dev/null || { " +
+            buildStartDaemonCommand() + "; }"
+
     fun buildStartDaemonCommand(): String =
         "mkdir -p \"\$HOME/.astra-agent-stack/logs\" \"\$HOME/.astra-agent-stack/state\"; " +
             "ASTRA_DAEMON_DIR=\"\"; " +
@@ -377,12 +386,23 @@ class TermuxBridge(private val context: Context) {
         }.getOrNull()
     }
 
-    fun runCommand(action: TermuxAction): TermuxCommandResult {
+    companion object {
+        fun startDaemon(context: Context): Boolean =
+            TermuxBridge(context).runCommand(TermuxAction.START_DAEMON, automatic = true) is TermuxCommandResult.Launched
+    }
+
+    fun runCommand(action: TermuxAction): TermuxCommandResult = runCommand(action, automatic = false)
+
+    private fun runCommand(action: TermuxAction, automatic: Boolean): TermuxCommandResult {
         val status = inspectPackages()
         if (!status.termuxInstalled) {
             return TermuxCommandResult.TermuxNotInstalled
         }
-        val command = TermuxCommandHelper.buildCommand(action)
+        val command = if (automatic) {
+            TermuxCommandHelper.buildRecoveryCommand()
+        } else {
+            TermuxCommandHelper.buildCommand(action)
+        }
         if (!status.runCommandPermissionGranted) {
             return TermuxCommandResult.PermissionRequired
         }
@@ -399,9 +419,10 @@ class TermuxBridge(private val context: Context) {
                 putExtra(TermuxCommandHelper.EXTRA_BACKGROUND, true)
             }
         return runCatching {
-            ContextCompat.startForegroundService(context, intent)
+            checkNotNull(ContextCompat.startForegroundService(context, intent))
             TermuxCommandResult.Launched(action)
         }.getOrElse { err ->
+            if (automatic) throw err
             copyToClipboard(action.label, command)
             TermuxCommandResult.FallbackToClipboard(
                 action = action,

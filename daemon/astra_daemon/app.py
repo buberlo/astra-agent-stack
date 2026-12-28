@@ -153,6 +153,7 @@ class AstraApp:
                 "system": system,
                 "android_sdk": android_sdk_status(),
                 "models": self._scan_models(),
+                "running_tasks": sum(not task.done() for task in self.worker.active.values()),
                 "benchmark_running": self.benchmark_lock.locked(),
                 "last_benchmark": latest[0] if latest else None,
                 "termux": {"allow_external_apps": allow_external_apps_enabled()},

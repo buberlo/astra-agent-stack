@@ -1,5 +1,6 @@
 package com.buberlo.astraagent.service
 
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,9 +9,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -19,7 +22,8 @@ import com.buberlo.astraagent.MainActivity
 import com.buberlo.astraagent.R
 import com.buberlo.astraagent.data.AstraApi
 import com.buberlo.astraagent.data.AstraPreferences
-import com.buberlo.astraagent.data.DaemonSyncManager
+import com.buberlo.astraagent.data.DaemonSyncLogic
+import com.buberlo.astraagent.data.TermuxBridge
 import com.buberlo.astraagent.data.hasFullScreenIntentAccess
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -37,6 +41,10 @@ class AstraForegroundService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val watchdog = WatchdogPolicy()
+    private var awaitingRecovery = false
+    private var bootCheckStarted = false
     private lateinit var prefs: AstraPreferences
     private lateinit var stopObserving: () -> Unit
     private lateinit var api: AstraApi
@@ -49,18 +57,33 @@ class AstraForegroundService : Service() {
             if (!enabled) InferenceAwake.update(null)
         }
         acquireWakeLock()
+        acquireWifiLock()
         createChannel()
-        startForegroundSpecialUse(buildNotification("Supervising local Astra daemon…"))
+        try {
+            startForegroundSpecialUse(buildNotification("Supervising local Astra daemon…"))
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "Foreground supervision unavailable", error)
+            stopSupervision()
+            stopSelf()
+            return
+        }
         _isRunning.value = true
         scope.launch(Dispatchers.Main.immediate) { observeAwakeWindows() }
         scope.launch { pollStatusLoop() }
-        DaemonSyncManager.autoSyncOnStart(this)
+        // The UI owns source installation. Boot supervision only starts provisioned stacks.
+        scope.launch { watchdogLoop() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!scope.isActive) return START_NOT_STICKY
         _isRunning.value = true
         if (wakeLock?.isHeld != true) {
             acquireWakeLock()
+        }
+        if (wifiLock?.isHeld != true) acquireWifiLock()
+        if (!bootCheckStarted && intent?.getBooleanExtra(EXTRA_ENSURE_DAEMON_ON_BOOT, false) == true) {
+            bootCheckStarted = true
+            scope.launch { ensureDaemonOnBoot() }
         }
         when (intent?.action) {
             ACTION_STOP_SERVER -> scope.launch { runCatching { api.stopServer() } }
@@ -100,20 +123,74 @@ class AstraForegroundService : Service() {
         ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
+    private suspend fun ensureDaemonOnBoot() {
+        repeat(2) {
+            delay(3_000)
+            if (!prefs.autoStartOnBoot) return
+            if (api.health().ok) {
+                recordHealthy()
+                return
+            }
+        }
+        restartIfNeeded(boot = true)
+    }
+
+    private suspend fun watchdogLoop() {
+        while (scope.isActive) {
+            delay(WatchdogPolicy.CHECK_INTERVAL_MS)
+            when {
+                !prefs.watchdogEnabled -> watchdog.healthy()
+                api.health().ok -> recordHealthy()
+                else -> restartIfNeeded(boot = false)
+            }
+        }
+    }
+
+    @Synchronized
+    private fun recordHealthy() {
+        watchdog.healthy()
+        if (awaitingRecovery) {
+            _watchdogLastRecoveryMs.value = System.currentTimeMillis()
+            awaitingRecovery = false
+        }
+    }
+
+    @Synchronized
+    private fun restartIfNeeded(boot: Boolean) {
+        if (!scope.isActive || !DaemonSyncLogic.isLocalDaemonUrl(prefs.baseUrl)) return
+        val now = SystemClock.elapsedRealtime()
+        val allowed = if (boot) {
+            prefs.autoStartOnBoot && prefs.stackProvisioned && watchdog.reserveRestart(now)
+        } else {
+            prefs.watchdogEnabled && watchdog.missed(now, prefs.stackProvisioned)
+        }
+        if (!allowed) return
+        val launched = runCatching { TermuxBridge.startDaemon(this) }
+            .onFailure { Log.w(TAG, "Termux daemon start failed", it) }
+            .getOrDefault(false)
+        if (launched && !boot) {
+            _watchdogRestartCount.value++
+            awaitingRecovery = true
+        }
+    }
+
     private suspend fun pollStatusLoop() {
         val nm = getSystemService(NotificationManager::class.java)
+        val power = getSystemService(PowerManager::class.java)
+        val keyguard = getSystemService(KeyguardManager::class.java)
         while (scope.isActive) {
             val status = runCatching { api.status() }.getOrNull()
             val summary = status?.let(api::statusSummary) ?: "Daemon unreachable"
-            val work = when {
-                !prefs.keepScreenAwake || status == null -> null
-                status.benchmarkRunning -> "Benchmark running"
-                else -> runningTaskOrJob()
-            }
+            if (status != null) recordHealthy()
+            val work = if (prefs.keepScreenAwake) status?.activeWork(::runningTaskOrJob) else null
             withContext(Dispatchers.Main.immediate) {
-                InferenceAwake.update(work.takeIf { prefs.keepScreenAwake })
+                InferenceAwake.update(
+                    work.takeIf { prefs.keepScreenAwake },
+                    lockedOrScreenOff = keyguard.isKeyguardLocked || !power.isInteractive,
+                )
             }
             _wakeLockHeld.value = wakeLock?.isHeld == true
+            _wifiLockHeld.value = wifiLock?.isHeld == true
             // The full-screen-intent app-op can change while the awake notification is showing.
             withContext(Dispatchers.Main.immediate) { refreshAwakeNotificationAccess() }
             runCatching { nm.notify(NOTIFICATION_ID, buildNotification(summary)) }
@@ -134,8 +211,12 @@ class AstraForegroundService : Service() {
     private suspend fun observeAwakeWindows() {
         val manager = getSystemService(NotificationManager::class.java)
         // Let Android decide whether to launch or present a heads-up notification.
-        InferenceAwake.notificationNeeded.collect { needed ->
-            if (needed) {
+        InferenceAwake.notificationMode.collect { mode ->
+            if (mode != InferenceAwake.NotificationMode.NONE) {
+                // A heads-up notification posted before locking needs a fresh full-screen intent.
+                if (awakeNotificationPosted && mode == InferenceAwake.NotificationMode.LOCKED) {
+                    manager.cancel(AWAKE_NOTIFICATION_ID)
+                }
                 runCatching {
                     manager.notify(AWAKE_NOTIFICATION_ID, awakeNotification(hasFullScreenIntentAccess()))
                 }
@@ -172,7 +253,7 @@ class AstraForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val text = awakeNotificationText(fullScreen)
-        if (!fullScreen) Log.w("AstraForegroundService", text)
+        if (!fullScreen) Log.w(TAG, text)
         return NotificationCompat.Builder(this, AWAKE_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Inference running")
@@ -203,6 +284,27 @@ class AstraForegroundService : Service() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        runCatching {
+            val manager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            val lock = wifiLock ?: manager.createWifiLock(mode, "AstraAgent::SupervisorWifiLock").apply {
+                setReferenceCounted(false)
+            }
+            if (!lock.isHeld) lock.acquire()
+            wifiLock = lock
+            _wifiLockHeld.value = lock.isHeld
+        }.onFailure {
+            _wifiLockHeld.value = false
+            Log.w(TAG, "Wi-Fi lock unavailable", it)
+        }
+    }
+
     private fun stopSupervision() {
         scope.cancel()
         getSystemService(NotificationManager::class.java).cancel(AWAKE_NOTIFICATION_ID)
@@ -210,6 +312,9 @@ class AstraForegroundService : Service() {
         runCatching {
             wakeLock?.let { if (it.isHeld) it.release() }
         }
+        runCatching { wifiLock?.let { if (it.isHeld) it.release() } }
+        wifiLock = null
+        _wifiLockHeld.value = false
         wakeLock = null
         _wakeLockHeld.value = false
     }
@@ -269,6 +374,8 @@ class AstraForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "AstraForegroundService"
+        const val EXTRA_ENSURE_DAEMON_ON_BOOT = "com.buberlo.astraagent.ENSURE_DAEMON_ON_BOOT"
         private const val AWAKE_CHANNEL_ID = "astra_inference_awake"
         private const val AWAKE_NOTIFICATION_ID = 43
         const val CHANNEL_ID = "astra_agent_service"
@@ -276,6 +383,15 @@ class AstraForegroundService : Service() {
         const val WAKE_LOCK_TAG = "AstraAgent::SupervisorWakeLock"
         const val ACTION_STOP_SERVER = "com.buberlo.astraagent.STOP_SERVER"
         const val ACTION_RESTART_SERVER = "com.buberlo.astraagent.RESTART_SERVER"
+
+        private val _wifiLockHeld = MutableStateFlow(false)
+        val wifiLockHeld: StateFlow<Boolean> = _wifiLockHeld.asStateFlow()
+
+        private val _watchdogRestartCount = MutableStateFlow(0)
+        val watchdogRestartCount: StateFlow<Int> = _watchdogRestartCount.asStateFlow()
+
+        private val _watchdogLastRecoveryMs = MutableStateFlow<Long?>(null)
+        val watchdogLastRecoveryMs: StateFlow<Long?> = _watchdogLastRecoveryMs.asStateFlow()
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()

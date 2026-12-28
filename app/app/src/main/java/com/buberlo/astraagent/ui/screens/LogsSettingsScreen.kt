@@ -319,6 +319,12 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
             }
         }
         AstraCard {
+            Column {
+                SectionTitle("Power & Background")
+                BackgroundToggles(dashboard, vm)
+            }
+        }
+        AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 SectionTitle("Updates & About")
                 DaemonSyncCard(vm)

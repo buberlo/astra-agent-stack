@@ -1,6 +1,7 @@
 package com.buberlo.astraagent.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.buberlo.astraagent.data.ApkInstallResult
@@ -59,6 +60,8 @@ data class DashboardUiState(
     val llama: LlamaServerStatus = LlamaServerStatus(),
     val system: SystemStatus = SystemStatus(),
     val keepScreenAwake: Boolean = true,
+    val watchdogEnabled: Boolean = true,
+    val autoStartOnBoot: Boolean = true,
     val appServiceRunning: Boolean = false,
     val appWakeLockHeld: Boolean = false,
     val benchmarkRunning: Boolean = false,
@@ -223,7 +226,13 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     val termuxBridge = TermuxBridge(app)
     private val api = AstraApi(prefs)
 
-    private val _dashboard = MutableStateFlow(DashboardUiState(keepScreenAwake = prefs.keepScreenAwake))
+    private val _dashboard = MutableStateFlow(
+        DashboardUiState(
+            keepScreenAwake = prefs.keepScreenAwake,
+            watchdogEnabled = prefs.watchdogEnabled,
+            autoStartOnBoot = prefs.autoStartOnBoot,
+        ),
+    )
     val dashboard: StateFlow<DashboardUiState> = _dashboard.asStateFlow()
 
     private val _agent = MutableStateFlow(AgentUiState())
@@ -278,6 +287,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // --- Dashboard & Server Controls ---
+
+    fun setWatchdogEnabled(enabled: Boolean) {
+        prefs.watchdogEnabled = enabled
+        _dashboard.update { it.copy(watchdogEnabled = enabled) }
+    }
+
+    fun setAutoStartOnBoot(enabled: Boolean) {
+        prefs.autoStartOnBoot = enabled
+        _dashboard.update { it.copy(autoStartOnBoot = enabled) }
+    }
 
     fun setKeepScreenAwake(enabled: Boolean) {
         prefs.keepScreenAwake = enabled
@@ -343,7 +362,15 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-    fun stopAll() = serverAction { api.stopAll() }
+    fun stopAll() = serverAction {
+        try {
+            api.stopAll()
+        } finally {
+            // Respect an intentional shutdown even if the daemon closes the socket mid-shutdown.
+            val app = getApplication<Application>()
+            app.stopService(Intent(app, AstraForegroundService::class.java))
+        }
+    }
 
     fun stopServer() = serverAction { api.stopServer() }
 
@@ -1050,6 +1077,9 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                             networkError = false
                         }
                         val current = _setup.value.activeJobs[jobId] ?: break
+                        if (current.kind == "bootstrap" && current.status == "completed") {
+                            prefs.stackProvisioned = true
+                        }
                         if (current.status != "running") {
                             lastError = null
                             break

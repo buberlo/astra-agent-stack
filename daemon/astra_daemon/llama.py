@@ -599,6 +599,7 @@ class LlamaController:
         return status == "ready"
 
     async def fetch_metrics(self):
+        current_slots = []
         async with self.client() as client:
             for endpoint in ("metrics", "slots"):
                 try:
@@ -610,7 +611,7 @@ class LlamaController:
                         if endpoint == "slots":
                             slots = await resp.json()
                             if isinstance(slots, list):
-                                self.state.slots = slots
+                                current_slots = slots
                             continue
                         values = {}
                         for line in (await resp.text()).splitlines():
@@ -633,10 +634,12 @@ class LlamaController:
                 except (aiohttp.ClientError, TimeoutError, ValueError):
                     continue
 
+        return current_slots
+
     async def status(self):
         healthy = await self.health()
-        if healthy:
-            await self.fetch_metrics()
+        # A failed slot probe must not keep the phone awake on stale activity.
+        self.state.slots = await self.fetch_metrics() if healthy else []
         if not self.state.running:
             self.state.backend = self.backend(self.cfg.default_backend)
         try:
