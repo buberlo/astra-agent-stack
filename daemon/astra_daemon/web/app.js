@@ -29,7 +29,7 @@ window.addEventListener("unhandledrejection", event => {
 });
 
 function lock() {
-  chatStream?.close();
+  resetChat();
   logStream?.close();
   $("main").hidden = true;
   $("#logout").hidden = true;
@@ -42,6 +42,7 @@ function lock() {
 async function api(path, body, method = body === undefined ? "GET" : "POST") {
   const response = await fetch("/api/" + path, {
     cache: "no-store",
+    ...(path.startsWith("tasks") && AbortSignal.timeout ? {signal: AbortSignal.timeout(60000)} : {}),
     method,
     ...(body === undefined ? {} : {
       headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
@@ -85,6 +86,7 @@ $("#logout").onclick = async () => {
 
 function selectTab(name) {
   tab = name;
+  syncClock();
   for (const section of all("section")) section.hidden = section.id !== tab;
   for (const item of all("[data-tab]")) item.classList.toggle("active", item.dataset.tab === tab);
   logStream?.close();
@@ -191,9 +193,9 @@ async function selectBot(id) {
   renderBots();
   $("#history").replaceChildren();
   const recent = await openTask(null);
-  if (recent?.length && botId === id && !taskId && !$("#prompt").value) {
+  if (recent?.length && botId === id && !taskId && !live && !$("#prompt").value) {
     const latest = recent.reduce((a, b) => a.updated_at >= b.updated_at ? a : b);
-    await openTask(latest.id);
+    await openTask(latest.id, latest.status === "running");
   }
 }
 
@@ -327,7 +329,7 @@ async function historyList() {
   const activity = task => Number(["running", "queued"].includes(task.status));
   tasks.sort((a, b) => activity(b) - activity(a));
   $("#history").replaceChildren(...tasks.map(task => {
-    const item = button(task.title, () => openTask(task.id));
+    const item = button(task.title, () => openTask(task.id, task.status === "running"));
     item.title = task.title;
     item.classList.toggle("active", task.id === taskId);
     return item;
@@ -336,7 +338,69 @@ async function historyList() {
   return tasks;
 }
 
+let live, clock, chatVersion = 0, lastSeq = 0;
+
+function resetChat() {
+  chatVersion++;
+  chatStream?.close();
+  chatStream = null;
+  live?.card.remove();
+  live = null;
+  syncClock();
+  $("#send").disabled = false;
+  running(false);
+}
+
+function syncClock() {
+  clearInterval(clock);
+  if (!live || tab !== "chat" || document.hidden) return;
+  const tick = () => {
+    const seconds = Math.max(0, Math.floor(Date.now() / 1000 - live.data.started_at));
+    live.time.textContent = Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+  };
+  tick();
+  clock = setInterval(tick, 1000);
+}
+document.addEventListener("visibilitychange", syncClock);
+
+function showActivity(data) {
+  const card = el("div", "", "activity");
+  const header = el("div", "", "activity-header");
+  const time = el("time"), phase = el("strong"), details = el("small"), target = el("code");
+  phase.setAttribute("role", "status");
+  header.append(el("span", selectedBot()?.name || "Astra"), time);
+  card.append(header, phase, target, details);
+  $("#messages").append(card);
+  live = {card, time, phase, details, target, data, stopping: false};
+  running(true);
+  renderActivity();
+  syncClock();
+  card.scrollIntoView({block: "end", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth"});
+  return live;
+}
+
+function renderActivity() {
+  const {data, phase, target, details, stopping, disconnected} = live;
+  const labels = {
+    loading: "Loading activity…", sending: "Sending prompt…", prefill: "Reading prompt…", thinking: "Thinking…",
+    generating: "Generating response…", finalizing: "Saving response…",
+    tool_running: "Running " + data.active_tool
+  };
+  const title = disconnected ? "Reconnecting…" : stopping ? "Stopping…" : labels[data.phase] || "Thinking…";
+  if (phase.textContent !== title) phase.textContent = title;
+  target.textContent = data.active_tool_target || "";
+  target.hidden = !target.textContent;
+  const tools = data.tools || 0;
+  const stats = [tools + (tools === 1 ? " tool" : " tools")];
+  if (data.step) stats.unshift("Step " + data.step);
+  if (data.completion_tokens) stats.push((data.estimated ? "~" : "") + data.completion_tokens + " tok");
+  if (data.tok_per_sec > 0) stats.push(data.tok_per_sec.toFixed(1) + " tok/s");
+  details.textContent = stats.join(" · ");
+  $("#stop").disabled = stopping;
+}
+
 function running(value) {
+  $("#composer").classList.toggle("busy", value);
   $("#send").hidden = value;
   $("#stop").hidden = !value;
   $("#prompt").disabled = value;
@@ -346,7 +410,7 @@ function bottom() {
 }
 function message(text, role) {
   const node = el("div", text, role);
-  $("#messages").append(node);
+  $("#messages").insertBefore(node, live?.card || null);
   bottom();
   return node;
 }
@@ -355,8 +419,10 @@ function stats(metrics) {
   return metrics.completion_tokens + " tokens · " + speed + " tok/s · " + metrics.elapsed_ms + " ms";
 }
 
-async function openTask(id) {
-  chatStream?.close();
+async function openTask(id, knownRunning = false) {
+  resetChat();
+  const version = chatVersion;
+  lastSeq = 0;
   drawer(false);
   drafts.set(taskId || botId, $("#prompt").value);
   taskId = id;
@@ -364,62 +430,95 @@ async function openTask(id) {
   $("#composer").hidden = selectedBot()?.archived && !id;
   $("#messages").replaceChildren();
   $("#welcome").hidden = Boolean(id);
-  running(Boolean(id));
+  $("#send").disabled = Boolean(id);
   if (!id) {
     if (!selectedBot()?.archived) $("#prompt").focus();
     return historyList();
   }
+  if (knownRunning) showActivity({phase: "loading", started_at: Date.now() / 1000});
   historyList();
   refreshBots();
   let task;
   try {
     task = await api("tasks/" + id);
   } catch (err) {
-    if (taskId === id) {
-      running(false);
+    if (version === chatVersion) {
+      resetChat();
       message("Failed to load chat: " + err.message, "stats");
     }
     return;
   }
-  if (taskId !== id) return;
-  const live = task.status === "running";
+  if (version !== chatVersion) return;
+  $("#send").disabled = false;
+  const busy = task.status === "running";
+  lastSeq = task.events.at(-1)?.seq || 0;
   for (const row of task.messages) {
-    if (live && row.turn === task.current_turn && row.role !== "user") continue;
+    if (busy && row.turn === task.current_turn && row.role !== "user") continue;
     if (row.role === "tool") message("⚙ " + row.name, "tool");
     else if (row.content) message(row.content, row.role);
   }
-  if (live) {
+  if (busy) {
+    const data = task.activity || {phase: "prefill", started_at: Date.now() / 1000};
+    if (live) {
+      live.data = data;
+      syncClock();
+      renderActivity();
+      bottom();
+    } else showActivity(data);
     const previous = task.events.filter(e => e.payload.turn < task.current_turn).pop();
-    streamTask(id, previous?.seq || 0);
+    streamTask(id, previous?.seq || 0, task.current_turn);
   } else {
-    running(false);
+    resetChat();
     if (task.metrics) message(stats(task.metrics), "stats");
     if (task.status !== "completed") message(task.error || task.status, "stats");
   }
 }
 
-function streamTask(id, after) {
+function streamTask(id, after, turn) {
   const stream = new EventSource("/api/tasks/" + id + "/stream?after=" + after);
   chatStream = stream;
-  let output;
-  const progress = message("Working…", "stats");
-  stream.addEventListener("step", event => progress.textContent = JSON.parse(event.data).message);
-  stream.addEventListener("tool_call", event => {
-    output = null;
-    message("⚙ " + JSON.parse(event.data).name, "tool");
+  let output, failures = 0;
+  for (const kind of ["step", "tool_call", "tool_result", "token", "metrics"]) {
+    stream.addEventListener(kind, event => {
+      if (stream !== chatStream) return;
+      failures = 0;
+      const data = JSON.parse(event.data);
+      if (data.turn < turn) return;
+      if (data.activity && data.seq > (live.data.seq || 0)) {
+        const previous = live.data;
+        live.data = data.activity;
+        renderActivity();
+        if (previous.phase !== data.activity.phase || previous.active_tool_target !== data.activity.active_tool_target) bottom();
+      }
+      if (kind === "tool_call") {
+        output = null;
+        message("⚙ " + data.name, "tool");
+      }
+      if (kind === "token" && data.channel !== "reasoning") {
+        if (!output) output = message("", "assistant");
+        output.append(document.createTextNode(data.delta));
+        bottom();
+      }
+    });
+  }
+  stream.onopen = () => {
+    if (stream !== chatStream) return;
+    live.disconnected = false;
+    renderActivity();
+  };
+  stream.addEventListener("done", event => {
+    if (stream !== chatStream || (event.data && JSON.parse(event.data).turn < turn)) return;
+    openTask(id);
   });
-  stream.addEventListener("token", event => {
-    const data = JSON.parse(event.data);
-    if (data.channel === "reasoning") return;
-    if (!output) output = message("", "assistant");
-    output.append(document.createTextNode(data.delta));
-    bottom();
-  });
-  stream.addEventListener("metrics", event => message(stats(JSON.parse(event.data)), "stats"));
-  stream.addEventListener("done", () => openTask(id));
   stream.onerror = event => {
-    if (event.data || stream.readyState === EventSource.CLOSED) openTask(id);
-    else progress.textContent = "Reconnecting…";
+    if (stream !== chatStream) return;
+    if (event.data && JSON.parse(event.data).turn < turn) return;
+    if (event.data || stream.readyState === EventSource.CLOSED || ++failures >= 4) {
+      openTask(id);
+    } else {
+      live.disconnected = true;
+      renderActivity();
+    }
   };
 }
 
@@ -432,10 +531,16 @@ $("#prompt").onkeydown = event => {
 };
 $("#composer").onsubmit = async event => {
   event.preventDefault();
-  const prompt = $("#prompt").value.trim();
+  const draftKey = taskId || botId;
+  const draft = $("#prompt").value;
+  const prompt = draft.trim();
   if (!prompt || $("#send").disabled || $("#send").hidden) return;
-  $("#send").disabled = true;
-  const currentBot = botId, currentTask = taskId;
+  $("#welcome").hidden = true;
+  // Navigation saves the textarea, so remove the submitted draft before the POST.
+  drafts.delete(draftKey);
+  $("#prompt").value = "";
+  const user = message(prompt, "user");
+  const turn = showActivity({phase: "sending", started_at: Date.now() / 1000});
   const options = {};
   if ($("#temp").value) options.temperature = $("#temp").valueAsNumber;
   if ($("#cap").value) options.max_tokens = $("#cap").valueAsNumber;
@@ -443,14 +548,43 @@ $("#composer").onsubmit = async event => {
     const task = taskId
       ? await api("tasks/" + taskId + "/messages", {content: prompt, ...options})
       : await api("tasks", {prompt, bot_id: botId, ...options});
-    if (botId !== currentBot || taskId !== currentTask) return;
-    $("#prompt").value = "";
-    await openTask(task.task_id);
-  } finally {
-    $("#send").disabled = false;
+    if (turn.stopping) cancelTurn(turn, task.task_id);
+    if (live !== turn) return;
+    taskId = task.task_id;
+    turn.data.phase = "prefill";
+    renderActivity();
+    streamTask(taskId, lastSeq, task.turn);
+    historyList();
+    refreshBots();
+  } catch (error) {
+    // Restore a failed send without overwriting a newer draft in either chat.
+    if (draftKey === (taskId || botId)) {
+      if (!$("#prompt").value && (!live || live === turn)) $("#prompt").value = draft;
+    } else if (!drafts.get(draftKey)) drafts.set(draftKey, draft);
+    if (live !== turn) return;
+    user.remove();
+    resetChat();
+    message("Failed to send prompt: " + error.message, "stats");
   }
 };
-$("#stop").onclick = () => api("tasks/" + taskId + "/cancel", {});
+
+async function cancelTurn(turn, id) {
+  try {
+    await api("tasks/" + id + "/cancel", {});
+    if (live === turn) openTask(id);
+  } catch (error) {
+    if (live !== turn) return;
+    turn.stopping = false;
+    renderActivity();
+    notify("Cancel failed: " + error.message);
+  }
+}
+$("#stop").onclick = () => {
+  if (!live || live.stopping) return;
+  live.stopping = true;
+  renderActivity();
+  if (live.data.phase !== "sending") cancelTurn(live, taskId);
+};
 
 async function statusPage() {
   const [status, remote] = await Promise.all([api("status"), api("remote/info")]);

@@ -24,9 +24,9 @@ button:hover, a:hover, .active { background: #152b33; color: var(--cyan); border
 button:disabled { opacity: .5; cursor: wait }
 .primary { color: #062128; background: var(--cyan); border-color: transparent; font-weight: 700 }
 .primary:hover { color: #051d22; background: #83edff }
-header, strong, nav, .row, .entry { display: flex; align-items: center; gap: .6rem }
+header, header strong, nav, .row, .entry { display: flex; align-items: center; gap: .6rem }
 header { padding: .85rem 2rem; justify-content: space-between; border-bottom: 1px solid var(--line) }
-strong { font-size: 1.4rem; letter-spacing: -.05em }
+header strong { font-size: 1.4rem; letter-spacing: -.05em }
 .logo, .hero { width: 34px; height: 34px; color: var(--cyan) }
 nav button:not(.active), #history button:not(.active) { background: transparent; border-color: transparent; color: var(--muted) }
 nav button:hover, #history button:hover { color: white }
@@ -147,4 +147,31 @@ dialog::backdrop { background: #030609dc }
   #bot-bar button, #bot-select { margin: 0; padding: .45rem; font-size: .82rem }
   #bot-select { flex: 1; border-color: var(--accent) }
   #bot-form footer button { padding: .45rem }
+}
+
+#messages .activity {
+  background: var(--surface); border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--line));
+  border-radius: 18px; display: grid; gap: .45rem; min-width: 0;
+}
+.activity-header { display: flex; align-items: center; gap: .6rem; color: var(--accent) }
+.activity-header::before {
+  content: ""; flex: none; width: 10px; height: 10px; background: currentColor; border-radius: 50%;
+  animation: pulse .85s ease-in-out infinite alternate;
+}
+.activity-header span {
+  font-size: .82rem; font-weight: 600; padding: .18rem .7rem; border-radius: 1rem;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.activity-header time { margin-left: auto; font: 1rem monospace }
+.activity code, .activity small { color: var(--muted); font-variant-numeric: tabular-nums }
+#composer.busy { position: relative; overflow: hidden }
+#composer.busy::before {
+  content: ""; position: absolute; top: 0; left: 0; height: 2px; width: 45%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: sweep 1.5s ease-in-out infinite alternate;
+}
+@keyframes pulse { from { opacity: .35 } to { opacity: 1 } }
+@keyframes sweep { from { transform: translateX(-20%) } to { transform: translateX(145%) } }
+@media (prefers-reduced-motion: reduce) {
+  .activity-header::before, #composer.busy::before { animation: none }
 }

@@ -145,11 +145,15 @@ async def test_live_fanout_cancel(astra_client):
             if event == "token":
                 assert data["channel"] == "reasoning"
                 break
+    snapshot = (await (await c.get(path)).json())["activity"]
+    assert snapshot == data["activity"]
+    assert snapshot["phase"] == "thinking" and snapshot["completion_tokens"] > 0
     assert (await c.post(path + "/messages", json={"content": "busy"})).status == 409
     assert (await (await c.post(path + "/cancel")).json())["cancelled"]
     for stream in streams:
         assert [(k, d["status"]) async for k, d in stream] == [("done", "cancelled")]
-    assert (await (await c.get(path)).json())["status"] == "cancelled"
+    task = await (await c.get(path)).json()
+    assert task["status"] == "cancelled" and "activity" not in task
 
 
 async def test_tools_and_error_events(astra_client):

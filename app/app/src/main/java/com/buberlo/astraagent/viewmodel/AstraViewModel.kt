@@ -30,6 +30,8 @@ import com.buberlo.astraagent.data.AstraLogEvent
 import com.buberlo.astraagent.data.AstraPreferences
 import com.buberlo.astraagent.data.AstraTaskEvent
 import com.buberlo.astraagent.data.BenchmarkResult
+import com.buberlo.astraagent.data.CreatedTask
+import com.buberlo.astraagent.data.LiveActivity
 import com.buberlo.astraagent.data.DaemonSyncManager
 import com.buberlo.astraagent.data.InferencePreset
 import com.buberlo.astraagent.data.JobSummary
@@ -64,6 +66,8 @@ import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -161,6 +165,7 @@ data class AgentUiState(
     val activeTaskStatus: String = "idle",
     val timeline: List<TimelineItem> = emptyList(),
     val isStreaming: Boolean = false,
+    val activity: LiveActivity? = null,
     val lastSeq: Int = 0,
     val error: String? = null,
     val workspaceListing: WorkspaceListing? = null,
@@ -342,6 +347,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     private val drafts = mutableStateMapOf<Pair<String, String>, String>()
     private var botRefreshJob: Job? = null
     private var historyJob: Job? = null
+    private var pendingSend: Deferred<CreatedTask>? = null
     private var chatRequestJob: Job? = null
     val tasksForSelectedBot = combine(agent.map { it.tasks }.distinctUntilChanged(), selectedBotId) { tasks, id ->
         tasks.filter { it.botId == id }
@@ -759,6 +765,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 activeTaskStatus = "idle",
                 timeline = emptyList(),
                 isStreaming = false,
+                activity = null,
                 lastSeq = 0,
                 error = null,
             )
@@ -770,46 +777,65 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
+        _agent.update { state ->
+            val summary = state.tasks.find { it.id == taskId && it.botId == selectedBotId.value }
+            val busy = summary?.status == "running"
+            state.copy(
+                activeTaskId = taskId, activeTaskTitle = summary?.title.orEmpty(), timeline = emptyList(),
+                lastSeq = 0, error = null, activeTaskStatus = "loading", isStreaming = busy,
+                activity = if (busy) LiveActivity(phase = "loading") else null,
+            )
+        }
         chatRequestJob = viewModelScope.launch {
-            _agent.update { it.copy(error = null) }
             runCatching { withContext(Dispatchers.IO) { api.getTask(taskId) } }
                 .onSuccess { detail ->
                     if (detail.botId != selectedBotId.value) {
-                        _agent.update { it.copy(error = "This chat belongs to another bot.") }
+                        _agent.update { it.copy(activeTaskId = null, activeTaskStatus = "idle", isStreaming = false,
+                            activity = null, error = "This chat belongs to another bot.") }
                         return@launch
                     }
                     val rebuilt = buildTimelineFromDetail(detail)
                     val maxSeq = detail.events.maxOfOrNull { it.seq } ?: 0
                     val stillRunning = detail.status == "running"
+                    val staleRunning = !stillRunning && agent.value.tasks.any {
+                        it.id == detail.id && it.status == "running"
+                    }
                     _agent.update {
                         it.copy(
                             incognito = detail.incognito,
                             activeTaskId = detail.id,
                             activeTaskTitle = detail.title,
                             activeTaskStatus = detail.status,
+                            tasks = it.tasks.withStatus(detail.id, detail.status),
                             timeline = rebuilt,
                             lastSeq = maxSeq,
                             isStreaming = stillRunning,
+                            activity = if (stillRunning) detail.runningActivity().copy(stopping = it.activity?.stopping == true) else null,
                             error = detail.error,
                         )
                     }
                     trackPendingActions(agent.value)
                     if (stillRunning) {
-                        attachTaskStream(detail.id, afterSeq = maxSeq)
+                        attachTaskStream(detail.id, afterSeq = maxSeq, turn = detail.currentTurn)
+                    } else if (staleRunning) {
+                        refreshTasks()
+                        refreshBots()
                     }
                 }.onFailure { err ->
                     ensureActive()
-                    _agent.update { it.copy(error = "Failed to load task: ${err.message}") }
+                    _agent.update { it.copy(activeTaskId = null, activeTaskStatus = "failed",
+                        isStreaming = false, activity = null, error = "Failed to load task: ${err.message}") }
                 }
         }
     }
 
     fun sendAgentPrompt(input: String) {
         val text = input.trim()
-        if (text.isEmpty() || _agent.value.isStreaming) return
+        if (text.isEmpty() || _agent.value.isStreaming || _agent.value.activeTaskStatus == "loading") return
 
         historyJob?.cancel()
         chatRequestJob?.cancel()
+        activeTaskStreamJob?.cancel()
         val botId = selectedBotId.value
         val incognito = _agent.value.incognito
         val existingTaskId = _agent.value.activeTaskId
@@ -819,21 +845,21 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 timeline = it.timeline + userBubble,
                 isStreaming = true,
+                activity = LiveActivity(),
                 activeTaskStatus = "running",
                 error = null,
             )
         }
 
+        // A queued Stop must still receive the new ID if the user switches chats.
+        val request = viewModelScope.async(Dispatchers.IO) {
+            if (existingTaskId == null) api.createTask(prompt = text, incognito = incognito, botId = botId)
+            else api.sendTaskMessage(id = existingTaskId, content = text)
+        }
+        pendingSend = request
         chatRequestJob = viewModelScope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    if (existingTaskId == null) {
-                        api.createTask(prompt = text, incognito = incognito, botId = botId)
-                    } else {
-                        api.sendTaskMessage(id = existingTaskId, content = text)
-                    }
-                }
-            }.onSuccess { created ->
+            runCatching { request.await() }.onSuccess { created ->
+                ensureActive()
                 // Keep text entered while POST /tasks was in flight with the new conversation.
                 if (existingTaskId == null) {
                     setDraft(getDraft(botId, null), botId, created.taskId)
@@ -846,15 +872,17 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         activeTaskTitle =
                             if (existingTaskId == null) text.take(64) else it.activeTaskTitle,
                         activeTaskStatus = created.status,
+                        activity = it.activity?.copy(phase = "prefill"),
                     )
                 }
                 refreshTasks()
-                attachTaskStream(created.taskId, afterSeq = afterSeq)
+                attachTaskStream(created.taskId, afterSeq = afterSeq, turn = created.turn)
             }.onFailure { err ->
                 ensureActive()
                 _agent.update {
                     it.copy(
                         isStreaming = false,
+                        activity = null,
                         activeTaskStatus = "failed",
                         error = err.message ?: "Failed to send prompt",
                         timeline =
@@ -871,16 +899,49 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelActiveTask() {
-        val taskId = _agent.value.activeTaskId ?: return
+        val current = agent.value
+        val live = current.activity ?: return
+        if (live.stopping) return
+        val request = if (live.phase == "sending") pendingSend else null
+        val owner = chatRequestJob
+        _agent.update { it.copy(activity = live.copy(stopping = true)) }
         viewModelScope.launch {
-            runCatching { withContext(Dispatchers.IO) { api.cancelTask(taskId) } }
-                .onFailure { err ->
-                    _agent.update { it.copy(error = "Cancel failed: ${err.message}") }
+            val id = runCatching { request?.await()?.taskId ?: current.activeTaskId }.getOrNull() ?: return@launch
+            fun stillStopping() = chatRequestJob === owner && agent.value.activeTaskId == id &&
+                agent.value.activity?.stopping == true
+
+            val cancelled = try {
+                withContext(Dispatchers.IO) { api.cancelTask(id) }
+            } catch (err: Exception) {
+                ensureActive()
+                if (stillStopping()) _agent.update {
+                    it.copy(error = "Cancel failed: ${err.message}", activity = it.activity?.copy(stopping = false))
                 }
+                return@launch
+            }
+
+            // SSE may finish first. Refresh both lists even if its terminal event already arrived.
+            refreshBots()
+            if (chatRequestJob === owner) refreshTasks()
+            if (!stillStopping()) return@launch
+
+            // Keep the transcript visible while recovering the terminal cursor during SSE backoff.
+            val detail = runCatching { withContext(Dispatchers.IO) { api.getTask(id) } }.getOrNull()
+            ensureActive()
+            if (!stillStopping()) return@launch
+            if (detail?.status == "running" || (detail == null && !cancelled)) {
+                _agent.update { it.copy(activity = it.activity?.copy(stopping = false)) }
+                return@launch
+            }
+            activeTaskStreamJob?.cancel()
+            chatRequestJob?.cancel()
+            _agent.update { it.afterCancellation(id, detail) }
+            trackPendingActions(agent.value)
+            refreshWorkspaceApks()
         }
     }
 
-    private fun attachTaskStream(taskId: String, afterSeq: Int) {
+    private fun attachTaskStream(taskId: String, afterSeq: Int, turn: Int) {
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob =
             viewModelScope.launch {
@@ -891,6 +952,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 while (isActive) {
                     try {
                         api.streamTaskEvents(taskId = taskId, afterSeq = cursor).collect { event ->
+                            // If the previous terminal cursor was unavailable, replay may span turns.
+                            if (event.turn < turn) return@collect
                             _agent.update { applyTaskEvent(it, event) }
                             if (event is AstraTaskEvent.DeviceAction) trackPendingActions(agent.value)
                             attempt = 0
@@ -921,12 +984,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                                     timeline = buildTimelineFromDetail(detail),
                                     lastSeq = maxOf(it.lastSeq, detail.events.maxOfOrNull { e -> e.seq } ?: 0),
                                     isStreaming = false,
+                                    activity = null,
                                     error = detail.error,
                                 )
                             }
                         }
                         lastError = null
                         break
+                    }
+                    detail?.activity?.let { snapshot ->
+                        _agent.update { it.copy(activity = snapshot.copy(stopping = it.activity?.stopping == true)) }
                     }
                     attempt += 1
                     // Keep retrying (capped backoff) while the daemon confirms the task is still
@@ -943,6 +1010,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     _agent.update {
                         it.copy(
                             isStreaming = false,
+                            activity = null,
                             error = lastError,
                             timeline =
                                 it.timeline +
@@ -955,17 +1023,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 if (isActive) {
-                    _agent.update {
-                        val finalized =
-                            it.timeline.map { item ->
-                                if (item is TimelineItem.AssistantBubble && item.streaming) {
-                                    item.copy(streaming = false)
-                                } else {
-                                    item
-                                }
-                            }
-                        it.copy(isStreaming = false, timeline = finalized)
-                    }
+                    _agent.update { it.finishStreaming() }
                     trackPendingActions(agent.value)
                     refreshTasks()
                     refreshWorkspaceApks()
@@ -1951,9 +2009,52 @@ internal object TaskStreamReconnect {
     fun isTerminal(status: String): Boolean = status !in setOf("queued", "running", "pending")
 }
 
+private fun List<TaskSummary>.withStatus(id: String, status: String) =
+    map { if (it.id == id) it.copy(status = status) else it }
+
+private fun AgentUiState.finishStreaming() = copy(
+    isStreaming = false,
+    activity = null,
+    timeline = timeline.map {
+        when {
+            it is TimelineItem.ToolCallCard && it.inProgress -> it.copy(inProgress = false)
+            it is TimelineItem.AssistantBubble && it.streaming -> it.copy(streaming = false)
+            else -> it
+        }
+    },
+)
+
+internal fun AgentUiState.afterCancellation(id: String, detail: TaskDetail?): AgentUiState {
+    if (activeTaskId != id || activity?.stopping != true) return this
+    val status = detail?.status ?: "cancelled"
+    // A cancelled response can contain partial text that was never persisted.
+    val transcript = if (detail != null && (status != "cancelled" || timeline.isEmpty())) {
+        buildTimelineFromDetail(detail)
+    } else timeline.dropLastWhile { it is TimelineItem.StepChip }
+    return copy(
+        activeTaskStatus = status,
+        tasks = tasks.withStatus(id, status),
+        timeline = transcript,
+        lastSeq = maxOf(lastSeq, detail?.events?.maxOfOrNull { it.seq } ?: 0),
+        error = detail?.error,
+    ).finishStreaming()
+}
+
+internal fun TaskDetail.runningActivity(): LiveActivity {
+    activity?.let { return it }
+    val start = events.indexOfLast { it is AstraTaskEvent.Done || it is AstraTaskEvent.Error } + 1
+    return events.drop(start).fold(LiveActivity(phase = "prefill")) { live, event -> live.advance(event) }
+}
+
 internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUiState {
     // Replayed frames after a reconnect must not duplicate tokens or tool cards.
     if (event.seq > 0 && event.seq <= state.lastSeq) return state
+    val updated = reduceTaskEvent(state, event)
+    return if (updated.isStreaming) updated.copy(activity = (state.activity ?: LiveActivity()).advance(event))
+    else updated
+}
+
+private fun reduceTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUiState {
     val nextSeq = maxOf(state.lastSeq, event.seq)
     val list = state.timeline.toMutableList()
     return when (event) {
@@ -2093,6 +2194,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
                 timeline = list,
                 activeTaskStatus = event.status,
                 isStreaming = false,
+                activity = null,
             )
         }
 
@@ -2112,6 +2214,7 @@ internal fun applyTaskEvent(state: AgentUiState, event: AstraTaskEvent): AgentUi
                 timeline = list,
                 activeTaskStatus = "failed",
                 isStreaming = false,
+                activity = null,
                 error = event.message,
             )
         }
