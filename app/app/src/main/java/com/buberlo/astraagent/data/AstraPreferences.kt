@@ -32,6 +32,18 @@ enum class InferencePreset(
 class AstraPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("astra_prefs", Context.MODE_PRIVATE)
 
+    var watchdogEnabled: Boolean
+        get() = prefs.getBoolean("watchdog_enabled", true)
+        set(value) = prefs.edit().putBoolean("watchdog_enabled", value).apply()
+
+    var autoStartOnBoot: Boolean
+        get() = prefs.getBoolean("auto_start_on_boot", true)
+        set(value) = prefs.edit().putBoolean("auto_start_on_boot", value).apply()
+
+    var stackProvisioned: Boolean
+        get() = prefs.getBoolean("stack_provisioned", false)
+        set(value) = prefs.edit().putBoolean("stack_provisioned", value).apply()
+
     var keepScreenAwake: Boolean
         get() = prefs.getBoolean(KEEP_SCREEN_AWAKE, true)
         set(value) = prefs.edit().putBoolean(KEEP_SCREEN_AWAKE, value).apply()

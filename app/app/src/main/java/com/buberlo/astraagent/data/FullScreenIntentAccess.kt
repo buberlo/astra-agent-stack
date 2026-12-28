@@ -26,10 +26,32 @@ internal fun fullScreenSettingsIntents(packageName: String): List<Intent> {
 }
 
 /** Opens the Android 14+ full-screen intent settings, falling back to app notification settings. */
-fun Context.openFullScreenIntentSettings() {
+fun Context.openFullScreenIntentSettings() = openFirstAvailable(fullScreenSettingsIntents(packageName))
+
+private fun appInfoIntent(pkg: String) =
+    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", pkg, null))
+
+fun Context.openAppInfo(pkg: String = packageName) = openFirstAvailable(listOf(appInfoIntent(pkg)))
+
+fun Context.openBatterySettings() = openFirstAvailable(
+    listOf(
+        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.fromParts("package", packageName, null)),
+        Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+        appInfoIntent(packageName),
+    ),
+)
+
+fun Context.openNotificationSettings() = openFirstAvailable(
+    listOf(
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName),
+        appInfoIntent(packageName),
+    ),
+)
+
+private fun Context.openFirstAvailable(intents: List<Intent>) {
     // Only a non-Activity context needs NEW_TASK; from an Activity, Settings stays in our task so Back returns here.
     val newTask = findActivity() == null
-    for (intent in fullScreenSettingsIntents(packageName)) {
+    for (intent in intents) {
         try {
             startActivity(if (newTask) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) else intent)
             return
