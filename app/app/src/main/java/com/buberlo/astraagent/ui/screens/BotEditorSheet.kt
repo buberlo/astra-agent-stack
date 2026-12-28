@@ -37,10 +37,20 @@ internal fun Bot.updateRequest() = BotUpdateRequest(
     clearTemperature = temperature == null, clearMaxTokens = maxTokens == null, clearAllowedTools = allowedTools == null,
 )
 
+private const val MaxBotNameLength = 40
+
+internal fun duplicateBotName(name: String, bots: List<Bot>): String {
+    val names = bots.filterNot { it.isArchived }.map { it.name.trim().lowercase() }.toSet()
+    return generateSequence(1) { it + 1 }.map { n ->
+        val suffix = if (n == 1) " copy" else " copy $n"
+        name.take(MaxBotNameLength - suffix.length).trimEnd { it.isWhitespace() || it.isHighSurrogate() } + suffix
+    }.first { it.lowercase() !in names }
+}
+
 internal fun botNameError(name: String, id: String?, bots: List<Bot>) = when {
     name.isBlank() -> "Name is required"
-    name.length > 40 -> "Name must be 40 characters or fewer"
-    bots.any { it.id != id && it.name.trim().equals(name.trim(), ignoreCase = true) } -> "Name already in use"
+    name.length > MaxBotNameLength -> "Name must be $MaxBotNameLength characters or fewer"
+    bots.any { !it.isArchived && it.id != id && it.name.trim().equals(name.trim(), ignoreCase = true) } -> "Name already in use"
     else -> null
 }
 
@@ -59,7 +69,7 @@ internal fun BotEditorSheet(vm: AstraViewModel, botId: String?) {
     val profiles by vm.toolProfiles.collectAsState()
     val saving by vm.savingBot.collectAsState()
     val error by vm.botError.collectAsState()
-    val existing = bots.find { it.id == botId }
+    val existing = bots.find { it.id == botId && !it.isArchived }
     if (botId != null && existing == null) {
         TextButton(onClick = vm::closeCompanionPane) { Text("Bot unavailable · Close") }
         return

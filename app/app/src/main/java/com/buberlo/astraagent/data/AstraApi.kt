@@ -916,11 +916,17 @@ private fun <T> withLegacyFallback(fallback: () -> T, request: () -> T): T =
         fallback()
     }
 
-internal fun JSONObject.parseBotList(): List<Bot> {
+internal fun JSONObject.parseBotList(archived: Boolean = false): List<Bot> {
     val bots = optJSONArray("bots") ?: JSONArray()
     return (0 until bots.length()).mapNotNull { index ->
-        bots.optJSONObject(index)?.parseBot()?.takeIf { it.id.isNotBlank() }
-    }.ifEmpty { listOf(defaultBotAstra()) }
+        val bot = bots.optJSONObject(index)?.parseBot() ?: return@mapNotNull null
+        when {
+            bot.id.isBlank() -> null
+            !archived -> bot
+            bot.isBuiltin || bot.chatCount > 0 -> bot.copy(isArchived = true)
+            else -> null
+        }
+    }.ifEmpty { if (archived) emptyList() else listOf(defaultBotAstra()) }
 }
 
 internal fun JSONObject.parseToolProfiles(): List<ToolProfileInfo> {
@@ -1176,7 +1182,12 @@ class AstraApi(private val prefs: AstraPreferences) {
     }
 
     fun listBots(): List<Bot> = botsWithLegacyFallback {
-        executeJson(baseRequest("/api/bots").build()).parseBotList()
+        val active = executeJson(baseRequest("/api/bots").build()).parseBotList()
+        val archived = withLegacyFallback({ emptyList() }) {
+            executeJson(baseRequest("/api/bots", mapOf("archived" to "1")).build()).parseBotList(archived = true)
+        }
+        // Older daemons may ignore the archive query and return the active list again.
+        (active + archived).distinctBy { it.id }
     }
 
     fun listToolProfiles(): List<ToolProfileInfo> = withLegacyFallback(::defaultToolProfiles) {

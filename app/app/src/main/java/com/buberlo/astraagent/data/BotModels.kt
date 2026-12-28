@@ -24,6 +24,7 @@ data class Bot(
     val chatCount: Int = 0,
     val runningCount: Int = 0,
     val lastActivityAt: Double? = null,
+    val isArchived: Boolean = false,
 )
 
 data class ToolProfileInfo(

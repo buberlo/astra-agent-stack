@@ -80,6 +80,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+// An archive is only selected deliberately from an already loaded bot list.
+internal fun selectedBotAfterRefresh(id: String, previous: List<Bot>, refreshed: List<Bot>): String {
+    val selected = refreshed.find { it.id == id } ?: return "astra"
+    if (selected.isArchived && previous.none { it.id == id && it.isArchived }) return "astra"
+    return id
+}
+
 // --- Dashboard State ---
 
 data class DashboardUiState(
@@ -672,8 +679,9 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         botRefreshJob = viewModelScope.launch {
             try {
                 val list = withContext(Dispatchers.IO) { api.listBots() }
+                val selection = selectedBotAfterRefresh(selectedBotId.value, _bots.value, list)
                 _bots.value = list
-                if (list.none { it.id == selectedBotId.value }) selectBot("astra")
+                if (selection != selectedBotId.value) selectBot(selection)
                 _toolProfiles.value = withContext(Dispatchers.IO) { api.listToolProfiles() }
                 _botError.value = null
                 val recent = withContext(Dispatchers.IO) { api.listTasks() }

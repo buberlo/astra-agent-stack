@@ -1,6 +1,8 @@
 package com.buberlo.astraagent.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.*
@@ -28,14 +30,18 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.buberlo.astraagent.data.*
 import com.buberlo.astraagent.ui.CompanionPane
+import com.buberlo.astraagent.ui.SidebarPage
+import com.buberlo.astraagent.ui.chatListTitle
 import com.buberlo.astraagent.ui.runDeviceAction
 import com.buberlo.astraagent.ui.shouldAutoCollapseBotSidebar
+import com.buberlo.astraagent.ui.showTopBarBotControls
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.ui.toolLabel
 import com.buberlo.astraagent.viewmodel.AgentUiState
@@ -59,7 +65,7 @@ fun AgentScreen(vm: AstraViewModel) {
     val expanded by vm.botSidebarExpanded.collectAsState()
     val wide = LocalWideLayout.current
     val ime = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    var switcher by rememberSaveable { mutableStateOf(false) }
+    var sheetPage by rememberSaveable { mutableStateOf<SidebarPage?>(null) }
     var focusPath by rememberSaveable { mutableStateOf<String?>(null) }
     var attaching by rememberSaveable { mutableStateOf(false) }
     fun workspace(path: String? = null, attach: Boolean = false) {
@@ -81,29 +87,43 @@ fun AgentScreen(vm: AstraViewModel) {
     BoxWithConstraints(Modifier.fillMaxSize().background(AstraPalette.Background)) {
         val auto = shouldAutoCollapseBotSidebar((maxWidth + 84.dp).value.toInt(), pane != CompanionPane.None, ime)
         val sidebar = wide && expanded && !auto
-        fun openBots() {
+        LaunchedEffect(sidebar) {
+            if (sidebar) sheetPage = null
+        }
+        fun openSidebar(page: SidebarPage) {
             vm.refreshBots()
             vm.refreshTasks()
-            if (wide && !auto && !sidebar) vm.setBotSidebarExpanded(true) else switcher = true
+            if (page == SidebarPage.Chats && wide && !auto) vm.setBotSidebarExpanded(true)
+            else sheetPage = page
         }
         Row(Modifier.fillMaxSize()) {
             if (sidebar) {
                 Row(Modifier.width(272.dp)) {
-                    Box(Modifier.weight(1f)) { BotSidebar(vm, { vm.setBotSidebarExpanded(false) }, {}) }
+                    Box(Modifier.weight(1f)) {
+                        var page by rememberSaveable { mutableStateOf(sheetPage ?: SidebarPage.Chats) }
+                        BackHandler(page == SidebarPage.Bots) { page = SidebarPage.Chats }
+                        BotSidebar(vm, page, onPageChange = { page = it }, inSheet = false,
+                            onCollapse = { vm.setBotSidebarExpanded(false) })
+                    }
                     VerticalDivider(color = AstraPalette.Hairline)
                 }
             }
             Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
-                ChatTopBar(vm, state, bot, sidebar, ::openBots, { workspace() })
+                ChatTopBar(vm, state, bot, sidebar, ::openSidebar, { workspace() })
                 Column(Modifier.widthIn(max = 800.dp).fillMaxSize()) {
+                    if (!sidebar && sheetPage == null && bot.isArchived && bot.isBuiltin && state.activeTaskId != null) {
+                        BotErrorMessage(vm)
+                    }
                     state.error?.takeUnless { it == (state.timeline.lastOrNull() as? TimelineItem.ErrorCard)?.message }?.let {
                         Text(it, Modifier.padding(12.dp), color = AstraPalette.Amber, maxLines = 3)
                     }
                     Box(Modifier.weight(1f).fillMaxWidth()) {
-                        if (state.timeline.isEmpty() && !state.isStreaming) EmptyChat(bot, vm, ime)
+                        if (state.timeline.isEmpty() && !state.isStreaming && state.activeTaskId == null) EmptyChat(bot, vm, ime)
                         else key(botId, state.activeTaskId) { Timeline(vm, state, bot.name) { workspace(it) } }
                     }
-                    ChatComposer(vm, state, bot.name) { workspace(attach = true) }
+                    if (!bot.isArchived || state.activeTaskId != null) {
+                        ChatComposer(vm, state, bot.name) { workspace(attach = true) }
+                    }
                 }
             }
             if (wide) {
@@ -117,42 +137,82 @@ fun AgentScreen(vm: AstraViewModel) {
                 }
             }
         }
-    }
-    if (switcher) {
-        ModalBottomSheet(onDismissRequest = { switcher = false }, containerColor = AstraPalette.Background,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-            BotSidebar(vm, { switcher = false }, { switcher = false })
+        val page = sheetPage
+        if (!sidebar && page != null) {
+            SidebarSheet(vm, page) { sheetPage = it }
+        } else if (!wide && pane != CompanionPane.None) {
+            ModalBottomSheet(onDismissRequest = vm::closeCompanionPane, containerColor = AstraPalette.Surface,
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { panel() }
         }
-    } else if (!wide && pane != CompanionPane.None) {
-        ModalBottomSheet(onDismissRequest = vm::closeCompanionPane, containerColor = AstraPalette.Surface,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) { panel() }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ChatTopBar(vm: AstraViewModel, state: AgentUiState, bot: Bot, sidebar: Boolean, openBots: () -> Unit, workspace: () -> Unit) {
+private fun SidebarSheet(vm: AstraViewModel, page: SidebarPage, onPageChange: (SidebarPage?) -> Unit) {
+    ModalBottomSheet(
+        onDismissRequest = { onPageChange(null) },
+        containerColor = AstraPalette.Background,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
+    ) {
+        // Handle Back in the dialog window. On Android 13+ the sheet's own platform
+        // callback would otherwise take precedence over BackHandler.
+        val owner = LocalView.current.findViewTreeOnBackPressedDispatcherOwner()
+            ?: LocalOnBackPressedDispatcherOwner.current
+        if (owner != null) {
+            CompositionLocalProvider(LocalOnBackPressedDispatcherOwner provides owner) {
+                BackHandler { onPageChange(page.onBack()) }
+            }
+        }
+        BotSidebar(vm, page, onPageChange = onPageChange, inSheet = true, onCollapse = { onPageChange(null) })
+    }
+}
+
+internal fun AgentUiState.chatTopBarTitle(bot: Bot): String {
+    val taskId = activeTaskId ?: return bot.name
+    val preview = tasks.find { it.id == taskId && it.botId == bot.id }?.preview.orEmpty()
+    return chatListTitle(activeTaskTitle, preview)
+}
+
+@Composable
+private fun ChatTopBar(vm: AstraViewModel, state: AgentUiState, bot: Bot, sidebar: Boolean,
+    openSidebar: (SidebarPage) -> Unit, workspace: () -> Unit) {
     val unseen by vm.unseenWorkspaceCount.collectAsState()
-    var menu by remember { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf<String?>(null) }
+    var menu by remember(bot.id, bot.isArchived) { mutableStateOf(false) }
+    var confirm by remember(bot.id, bot.isArchived) { mutableStateOf<String?>(null) }
     BoxWithConstraints(Modifier.fillMaxWidth().height(56.dp)) {
         val compact = maxWidth < 350.dp || (maxWidth < 390.dp && state.incognito)
+        val showControls = showTopBarBotControls(sidebar)
+        val canRestart = !state.isStreaming && !bot.isArchived
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-            if (!sidebar) IconButton(onClick = openBots) { Icon(Icons.Default.Menu, "Show bots") }
-            Row(Modifier.weight(1f).height(48.dp).clickable(onClick = openBots).padding(start = 4.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                BotAvatarView(bot)
-                Text(bot.name, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleSmall,
+            if (showControls) {
+                IconButton(onClick = { openSidebar(SidebarPage.Chats) }) { Icon(Icons.Default.Menu, "Show chats") }
+                Row(Modifier.weight(1f).height(48.dp).clickable { openSidebar(SidebarPage.Bots) }.padding(start = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    BotAvatarView(bot)
+                    BotLabel(bot, Modifier.weight(1f, fill = false))
+                    Icon(Icons.Default.ExpandMore, "Switch bot", Modifier.size(18.dp))
+                }
+                if (!compact && !bot.isArchived) IconButton(onClick = { vm.startNewTask() }) {
+                    Icon(Icons.Default.Edit, "New chat")
+                }
+            } else {
+                val title = remember(state.activeTaskId, state.activeTaskTitle, state.tasks, bot.id, bot.name) {
+                    state.chatTopBarTitle(bot)
+                }
+                Text(title, Modifier.weight(1f).padding(start = 16.dp),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = if (state.activeTaskId == null) AstraPalette.Secondary else AstraPalette.Primary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Icon(Icons.Default.ExpandMore, "Switch bot", Modifier.size(18.dp))
             }
-            if (!compact) IconButton(onClick = { vm.startNewTask() }) { Icon(Icons.Default.Edit, "New chat") }
             if (state.incognito) {
-                Surface(onClick = { confirm = "mode" }, enabled = !state.isStreaming,
+                Surface(onClick = { confirm = "mode" }, enabled = canRestart,
                     color = AstraPalette.Incognito.copy(alpha = .16f), shape = CircleShape) {
                     Text("Incognito", Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         style = MaterialTheme.typography.labelMedium, color = AstraPalette.Incognito)
                 }
-            } else IconButton(onClick = { confirm = "mode" }, enabled = !state.isStreaming) {
+            } else IconButton(onClick = { confirm = "mode" }, enabled = canRestart) {
                 Icon(Icons.Default.VisibilityOff, "Incognito", tint = AstraPalette.Secondary)
             }
             IconButton(onClick = workspace) {
@@ -164,17 +224,27 @@ private fun ChatTopBar(vm: AstraViewModel, state: AgentUiState, bot: Bot, sideba
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "Chat options") }
                 DropdownMenu(menu, { menu = false }) {
-                    if (compact) DropdownMenuItem({ Text("New chat") }, { menu = false; vm.startNewTask() })
-                    DropdownMenuItem({ Text("Bot settings") }, {
-                        menu = false
-                        vm.openCompanionPane(CompanionPane.BotEditor(bot.id))
-                    })
-                    DropdownMenuItem({ Text("Clear chat") }, { menu = false; confirm = "clear" }, enabled = !state.isStreaming)
+                    if (bot.isArchived) {
+                        DropdownMenuItem({ Text("Back to Astra") }, { menu = false; vm.selectBot("astra") })
+                        if (bot.isBuiltin) DropdownMenuItem({ Text("Reset bot") }, { menu = false; confirm = "reset" })
+                    } else {
+                        if (showControls && compact) DropdownMenuItem({ Text("New chat") },
+                            { menu = false; vm.startNewTask() })
+                        DropdownMenuItem({ Text("Bot settings") }, {
+                            menu = false
+                            vm.openCompanionPane(CompanionPane.BotEditor(bot.id))
+                        })
+                        DropdownMenuItem({ Text("Clear chat") }, { menu = false; confirm = "clear" }, enabled = canRestart)
+                    }
                 }
             }
         }
     }
     confirm?.let { action ->
+        if (action == "reset") {
+            BotConfirmation(vm, bot, "Reset", { confirm = null })
+            return@let
+        }
         val mode = action == "mode"
         AlertDialog(onDismissRequest = { confirm = null },
             title = { Text(if (!mode) "Clear chat?" else if (state.incognito) "Resume memory?" else "Start incognito chat?") },
@@ -195,6 +265,20 @@ private fun ChatTopBar(vm: AstraViewModel, state: AgentUiState, bot: Bot, sideba
 private fun EmptyChat(bot: Bot, vm: AstraViewModel, ime: Boolean) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+        if (bot.isArchived) {
+            var reset by remember(bot.id) { mutableStateOf(false) }
+            val error by vm.botError.collectAsState()
+            Text("Archived bot", style = MaterialTheme.typography.headlineSmall)
+            Text(if (bot.chatCount > 0) "Choose an existing chat from history." else "No saved chats.",
+                color = AstraPalette.Secondary)
+            error?.let { Text(it, color = AstraPalette.Amber) }
+            TextButton(onClick = { vm.selectBot("astra") }) { Text("Back to Astra") }
+            if (bot.isBuiltin) {
+                TextButton(onClick = { reset = true }) { Text("Reset bot") }
+                if (reset) BotConfirmation(vm, bot, "Reset", { reset = false })
+            }
+            return@Column
+        }
         Text("What can I help you do?", style = MaterialTheme.typography.headlineSmall)
         Text(if (bot.id == "astra") "Running on your tablet" else listOf(bot.name, bot.description).filter(String::isNotBlank).joinToString(" · "),
             Modifier.padding(vertical = 10.dp), color = AstraPalette.Secondary)
