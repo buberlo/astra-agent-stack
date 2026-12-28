@@ -84,6 +84,8 @@ import com.buberlo.astraagent.ui.workspaceBreadcrumbs
 import com.buberlo.astraagent.ui.workspaceChildren
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 import com.buberlo.astraagent.viewmodel.TimelineItem
+import com.buberlo.astraagent.voice.VoiceInputState
+import com.buberlo.astraagent.voice.appendTranscript
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -95,6 +97,10 @@ fun AgentScreen(vm: AstraViewModel) {
         if (dashboard.daemonReachable && !state.isStreaming) vm.loadWorkspaceFiles(state.workspaceListing?.path ?: ".")
     }
     var prompt by rememberSaveable { mutableStateOf("") }
+    val voice by vm.voiceState.collectAsState()
+    LaunchedEffect(vm) {
+        vm.voiceTranscripts.collect { prompt = appendTranscript(prompt, it) }
+    }
     var showTasksSheet by remember { mutableStateOf(false) }
     var showWorkspaceSheet by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -214,14 +220,20 @@ fun AgentScreen(vm: AstraViewModel) {
 
         // Reserve room for the composer when the keyboard reduces the available height.
         BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val bannerHeight = (maxHeight - 96.dp).coerceIn(0.dp, 240.dp)
+            val reserve = when (voice) {
+                is VoiceInputState.Recording, is VoiceInputState.Error -> 152.dp
+                VoiceInputState.Transcribing -> 120.dp
+                else -> 96.dp
+            }
+            val bannerHeight = (maxHeight - reserve).coerceIn(0.dp, 240.dp)
             if (bannerHeight >= 48.dp) {
                 Box(Modifier.heightIn(max = bannerHeight).verticalScroll(rememberScrollState())) {
                     BuiltApksCard(vm)
                 }
             }
         }
-        Surface(
+        VoiceStatus(vm, voice)
+        if (voice !is VoiceInputState.Recording) Surface(
             color = AstraPalette.SurfaceVariant,
             shape = RoundedCornerShape(28.dp),
             modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -251,6 +263,7 @@ fun AgentScreen(vm: AstraViewModel) {
                             unfocusedContainerColor = AstraPalette.SurfaceVariant,
                         ),
                 )
+                VoiceMic(vm, voice)
                 Button(
                     onClick = {
                         if (state.isStreaming) {
