@@ -16,11 +16,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -52,7 +50,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -97,28 +94,14 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
             }
         }
 
-    LaunchedEffect(filteredLines.size, logsState.autoScroll) {
+    LaunchedEffect(filteredLines, logsState.autoScroll) {
         if (logsState.autoScroll && filteredLines.isNotEmpty()) {
             logListState.scrollToItem(filteredLines.lastIndex)
         }
     }
 
-    Column(
-        modifier =
-            Modifier
-                .fillMaxSize()
-                .background(AstraPalette.Background)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            "LOGS & SETTINGS",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 1.sp,
-        )
-
+    AdaptivePanes(first = {
+        Text("Logs", style = MaterialTheme.typography.titleLarge)
         // Live SSE Log Terminal Card
         AstraCard {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -159,12 +142,12 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                     }
                 }
 
+                if (filteredLines.isNotEmpty()) {
+                    logsState.error?.let { Text(it, color = AstraPalette.Crimson, style = MaterialTheme.typography.bodySmall) }
+                }
+
                 // Source filter chips: All / Daemon / llama-server
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                WrapRow {
                     LogSource.entries.forEach { src ->
                         FilterChip(
                             selected = logsState.source == src,
@@ -172,14 +155,13 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                             label = { Text(src.label, fontSize = 12.sp) },
                             colors =
                                 FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AstraPalette.Primary,
-                                    selectedLabelColor = AstraPalette.OnPrimary,
+                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
+                                    selectedLabelColor = AstraPalette.Cyan,
                                     containerColor = AstraPalette.SurfaceVariant,
                                     labelColor = AstraPalette.Secondary,
                                 ),
                         )
                     }
-                    Spacer(Modifier.weight(1f))
                     IconButton(
                         onClick = {
                             val text = filteredLines.joinToString("\n") { "[${it.source}] ${it.line}" }
@@ -199,14 +181,15 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
 
                 OutlinedTextField(
                     value = logsState.filterText,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     onValueChange = { vm.setLogFilter(it) },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    placeholder = { Text("Filter log lines…", color = AstraPalette.Muted) },
+                    placeholder = { Text("Filter log lines…", color = AstraPalette.Secondary) },
                     shape = RoundedCornerShape(10.dp),
                     colors =
                         OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AstraPalette.Primary,
+                            focusedBorderColor = AstraPalette.Cyan,
                             unfocusedBorderColor = AstraPalette.Outline,
                             focusedContainerColor = AstraPalette.SurfaceVariant,
                             unfocusedContainerColor = AstraPalette.SurfaceVariant,
@@ -217,7 +200,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                     color = AstraPalette.Background,
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, AstraPalette.Outline),
-                    modifier = Modifier.fillMaxWidth().height(230.dp),
+                    modifier = Modifier.fillMaxWidth().height(if (LocalWideLayout.current) 420.dp else 280.dp),
                 ) {
                     if (filteredLines.isEmpty()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -225,7 +208,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                                 text = logsState.error ?: "Waiting for SSE log stream…",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontFamily.Monospace,
-                                color = AstraPalette.Muted,
+                                color = AstraPalette.Secondary,
                             )
                         }
                     } else {
@@ -246,8 +229,8 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                                 Text(
                                     text = "[${entry.source}] ${entry.line}",
                                     fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    lineHeight = 15.sp,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp,
                                     color = lineColor,
                                 )
                             }
@@ -257,18 +240,15 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
             }
         }
 
-        // Daemon Connection Settings Card
+    }, second = {
+        Text("Settings", style = MaterialTheme.typography.titleLarge)
         AstraCard {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "DAEMON CONNECTION",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    color = AstraPalette.Cyan,
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionTitle("Daemon connection")
 
                 OutlinedTextField(
                     value = baseUrl,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     onValueChange = {
                         baseUrl = it
                         vm.prefs.baseUrl = it
@@ -304,7 +284,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     OutlinedButton(
                         onClick = { vm.testDaemonConnection() },
@@ -341,19 +321,11 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
 
         // Inference Presets & Engine Settings Card
         AstraCard {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "INFERENCE PRESETS",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontFamily = FontFamily.Monospace,
-                    color = AstraPalette.Cyan,
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionTitle("Inference presets")
 
                 // Preset chips
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                WrapRow {
                     InferencePreset.entries.forEach { preset ->
                         FilterChip(
                             selected = selectedPreset == preset,
@@ -367,8 +339,8 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                             label = { Text(preset.label, fontSize = 11.sp) },
                             colors =
                                 FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AstraPalette.Primary,
-                                    selectedLabelColor = AstraPalette.OnPrimary,
+                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
+                                    selectedLabelColor = AstraPalette.Cyan,
                                     containerColor = AstraPalette.SurfaceVariant,
                                     labelColor = AstraPalette.Secondary,
                                 ),
@@ -378,10 +350,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
 
                 // Backend chips: hexagon / vulkan / cpu
                 Text("Backend", style = MaterialTheme.typography.labelSmall, color = AstraPalette.Secondary)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                WrapRow {
                     listOf("hexagon" to "Hexagon v79", "vulkan" to "Vulkan", "cpu" to "CPU").forEach { (id, label) ->
                         FilterChip(
                             selected = backend == id,
@@ -389,8 +358,8 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                             label = { Text(label, fontSize = 12.sp) },
                             colors =
                                 FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AstraPalette.Cyan,
-                                    selectedLabelColor = AstraPalette.OnPrimary,
+                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
+                                    selectedLabelColor = AstraPalette.Cyan,
                                     containerColor = AstraPalette.SurfaceVariant,
                                     labelColor = AstraPalette.Secondary,
                                 ),
@@ -401,6 +370,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                 // Context Size & KV Cache Quantization
                 OutlinedTextField(
                     value = ctxSizeText,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     onValueChange = { value ->
                         ctxSizeText = value.filter { it.isDigit() }
                         selectedPreset =
@@ -418,10 +388,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                     style = MaterialTheme.typography.labelSmall,
                     color = AstraPalette.Secondary,
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                WrapRow {
                     listOf("q8_0", "q4_0", "f16").forEach { kv ->
                         FilterChip(
                             selected = kvCache == kv,
@@ -433,8 +400,8 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
                             label = { Text(kv.uppercase(), fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
                             colors =
                                 FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = AstraPalette.Primary,
-                                    selectedLabelColor = AstraPalette.OnPrimary,
+                                    selectedContainerColor = AstraPalette.Cyan.copy(alpha = 0.14f),
+                                    selectedLabelColor = AstraPalette.Cyan,
                                     containerColor = AstraPalette.SurfaceVariant,
                                     labelColor = AstraPalette.Secondary,
                                 ),
@@ -444,6 +411,7 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
 
                 OutlinedTextField(
                     value = modelPath,
+                    textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                     onValueChange = { modelPath = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
@@ -518,5 +486,5 @@ fun LogsSettingsScreen(vm: AstraViewModel) {
         // In-app update from GitHub Releases
         DaemonSyncCard(vm)
         AppUpdateCard(vm)
-    }
+    })
 }

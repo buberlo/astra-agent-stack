@@ -639,7 +639,18 @@ class LlamaController:
             await self.fetch_metrics()
         if not self.state.running:
             self.state.backend = self.backend(self.cfg.default_backend)
-        return dict(asdict(self.state), healthy=healthy)
+        try:
+            # Report the binary the build script installs (install-llama.sh writes
+            # $ASTRA_HOME/bin/llama-server) as well as a configured override, so a
+            # missing LLAMA_SERVER_BIN override never hides an existing stack binary
+            # that a rebuild would replace.
+            binary_installed = (
+                (self.cfg.astra_home / "bin" / "llama-server").is_file() or self._server_bin().is_file()
+            )
+        except OSError:
+            # An inaccessible override must not make the entire daemon appear offline.
+            binary_installed = None
+        return dict(asdict(self.state), healthy=healthy, binary_installed=binary_installed)
 
     async def benchmark(self, prompt_tokens=512, gen_tokens=128, runs=3, temperature=0.0):
         url = self.cfg.llama_server_url + "/v1/chat/completions"

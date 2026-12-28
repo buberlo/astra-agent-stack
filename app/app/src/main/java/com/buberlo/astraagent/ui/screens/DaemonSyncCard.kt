@@ -3,25 +3,19 @@ package com.buberlo.astraagent.ui.screens
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.buberlo.astraagent.data.DaemonSyncLogic
 import com.buberlo.astraagent.data.DaemonSyncPhase
+import com.buberlo.astraagent.ui.daemonSyncActionState
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
@@ -34,13 +28,8 @@ fun DaemonSyncCard(vm: AstraViewModel) {
     val daemonVersion = if (reachable) dashboard.daemonVersion else state.daemonVersion
 
     AstraCard {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                "DAEMON SOURCES",
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                color = AstraPalette.Cyan,
-            )
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            SectionTitle("Daemon sources")
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Daemon version", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
                 Text(
@@ -73,6 +62,7 @@ fun DaemonSyncCard(vm: AstraViewModel) {
                 LinearProgressIndicator(
                     progress = { state.progress / 100f },
                     modifier = Modifier.fillMaxWidth(),
+                    color = AstraPalette.Cyan,
                 )
             }
             Text(
@@ -83,26 +73,13 @@ fun DaemonSyncCard(vm: AstraViewModel) {
                     when (state.phase) {
                         DaemonSyncPhase.FAILED -> AstraPalette.Crimson
                         DaemonSyncPhase.DONE -> AstraPalette.Emerald
-                        else -> AstraPalette.Muted
+                        else -> AstraPalette.Secondary
                     },
             )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Button(
-                    onClick = { vm.updateDaemonSources() },
-                    enabled = !state.inProgress,
-                    shape = RoundedCornerShape(10.dp),
-                ) {
-                    if (state.inProgress) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = AstraPalette.Primary,
-                        )
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text("Update daemon")
-                }
-            }
+            SetupAction(
+                title = "Bundled daemon sources",
+                state = daemonSyncActionState(decision, reachable, state.inProgress),
+            ) { vm.updateDaemonSources() }
         }
     }
 }

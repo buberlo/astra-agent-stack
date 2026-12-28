@@ -20,7 +20,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -38,13 +37,8 @@ fun AppUpdateCard(vm: AstraViewModel) {
     }
 
     AstraCard {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                "APP UPDATE",
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = FontFamily.Monospace,
-                color = AstraPalette.Cyan,
-            )
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            SectionTitle("App update")
 
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Installed", style = MaterialTheme.typography.bodyMedium, color = AstraPalette.Secondary)
@@ -105,11 +99,7 @@ fun AppUpdateCard(vm: AstraViewModel) {
                 Text(err, style = MaterialTheme.typography.labelSmall, color = AstraPalette.Crimson)
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
+            WrapRow {
                 OutlinedButton(
                     onClick = { vm.checkForAppUpdate() },
                     enabled = !state.checking && !state.downloading,
