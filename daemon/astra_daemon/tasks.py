@@ -13,6 +13,111 @@ from .tools import run_tool, tool_specs
 logger = logging.getLogger(__name__)
 
 
+def parse_tool_call(call):
+    """Normalize one streamed tool call.
+
+    Returns ``(name, call_id, arguments, shown_arguments, error)``. Local models
+    sometimes emit truncated or otherwise invalid JSON arguments, arguments that
+    are not an object, or a call without a function name. Instead of failing the
+    whole task, such calls are reported back to the model as a tool error so it
+    can retry. ``shown_arguments`` is what the ``tool_call`` event carries.
+    """
+    if not isinstance(call, dict):
+        call = {}
+    fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+    name = fn.get("name") if isinstance(fn.get("name"), str) else ""
+    raw_id = call.get("id")
+    if isinstance(raw_id, str) and raw_id.strip():
+        call_id = raw_id
+    elif isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        call_id = str(raw_id)
+    else:
+        call_id = None  # The caller substitutes a unique per-call fallback.
+    raw = fn.get("arguments")
+    if not name.strip():
+        return "unknown", call_id, None, {}, "Tool call is missing a function name"
+    if isinstance(raw, dict):
+        if not _finite(raw):
+            return name, call_id, None, {}, "Tool arguments must not contain NaN or Infinity"
+        return name, call_id, raw, raw, None
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return name, call_id, {}, {}, None
+    if not isinstance(raw, str):
+        return name, call_id, None, {"raw": _preview(raw)}, "Tool arguments must be a JSON object"
+    try:
+        args = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as exc:
+        # JSONDecodeError is a ValueError; oversized integers and deeply nested
+        # input raise plain ValueError / RecursionError.
+        detail = f"{exc.msg} at position {exc.pos}" if isinstance(exc, json.JSONDecodeError) else type(exc).__name__
+        return (
+            name,
+            call_id,
+            None,
+            {"raw": raw[:2000]},
+            f"Invalid JSON in tool arguments ({detail}). "
+            "Call the tool again with a single valid JSON object.",
+        )
+    if not isinstance(args, dict):
+        return (
+            name,
+            call_id,
+            None,
+            {"raw": raw[:2000]},
+            "Tool arguments must be a JSON object. Call the tool again with named parameters.",
+        )
+    if not _finite(args):
+        return name, call_id, None, {"raw": raw[:2000]}, "Tool arguments must not contain NaN or Infinity"
+    return name, call_id, args, args, None
+
+
+def _reject_constant(value):
+    raise ValueError(f"Invalid JSON constant {value}")
+
+
+def _finite(value):
+    # Iterative so deeply nested (but otherwise valid) JSON cannot raise RecursionError.
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float):
+            if item != item or item in (float("inf"), float("-inf")):
+                return False
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+    return True
+
+
+def _preview(value, limit=2000):
+    """JSON-safe, size-bounded copy of a non-string arguments value for events and history."""
+    try:
+        text = json.dumps(value, allow_nan=False)
+        if len(text) <= limit:
+            return value
+    except (TypeError, ValueError, RecursionError):
+        try:
+            text = repr(value)
+        except Exception:  # noqa: BLE001 - preview only
+            text = "<unrepresentable>"
+    return text[:limit] + "..." if len(text) > limit else text
+
+
+def normalize_stored_tool_call(call, name, call_id, shown):
+    """Rewrite a tool call so the stored conversation can be replayed to llama-server."""
+    if not isinstance(call, dict):
+        return
+    call["id"] = call_id
+    call["type"] = "function"
+    fn = call.get("function")
+    if not isinstance(fn, dict):
+        fn = {}
+        call["function"] = fn
+    fn["name"] = name
+    fn["arguments"] = json.dumps(shown, allow_nan=False)
+
+
 class AgentWorker:
     def __init__(self, cfg, store, llama):
         self.cfg, self.store, self.llama = cfg, store, llama
@@ -82,14 +187,23 @@ class AgentWorker:
                     emit("done", status="completed", answer=assistant["content"], total_turns=turn)
                     return
                 for index, call in enumerate(calls, 1):
-                    fn = call["function"]
-                    name = fn["name"]
-                    args = json.loads(fn["arguments"] or "{}")
-                    info = {"name": name, "call_id": call["id"]}
+                    name, call_id, args, shown, arg_error = parse_tool_call(call)
+                    if call_id is None:
+                        call_id = f"call_{index - 1}"
+                    # llama-server templates may reject replaying malformed argument JSON or a
+                    # missing function name; the tool result still tells the model what went wrong.
+                    if not isinstance(call, dict):
+                        call = {}
+                        calls[index - 1] = call
+                    normalize_stored_tool_call(call, name, call_id, shown)
+                    info = {"name": name, "call_id": call_id}
                     emit("step", phase="executing_tools", message=f"Calling {name} ({index}/{len(calls)})")
-                    emit("tool_call", **info, arguments=args)
+                    emit("tool_call", **info, arguments=shown)
                     start = time.monotonic()
-                    result = await run_tool(name, args, self.cfg, self.llama)
+                    if arg_error:
+                        result = {"error": arg_error}
+                    else:
+                        result = await run_tool(name, args, self.cfg, self.llama)
                     emit(
                         "tool_result",
                         **info,
@@ -101,7 +215,7 @@ class AgentWorker:
                         {
                             "role": "tool",
                             "name": name,
-                            "tool_call_id": call["id"],
+                            "tool_call_id": call_id,
                             "content": json.dumps(result),
                         }
                     )
@@ -115,7 +229,7 @@ class AgentWorker:
             if "context" in str(exc).lower():
                 code = "context_exceeded"
             elif isinstance(exc, json.JSONDecodeError):
-                code = "tool_error"
+                code = "bad_response"
             emit("error", code=code, message=str(exc) or type(exc).__name__)
 
     async def complete(self, messages, temperature, emit):
@@ -164,9 +278,14 @@ class AgentWorker:
                                 emit("step", phase="thinking", message="Reasoning")
                             msg[field] = msg.get(field, "") + text
                             emit("token", delta=text, channel=channel)
-                    for part in delta.get("tool_calls") or []:
+                    parts = delta.get("tool_calls") or []
+                    for part in parts if isinstance(parts, list) else []:
+                        if not isinstance(part, dict):
+                            continue
                         first = first or time.monotonic()
                         idx = part.get("index", 0)
+                        if not isinstance(idx, int) or isinstance(idx, bool):
+                            idx = 0
                         call = calls.setdefault(
                             idx,
                             {
@@ -175,10 +294,23 @@ class AgentWorker:
                                 "function": {"name": "", "arguments": ""},
                             },
                         )
-                        if part.get("id"):
-                            call["id"] = part["id"]
+                        part_id = part.get("id")
+                        if (isinstance(part_id, str) and part_id.strip()) or (
+                            isinstance(part_id, int) and not isinstance(part_id, bool)
+                        ):
+                            call["id"] = part_id
                         for key in ("name", "arguments"):
-                            call["function"][key] += (part.get("function") or {}).get(key) or ""
+                            fn_part = part.get("function")
+                            value = fn_part.get(key) if isinstance(fn_part, dict) else None
+                            if value is None or value == "":
+                                continue
+                            current = call["function"][key]
+                            if isinstance(value, str) and isinstance(current, str):
+                                call["function"][key] = current + value
+                            elif key == "arguments" and current in ("", {}):
+                                # Some servers send arguments as a JSON value instead of a string.
+                                call["function"][key] = value
+                            # Otherwise keep what was already accumulated.
         if not finished:
             raise RuntimeError("Completion stream ended prematurely")
         if calls:

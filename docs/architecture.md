@@ -60,6 +60,8 @@ Base URL default: `http://127.0.0.1:8765` (optional `Authorization: Bearer <toke
 
 `llama-server` exposes OpenAI chat completions at `http://127.0.0.1:8080/v1/chat/completions` with `--jinja` for native tool calling.
 
+If the model emits a tool call with malformed JSON arguments, arguments that are not a JSON object, or no function name, the daemon does not fail the task. It records a failed `tool_result` that explains the problem and lets the model retry within the normal tool iteration limit. The stored assistant tool call keeps valid JSON arguments so the conversation can be replayed to llama-server.
+
 ## Data directories
 
 Under `~/.astra-agent-stack`:
