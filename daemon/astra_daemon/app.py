@@ -18,6 +18,7 @@ from .db import TaskStore
 from .events import stream
 from .jobs import JobRunner
 from .llama import LlamaController
+from .lock import DaemonAlreadyRunning, acquire_singleton_lock
 from .logs import stream_logs
 from .models_catalog import CATALOG
 from .tasks import AgentWorker
@@ -415,7 +416,18 @@ def turn_options(body):
     }
 
 
+LOCK_WAIT_SECONDS = 10.0
+
+
 def run_server(cfg: DaemonConfig | None = None) -> None:
     cfg = cfg or DaemonConfig.load()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    db_path = cfg.db_path or cfg.astra_home / "state/daemon.sqlite"
+    try:
+        # Held (fd kept open) for the whole process; released by the kernel on exit.
+        cfg_lock_fd = acquire_singleton_lock(db_path.parent / "daemon.lock", wait=LOCK_WAIT_SECONDS)
+    except DaemonAlreadyRunning as exc:
+        logger.error("%s; exiting", exc)
+        raise SystemExit(1) from None
+    logger.info("Holding daemon lock (fd %d)", cfg_lock_fd)
     web.run_app(AstraApp(cfg).create_app(), host=cfg.host, port=cfg.port, handler_cancellation=True)
