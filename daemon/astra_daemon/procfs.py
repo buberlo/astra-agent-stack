@@ -94,6 +94,19 @@ class ProcTable:
         starttime = fields[19] if len(fields) > 19 else None
         return state, starttime
 
+    def environ(self, pid: int) -> dict[str, str] | None:
+        """Environment of *pid*; None when unreadable (other uid, gone, zombie)."""
+        try:
+            raw = (self.root / str(pid) / "environ").read_bytes()
+        except OSError:
+            return None
+        env = {}
+        for item in raw.split(b"\0"):
+            key, sep, value = item.partition(b"=")
+            if sep:
+                env[key.decode("utf-8", "surrogateescape")] = value.decode("utf-8", "surrogateescape")
+        return env
+
     def info(self, pid: int) -> ProcInfo | None:
         cmdline = self.cmdline(pid)
         if cmdline is None:

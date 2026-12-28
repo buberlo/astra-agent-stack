@@ -53,7 +53,9 @@ Base URL default: `http://127.0.0.1:8765` (optional `Authorization: Bearer <toke
 | POST | `/api/models/download` | Start download job (`id`, optional `url`) |
 | DELETE | `/api/models/{id}` | Remove local GGUF |
 | POST | `/api/setup/run` | Run bootstrap / install-llama (`kind`) |
+| GET | `/api/jobs` | Recent jobs (optional `status` filter) for re-attaching after an app restart |
 | GET | `/api/jobs/{id}/stream` | SSE job output (`ASTRA_PROGRESS` lines) |
+| POST | `/api/jobs/{id}/cancel` | Stop a running job's process group (partial downloads stay resumable) |
 | GET | `/api/logs/stream` | SSE logs (`source=daemon|llama`) |
 | POST | `/api/tasks` | Queue agentic task (`prompt`) |
 | GET | `/api/tasks/{id}/stream` | SSE task events (deltas, tool calls, results) |
@@ -61,6 +63,8 @@ Base URL default: `http://127.0.0.1:8765` (optional `Authorization: Bearer <toke
 `llama-server` exposes OpenAI chat completions at `http://127.0.0.1:8080/v1/chat/completions` with `--jinja` for native tool calling.
 
 If the model emits a tool call with malformed JSON arguments, arguments that are not a JSON object, or no function name, the daemon does not fail the task. It records a failed `tool_result` that explains the problem and lets the model retry within the normal tool iteration limit. The stored assistant tool call keeps valid JSON arguments so the conversation can be replayed to llama-server.
+
+Job scripts run in their own session and inherit `ASTRA_JOB_ID` and `ASTRA_DAEMON_PID`. If the daemon is killed (phantom process killer, OOM, crash), they can outlive it. On startup the daemon stops every process that carries a job identity from a daemon that is no longer running, so a re-launched download never writes the same `.partial` file concurrently. tmux, the daemon itself and llama-server are never touched; interrupted jobs and tasks are marked failed with "Interrupted: daemon restarted".
 
 ## Data directories
 

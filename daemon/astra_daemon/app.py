@@ -99,6 +99,10 @@ class AstraApp:
                 await self.llama.reattach()
             except Exception:  # never prevent the daemon from starting
                 logger.exception("llama-server re-attach failed")
+            try:
+                await self.jobs.reap_orphans()
+            except Exception:  # never prevent the daemon from starting
+                logger.exception("orphan job cleanup failed")
             yield
             tasks = [*self._bg_tasks, *self.worker.active.values()]
             for task in tasks:

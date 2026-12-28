@@ -70,7 +70,8 @@ else
   printf -v RUN_CMD 'export ASTRA_HOME=%q PYTHONPATH=%q; exec python -m astra_daemon >>%q 2>&1' \
     "$ASTRA_HOME" "$ASTRA_REPO/daemon" "$LOG_DIR/daemon.log"
   progress "bootstrap" "70" "Starting daemon in tmux session $DAEMON_SESSION"
-  tmux new-session -d -s "$DAEMON_SESSION" bash -lc "$RUN_CMD"
+  # Do not leak the job identity into the long-lived tmux server/daemon.
+  env -u ASTRA_JOB_ID -u ASTRA_DAEMON_PID tmux new-session -d -s "$DAEMON_SESSION" bash -lc "$RUN_CMD"
   progress "bootstrap" "85" "Daemon started (logs: $LOG_DIR/daemon.log)"
 fi
 
