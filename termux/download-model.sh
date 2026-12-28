@@ -27,6 +27,17 @@ list_catalog() {
   echo "ASTRA_MODEL_CATALOG_END"
 }
 
+file_size() {
+  stat -c%s "$1" 2>/dev/null || stat -f%z "$1"
+}
+
+publish_model() {
+  local model_id="$1" partial="$2" dest="$3"
+  mv -f "$partial" "$dest"
+  progress "$model_id" "100" "Complete: $dest"
+  echo "ASTRA_MODEL_PATH|$model_id|$dest"
+}
+
 download_one() {
   local model_id="$1"
   local url="${2:-}"
@@ -53,14 +64,27 @@ download_one() {
   fi
 
   # HEAD for size when possible
-  local total=0
-  total=$(curl --proto '=https' -fsI -L "$url" | awk '/^HTTP\// {n=0} /[Cc]ontent-[Ll]ength/ {n=$2} END {printf "%.0f",n+0}' | tr -d '\r' || echo 0)
-
+  local total
+  total=$(curl --proto '=https' -fsI -L "$url" | awk '
+    /^HTTP\// {n=0}
+    tolower($1)=="content-length:" {n=$2}
+    END {printf "%.0f",n+0}
+  ') || total=0
   [[ "$total" =~ ^[0-9]+$ ]] || total=0
 
   local have=0
   if [[ -f "$partial" ]]; then
-    have=$(stat -c%s "$partial" 2>/dev/null || stat -f%z "$partial" 2>/dev/null || echo 0)
+    have=$(file_size "$partial")
+    # Appending cannot repair a bad header or an oversized partial.
+    if (( have < 4 || (total > 0 && have > total) )) || [[ "$(head -c 4 "$partial")" != GGUF ]]; then
+      progress "$model_id" "0" "Discarding invalid partial download and restarting"
+      rm -f "$partial"
+      have=0
+    elif (( have == total )); then
+      # Interrupted after the last byte but before the rename.
+      publish_model "$model_id" "$partial" "$dest"
+      return 0
+    fi
   fi
   if [[ "$total" -gt 0 ]]; then
     # Refuse early instead of filling /data mid-download; keep 512 MiB headroom.
@@ -82,11 +106,11 @@ download_one() {
   while kill -0 "$curl_pid" 2>/dev/null; do
     local cur=0
     if [[ -f "$partial" ]]; then
-      cur=$(stat -c%s "$partial" 2>/dev/null || stat -f%z "$partial" 2>/dev/null || echo 0)
+      cur=$(file_size "$partial" 2>/dev/null || echo 0)
     fi
     local pct=0
     if [[ "$total" -gt 0 ]]; then
-      pct=$((cur * 100 / total))
+      pct=$((cur >= total ? 99 : cur * 100 / total))
     fi
     progress "$model_id" "$pct" "$(awk -v c="$cur" -v t="$total" -v r="$((cur - prev))"       'BEGIN { g = 1073741824; m = 1048576; s = sprintf("%.2f", c / g); if (t > 0) s = s sprintf(" / %.2f", t / g); printf "%s GB · %.1f MB/s", s, (r > 0 ? r : 0) / m }')"
     prev=$cur
@@ -96,9 +120,13 @@ download_one() {
   wait "$curl_pid"
 
   [[ "$(head -c 4 "$partial")" == GGUF ]] || { echo "Invalid GGUF download"; exit 1; }
-  mv -f "$partial" "$dest"
-  progress "$model_id" "100" "Complete: $dest"
-  echo "ASTRA_MODEL_PATH|$model_id|$dest"
+  local actual
+  actual=$(file_size "$partial")
+  if (( total > 0 && actual != total )); then
+    echo "GGUF size mismatch: expected $total bytes, received $actual. Retry the download."
+    exit 1
+  fi
+  publish_model "$model_id" "$partial" "$dest"
 }
 
 usage() {
