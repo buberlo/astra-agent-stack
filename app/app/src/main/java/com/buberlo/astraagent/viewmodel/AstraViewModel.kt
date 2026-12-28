@@ -1,6 +1,7 @@
 package com.buberlo.astraagent.viewmodel
 
 import android.app.Application
+import android.content.Intent
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.buberlo.astraagent.BuildConfig
@@ -18,6 +19,7 @@ import com.buberlo.astraagent.data.DaemonSyncManager
 import com.buberlo.astraagent.data.InferencePreset
 import com.buberlo.astraagent.data.JobSummary
 import com.buberlo.astraagent.data.LlamaServerStatus
+import com.buberlo.astraagent.data.RemoteAccessInfo
 import com.buberlo.astraagent.data.ModelInfo
 import com.buberlo.astraagent.data.SystemStatus
 import com.buberlo.astraagent.data.TaskDetail
@@ -61,12 +63,17 @@ import kotlinx.coroutines.withContext
 // --- Dashboard State ---
 
 data class DashboardUiState(
+    val remoteInfo: RemoteAccessInfo? = null,
+    val remoteBusy: Boolean = false,
+    val remoteError: String? = null,
     val daemonReachable: Boolean = false,
     val daemonVersion: String = "",
     val androidSdkInstalled: Boolean = false,
     val llama: LlamaServerStatus = LlamaServerStatus(),
     val system: SystemStatus = SystemStatus(),
     val keepScreenAwake: Boolean = true,
+    val watchdogEnabled: Boolean = true,
+    val autoStartOnBoot: Boolean = true,
     val appServiceRunning: Boolean = false,
     val appWakeLockHeld: Boolean = false,
     val benchmarkRunning: Boolean = false,
@@ -254,7 +261,13 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     val termuxBridge = TermuxBridge(app)
     private val api = AstraApi(prefs)
 
-    private val _dashboard = MutableStateFlow(DashboardUiState(keepScreenAwake = prefs.keepScreenAwake))
+    private val _dashboard = MutableStateFlow(
+        DashboardUiState(
+            keepScreenAwake = prefs.keepScreenAwake,
+            watchdogEnabled = prefs.watchdogEnabled,
+            autoStartOnBoot = prefs.autoStartOnBoot,
+        ),
+    )
     val dashboard: StateFlow<DashboardUiState> = _dashboard.asStateFlow()
 
     private val _agent = MutableStateFlow(AgentUiState())
@@ -310,6 +323,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     // --- Dashboard & Server Controls ---
 
+    fun setWatchdogEnabled(enabled: Boolean) {
+        prefs.watchdogEnabled = enabled
+        _dashboard.update { it.copy(watchdogEnabled = enabled) }
+    }
+
+    fun setAutoStartOnBoot(enabled: Boolean) {
+        prefs.autoStartOnBoot = enabled
+        _dashboard.update { it.copy(autoStartOnBoot = enabled) }
+    }
+
     fun setKeepScreenAwake(enabled: Boolean) {
         prefs.keepScreenAwake = enabled
         _dashboard.update { it.copy(keepScreenAwake = enabled) }
@@ -333,6 +356,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         error = null,
                     )
                 }
+                updateRemote(false) { api.getRemoteInfo() }
                 refreshWorkspaceApks()
                 reattachRunningJobs()
                 if (status.models.isNotEmpty()) {
@@ -346,6 +370,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             }.onFailure { err ->
                 _dashboard.update {
                     it.copy(
+                        remoteInfo = null,
                         daemonReachable = false,
                         llama = LlamaServerStatus(),
                         allowExternalApps = false,
@@ -354,6 +379,36 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
+    }
+
+    private var remoteJob: Job? = null
+
+    private fun updateRemote(action: Boolean, request: () -> RemoteAccessInfo) {
+        if (_dashboard.value.remoteBusy || (!action && remoteJob?.isActive == true)) return
+        remoteJob?.cancel()
+        if (action) _dashboard.update { it.copy(remoteBusy = true, remoteError = null) }
+        remoteJob = viewModelScope.launch {
+            try {
+                val info = withContext(Dispatchers.IO) { request() }
+                _dashboard.update { it.copy(remoteInfo = info, remoteBusy = false, remoteError = null) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val message = if (e.message?.startsWith("HTTP 404") == true) {
+                    "Remote access unavailable. Open Advanced and select Reinstall daemon."
+                } else {
+                    e.message ?: "Remote access unavailable"
+                }
+                _dashboard.update { it.copy(remoteBusy = false, remoteError = message) }
+            }
+        }
+    }
+
+    fun toggleRemoteAccess(enabled: Boolean) = updateRemote(true) { api.setRemoteAccess(enabled) }
+
+    fun rotateRemoteToken() {
+        val info = _dashboard.value.remoteInfo ?: return
+        updateRemote(true) { info.copy(token = api.rotateRemoteToken()) }
     }
 
     fun startServer() =
@@ -374,7 +429,15 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
 
-    fun stopAll() = serverAction { api.stopAll() }
+    fun stopAll() = serverAction {
+        try {
+            api.stopAll()
+        } finally {
+            // Respect an intentional shutdown even if the daemon closes the socket mid-shutdown.
+            val app = getApplication<Application>()
+            app.stopService(Intent(app, AstraForegroundService::class.java))
+        }
+    }
 
     fun stopServer() = serverAction { api.stopServer() }
 
@@ -1096,6 +1159,9 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                             networkError = false
                         }
                         val current = _setup.value.activeJobs[jobId] ?: break
+                        if (current.kind == "bootstrap" && current.status == "completed") {
+                            prefs.stackProvisioned = true
+                        }
                         if (current.status != "running") {
                             lastError = null
                             break

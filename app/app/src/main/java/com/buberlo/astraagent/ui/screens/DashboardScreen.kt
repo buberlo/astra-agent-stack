@@ -1,6 +1,10 @@
 package com.buberlo.astraagent.ui.screens
 
+import android.app.NotificationManager
 import android.content.Intent
+import android.os.PowerManager
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
@@ -53,9 +57,16 @@ import com.buberlo.astraagent.data.hasFullScreenIntentAccess
 import com.buberlo.astraagent.data.llamaAttachmentLabel
 import com.buberlo.astraagent.data.openFullScreenIntentSettings
 import com.buberlo.astraagent.service.AstraForegroundService
-import com.buberlo.astraagent.ui.fullScreenIntentBannerState
+import com.buberlo.astraagent.data.TermuxCommandHelper
+import com.buberlo.astraagent.data.openAppInfo
+import com.buberlo.astraagent.data.openBatterySettings
+import com.buberlo.astraagent.data.openNotificationSettings
+import com.buberlo.astraagent.ui.BackgroundSurvivalChecklist
+import com.buberlo.astraagent.ui.BackgroundSurvivalChecklist.Setting
+import com.buberlo.astraagent.viewmodel.DashboardUiState
+import java.text.DateFormat
+import java.util.Date
 import com.buberlo.astraagent.ui.modelDisplayLabel
-import com.buberlo.astraagent.ui.showFullScreenIntentWarning
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
 
@@ -63,10 +74,23 @@ import com.buberlo.astraagent.viewmodel.AstraViewModel
 fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
     val state by vm.dashboard.collectAsState()
     val context = LocalContext.current
+    val wifiHeld by AstraForegroundService.wifiLockHeld.collectAsState()
+    val restarts by AstraForegroundService.watchdogRestartCount.collectAsState()
+    val recovered by AstraForegroundService.watchdogLastRecoveryMs.collectAsState()
+    fun isBatteryUnrestricted() =
+        context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) == true
+    fun areNotificationsAllowed() =
+        context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
     var granted by remember(context) { mutableStateOf(context.hasFullScreenIntentAccess()) }
+    var battery by remember(context) { mutableStateOf(isBatteryUnrestricted()) }
+    var notifications by remember(context) { mutableStateOf(areNotificationsAllowed()) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         granted = context.hasFullScreenIntentAccess()
+        battery = isBatteryUnrestricted()
+        notifications = areNotificationsAllowed()
+        vm.refreshStatus()
     }
+    val checklist = BackgroundSurvivalChecklist(battery, notifications, granted, state.allowExternalApps)
 
     val llama = state.llama
     val online = state.daemonReachable
@@ -173,8 +197,7 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
 
     }, second = {
         AstraCard {
-            CollapsibleSection("Power & Background",
-                if (showFullScreenIntentWarning(state.keepScreenAwake, granted)) "Lock screen permission needed" else null) {
+            CollapsibleSection("Power & Background", checklist.summary) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f).padding(end = 12.dp)) {
                         Text("Keep screen awake while tasks run", style = MaterialTheme.typography.titleSmall)
@@ -186,14 +209,11 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
                     }
                     Switch(checked = state.keepScreenAwake, onCheckedChange = vm::setKeepScreenAwake)
                 }
-                if (showFullScreenIntentWarning(state.keepScreenAwake, granted)) {
-                    SetupBanner(fullScreenIntentBannerState(granted)) {
-                        context.openFullScreenIntentSettings()
-                    }
-                }
+                BackgroundToggles(state, vm)
                 SectionTitle("Background service")
+                val lastRecovery = recovered?.let { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it)) }
                 Text(
-                    "The foreground service monitors the daemon and holds the app wake lock while running.",
+                    "Watchdog restarts: $restarts · Last recovery: ${lastRecovery ?: "None"}",
                     style = MaterialTheme.typography.bodySmall,
                     color = AstraPalette.Secondary,
                 )
@@ -201,6 +221,10 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
                     StatusPill(
                         if (state.appWakeLockHeld) "App lock held" else "App lock off",
                         if (state.appWakeLockHeld) AstraPalette.Emerald else AstraPalette.Secondary,
+                    )
+                    StatusPill(
+                        if (wifiHeld) "Wi-Fi lock held" else "Wi-Fi lock off",
+                        if (wifiHeld) AstraPalette.Emerald else AstraPalette.Secondary,
                     )
                     StatusPill(
                         when {
@@ -224,6 +248,7 @@ fun DashboardScreen(vm: AstraViewModel, openSetup: () -> Unit) {
                 }
 
                 TextButton(onClick = { confirmStop = true }, enabled = online && !state.busy) { Text("Stop all") }
+                SurvivalChecklist(checklist, openSetup)
             }
         }
         AstraCard {
@@ -367,3 +392,49 @@ fun backendDisplayLabel(backend: String): String =
         "cpu" -> "CPU"
         else -> backend.ifBlank { "Unknown" }
     }
+
+@Composable
+internal fun BackgroundToggles(state: DashboardUiState, vm: AstraViewModel) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Auto-start on boot", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Switch(checked = state.autoStartOnBoot, onCheckedChange = vm::setAutoStartOnBoot)
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text("Self-healing watchdog", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Switch(checked = state.watchdogEnabled, onCheckedChange = vm::setWatchdogEnabled)
+    }
+}
+
+@Composable
+private fun SurvivalChecklist(checklist: BackgroundSurvivalChecklist, openSetup: () -> Unit) {
+    val context = LocalContext.current
+    Column {
+        SectionTitle("Background checklist · ${checklist.summary}")
+        checklist.items.forEach { item ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                    when (item.setting) {
+                        Setting.BATTERY -> context.openBatterySettings()
+                        Setting.NOTIFICATIONS -> context.openNotificationSettings()
+                        Setting.FULL_SCREEN -> context.openFullScreenIntentSettings()
+                        Setting.TERMUX -> openSetup()
+                    }
+                },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(item.setting.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                StatusPill(item.status, if (item.ready) AstraPalette.Emerald else AstraPalette.Amber)
+            }
+        }
+        Text("RedMagicOS 11", style = MaterialTheme.typography.titleSmall)
+        Text(
+            "Lock Astra & Termux in Recents and allow Auto-Start in App Info",
+            style = MaterialTheme.typography.bodySmall,
+            color = AstraPalette.Secondary,
+        )
+        WrapRow {
+            TextButton(onClick = { context.openAppInfo() }) { Text("Astra App Info") }
+            TextButton(onClick = { context.openAppInfo(TermuxCommandHelper.TERMUX_PACKAGE) }) { Text("Termux App Info") }
+        }
+    }
+}

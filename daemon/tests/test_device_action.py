@@ -58,7 +58,7 @@ async def test_task_event_and_sse_replay(astra_client, monkeypatch):
     worker = astra_client.server.app[ASTRA_KEY].worker
     args = {"action": "set_alarm", "params": {"hour": 7, "minute": 30}}
 
-    async def complete(messages, temperature, emit):
+    async def complete(messages, temperature, emit, max_tokens=None):
         if messages[-1]["role"] == "user":
             return {"role": "assistant", "content": "", "tool_calls": [
                 {"id": "alarm", "function": {"name": "device_action", "arguments": json.dumps(args)}}

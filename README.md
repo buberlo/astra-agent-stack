@@ -59,6 +59,18 @@ Open **Astra Agent**, grant notifications, and use the dashboard to Start/Stop/R
 
 Daemon API: `http://127.0.0.1:8765/api/health` · `llama-server`: `http://127.0.0.1:8080`
 
+## Remote web access
+
+Remote access starts disabled. If you already run an older build of 1.7.2, use **Logs & Settings → Advanced → Reinstall daemon** once to install the bundled sources. Automatic sync skips matching versions.
+
+1. In **Logs & Settings → Remote Web Access**, turn on **Remote Web UI & LAN Server**.
+2. Open one of the LAN or Tailscale URLs in a browser and sign in with the Access Token. The browser loads all assets from the device. Chat, status, workspace downloads and logs work without internet access. Downloading new models requires access to the catalog hosts.
+3. For an OpenAI-compatible client, append `/v1` to the URL and use the token as the API key. Start llama-server in **Status** before calling `GET /v1/models` or `POST /v1/chat/completions`. Both JSON and streaming chat are supported.
+
+**Use a trusted network.** Enabling access binds all IPv4 interfaces, including LAN even when using Tailscale. HTTP is unencrypted. Anyone with the token can operate the daemon, access workspace files and change remote settings. **Rotate** revokes existing browser sessions. A separately configured legacy bearer token remains valid. Turning the switch off restores the configured host, which defaults to `127.0.0.1`.
+
+The daemon stores `remote_access_enabled` and `remote_token` in `$ASTRA_HOME/config/daemon.json`. The default home is `~/.astra-agent-stack`. Startup overrides `ASTRA_REMOTE_ACCESS` and `ASTRA_REMOTE_TOKEN` take precedence on each launch. Remove or update overrides when changing settings through the app.
+
 ## Build and install Android apps on the tablet
 
 With the daemon and a local model running, you can build Java apps entirely on the tablet. No computer or ADB connection is required.

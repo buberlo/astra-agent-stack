@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from unittest.mock import Mock
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
 from astra_daemon.app import AstraApp
+from astra_daemon.tasks import AgentWorker
 from astra_daemon.models_catalog import CATALOG, CATALOG_INFO
 
 
@@ -22,11 +25,53 @@ async def test_status(astra_client):
     resp = await astra_client.get("/api/status")
     assert resp.status == 200
     data = await resp.json()
-    assert "llama_server" in data
+    assert data["running_tasks"] == 0
+    assert data["llama_server"]["slots"] == []
     system = data["system"]
     assert system["meminfo_kb"]["MemTotal"] > 0
     assert "zones" in system["thermal"]
     assert "battery" in system and "wake_lock" in system
+
+
+@pytest.mark.asyncio
+async def test_status_counts_live_tasks(astra_client, monkeypatch):
+    async def wait_for_cancel(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(AgentWorker, "run_task", wait_for_cancel)
+    ids = []
+    for expected in (1, 2):
+        response = await astra_client.post("/api/tasks", json={"prompt": "wait"})
+        ids.append((await response.json())["task_id"])
+        status = await (await astra_client.get("/api/status")).json()
+        assert status["running_tasks"] == expected
+    await astra_client.post(f"/api/tasks/{ids[0]}/cancel")
+    status = await (await astra_client.get("/api/status")).json()
+    assert status["running_tasks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_status_drops_stale_processing_slots(astra_client, cfg):
+    slots = [{"is_processing": False}, {"is_processing": True}]
+
+    async def health(request):
+        return web.Response(text="ok")
+
+    async def get_slots(request):
+        if not slots:
+            raise web.HTTPServiceUnavailable()
+        return web.json_response(slots)
+
+    app = web.Application()
+    app.router.add_get("/health", health)
+    app.router.add_get("/slots", get_slots)
+    async with TestServer(app) as server:
+        cfg.llama_server_url = str(server.make_url(""))
+        status = await (await astra_client.get("/api/status")).json()
+        assert status["llama_server"]["slots"] == slots
+        slots.clear()
+        status = await (await astra_client.get("/api/status")).json()
+        assert status["llama_server"]["slots"] == []
 
 
 @pytest.mark.asyncio

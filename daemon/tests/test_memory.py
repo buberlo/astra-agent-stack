@@ -96,7 +96,7 @@ async def test_task_recall_and_save(astra_client, monkeypatch, incognito):
         worker.memory.save(f"Coffee roast {i}")
     systems = []
 
-    async def complete(messages, temperature, emit):
+    async def complete(messages, temperature, emit, max_tokens=None):
         systems.append(messages[0]["content"])
         if messages[-1]["role"] == "user":
             return {"role": "assistant", "content": "", "tool_calls": [

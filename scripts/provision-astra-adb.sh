@@ -65,7 +65,7 @@ marker="$shared/.astra-provision"
 # Package only runtime sources, including uncommitted changes and excluding local environments.
 (
   cd "$root"
-  COPYFILE_DISABLE=1 tar -czf "$tmp/repo.tar.gz" daemon/astra_daemon/*.py daemon/pyproject.toml daemon/README.md termux/*.sh
+  COPYFILE_DISABLE=1 tar -czf "$tmp/repo.tar.gz" daemon/astra_daemon/*.py daemon/astra_daemon/web/* daemon/pyproject.toml daemon/README.md termux/*.sh
 )
 {
   printf 'model=%s\nbuild=%s\n' "$model" "$build"

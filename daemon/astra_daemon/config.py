@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +35,8 @@ class DaemonConfig:
     host: str = "127.0.0.1"
     port: int = 8765
     bearer_token: str = ""
+    remote_access_enabled: bool = False
+    remote_token: str = field(default="", repr=False)
     llama_server_url: str = "http://127.0.0.1:8080"
     models_dir: Path = field(default_factory=lambda: _expand("~/.astra-agent-stack/models"))
     astra_home: Path = field(default_factory=lambda: _expand("~/.astra-agent-stack"))
@@ -77,6 +81,8 @@ class DaemonConfig:
             host=data.get("host", "127.0.0.1"),
             port=int(data.get("port", 8765)),
             bearer_token=data.get("bearer_token", ""),
+            remote_access_enabled=_flag(os.getenv("ASTRA_REMOTE_ACCESS"), _flag(data.get("remote_access_enabled"), False)),
+            remote_token=os.getenv("ASTRA_REMOTE_TOKEN", data.get("remote_token") or ""),
             llama_server_url=data.get("llama_server_url", "http://127.0.0.1:8080"),
             models_dir=_expand(data.get("models_dir", str(home / "models"))),
             astra_home=home,
@@ -110,4 +116,32 @@ class DaemonConfig:
         cfg.models_dir.mkdir(parents=True, exist_ok=True)
         (home / "state").mkdir(parents=True, exist_ok=True)
         (home / "logs").mkdir(parents=True, exist_ok=True)
+        cfg.ensure_remote_token()
         return cfg
+
+    @property
+    def bind_host(self) -> str:
+        return "0.0.0.0" if self.remote_access_enabled else self.host
+
+    def ensure_remote_token(self) -> None:
+        if not self.remote_token:
+            self.save_remote_config(self.remote_access_enabled, secrets.token_urlsafe(24))
+
+    def save_remote_config(self, enabled: bool, token: str) -> None:
+        folder = self.astra_home / "config"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = folder / "daemon.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        data.update(remote_access_enabled=enabled, remote_token=token)
+        tmp = tempfile.NamedTemporaryFile(dir=folder, mode="w", encoding="utf-8", delete=False)
+        pending = Path(tmp.name)
+        try:
+            with tmp:
+                os.fchmod(tmp.fileno(), 0o600)
+                json.dump(data, tmp, indent=2)
+                tmp.write("\n")
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+        self.remote_access_enabled = enabled
+        self.remote_token = token

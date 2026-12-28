@@ -22,6 +22,21 @@ import java.util.concurrent.TimeUnit
 
 // --- Typed API Models ---
 
+data class RemoteAccessInfo(
+    val enabled: Boolean,
+    val host: String,
+    val port: Int,
+    val urls: List<String>,
+    val tailscaleUrls: List<String>,
+    val openaiBaseUrls: List<String>,
+    val token: String,
+) {
+    fun displayedToken(visible: Boolean): String =
+        if (visible || token.isEmpty()) token else "••••••••••••"
+
+    override fun toString() = "RemoteAccessInfo(enabled=$enabled, host=$host, port=$port)"
+}
+
 data class HealthResponse(
     val ok: Boolean,
     val version: String,
@@ -46,6 +61,7 @@ data class LlamaServerStatus(
     val attached: Boolean = false,
     val adopted: Boolean = false,
     val binaryInstalled: Boolean? = null,
+    val isProcessing: Boolean = false,
 )
 
 /**
@@ -136,6 +152,7 @@ data class DaemonStatus(
     val system: SystemStatus = SystemStatus(),
     val models: List<ModelInfo> = emptyList(),
     val benchmarkRunning: Boolean = false,
+    val runningTasks: Int = 0,
     val lastBenchmark: BenchmarkResult? = null,
     /** True when ~/.termux/termux.properties enables allow-external-apps (daemon >= 1.6.2). */
     val allowExternalApps: Boolean = false,
@@ -404,6 +421,23 @@ object AstraJsonParser {
         return MemoryPage(List(items.length()) { parseMemory(items.getJSONObject(it)) }, obj.getInt("total"))
     }
 
+    fun parseRemoteInfo(json: JSONObject): RemoteAccessInfo {
+        fun urls(key: String): List<String> {
+            val array = json.optJSONArray(key) ?: return emptyList()
+            return (0 until array.length()).mapNotNull { array.opt(it) as? String }
+                .filter { it.isNotBlank() }.distinct()
+        }
+        return RemoteAccessInfo(
+            enabled = json.optBoolean("enabled"),
+            host = json.optString("host", "127.0.0.1"),
+            port = json.optInt("port", 8765),
+            urls = urls("urls"),
+            tailscaleUrls = urls("tailscale_urls"),
+            openaiBaseUrls = urls("openai_base_urls"),
+            token = json.opt("token") as? String ?: "",
+        )
+    }
+
     fun parseStatus(json: JSONObject): DaemonStatus {
         val daemonObj = json.optJSONObject("daemon")
         val llamaObj = json.optJSONObject("llama_server") ?: JSONObject()
@@ -449,6 +483,10 @@ object AstraJsonParser {
                     attachment = llamaObj.optNullableString("attachment"),
                     attached = llamaObj.optBoolean("attached", false),
                     adopted = llamaObj.optBoolean("adopted", false),
+                    isProcessing = llamaObj.optBoolean("is_processing") ||
+                        llamaObj.optJSONArray("slots")?.let { slots ->
+                            (0 until slots.length()).any { slots.optJSONObject(it)?.opt("is_processing") == true }
+                        } == true,
                     binaryInstalled = llamaObj.opt("binary_installed") as? Boolean,
                 ),
             system =
@@ -464,6 +502,7 @@ object AstraJsonParser {
                             ?.optNullableDouble("cap_ratio"),
                 ),
             models = models,
+            runningTasks = json.optInt("running_tasks", 0),
             benchmarkRunning = json.optBoolean("benchmark_running", false),
             lastBenchmark = lastBenchObj?.let { parseBenchmark(it) },
             allowExternalApps = json.optJSONObject("termux")?.optBoolean("allow_external_apps", false) ?: false,
@@ -849,6 +888,8 @@ class AstraApi(private val prefs: AstraPreferences) {
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 
+    private val healthClient = httpClient.newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
+
     private val benchmarkClient =
         httpClient.newBuilder()
             .readTimeout(300, TimeUnit.SECONDS)
@@ -901,22 +942,37 @@ class AstraApi(private val prefs: AstraPreferences) {
     fun health(): HealthResponse {
         val startNs = System.nanoTime()
         return runCatching {
-            val json = executeJson(baseRequest("/api/health").get().build())
+            val json = executeJson(baseRequest("/api/health").get().build(), healthClient)
             val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
             HealthResponse(
                 ok = json.optString("status") == "ok",
                 version = json.optString("version", ""),
                 latencyMs = elapsedMs,
                 pid = json.optLong("pid", 0L),
-            )
+            ).also { if (it.ok && !prefs.stackProvisioned) prefs.stackProvisioned = true }
         }.getOrElse {
             HealthResponse(ok = false, version = "", latencyMs = (System.nanoTime() - startNs) / 1_000_000L)
         }
     }
 
+    fun getRemoteInfo(): RemoteAccessInfo =
+        AstraJsonParser.parseRemoteInfo(executeJson(baseRequest("/api/remote/info").get().build()))
+
+    fun setRemoteAccess(enabled: Boolean): RemoteAccessInfo {
+        val body = JSONObject().put("enabled", enabled).toString().toRequestBody(jsonType)
+        return AstraJsonParser.parseRemoteInfo(executeJson(baseRequest("/api/remote/config").post(body).build()))
+    }
+
+    fun rotateRemoteToken(): String {
+        val request = baseRequest("/api/remote/token/rotate").post("{}".toRequestBody(jsonType)).build()
+        return executeJson(request).getString("token")
+    }
+
     fun status(): DaemonStatus {
         val json = executeJson(baseRequest("/api/status").get().build())
-        return AstraJsonParser.parseStatus(json)
+        return AstraJsonParser.parseStatus(json).also {
+            if (!prefs.stackProvisioned) prefs.stackProvisioned = true
+        }
     }
 
     fun statusSummary(st: DaemonStatus): String {
