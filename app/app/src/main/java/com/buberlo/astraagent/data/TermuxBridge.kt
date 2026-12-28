@@ -110,23 +110,44 @@ object TermuxCommandHelper {
             TermuxAction.BUILD_LLAMA -> buildLlamaBuildCommand()
         }
 
+    /**
+     * Resolves the stack sources. The ADB provisioner installs them into
+     * ~/.astra-agent-stack/repo (a plain copy, not a git checkout); the in-Termux
+     * bootstrap clones into ~/astra-agent-stack. Prefer whichever exists.
+     */
+    private const val RESOLVE_REPO =
+        "if [ -f \"\$HOME/.astra-agent-stack/repo/termux/bootstrap.sh\" ]; then " +
+            "ASTRA_REPO=\"\$HOME/.astra-agent-stack/repo\"; " +
+            "else ASTRA_REPO=\"\$HOME/astra-agent-stack\"; fi; "
+
     fun buildBootstrapCommand(): String =
         "command -v git >/dev/null 2>&1 || pkg install -y git; " +
-            "if [ -d \"\$HOME/astra-agent-stack/.git\" ]; then " +
-            "cd \"\$HOME/astra-agent-stack\" && git pull --ff-only; " +
-            "else git clone $REPO_URL \"\$HOME/astra-agent-stack\"; fi && " +
-            "bash \"\$HOME/astra-agent-stack/termux/bootstrap.sh\""
+            RESOLVE_REPO +
+            "if [ -d \"\$ASTRA_REPO/.git\" ]; then " +
+            "git -C \"\$ASTRA_REPO\" pull --ff-only; " +
+            "elif [ ! -f \"\$ASTRA_REPO/termux/bootstrap.sh\" ]; then " +
+            "git clone $REPO_URL \"\$ASTRA_REPO\"; fi && " +
+            "bash \"\$ASTRA_REPO/termux/bootstrap.sh\""
 
     fun buildStartDaemonCommand(): String =
         "mkdir -p \"\$HOME/.astra-agent-stack/logs\" \"\$HOME/.astra-agent-stack/state\"; " +
+            "ASTRA_DAEMON_DIR=\"\"; " +
+            "for candidate in \"\$HOME/.astra-agent-stack/repo/daemon\" \"\$HOME/astra-agent-stack/daemon\"; do " +
+            "if [ -f \"\$candidate/astra_daemon/__main__.py\" ]; then ASTRA_DAEMON_DIR=\"\$candidate\"; break; fi; " +
+            "done; " +
+            // Do not kill a healthy daemon when no daemon sources can be found.
+            "if [ -z \"\$ASTRA_DAEMON_DIR\" ]; then " +
+            "echo \"Astra daemon sources not found in ~/.astra-agent-stack/repo or ~/astra-agent-stack\" " +
+            ">> \"\$HOME/.astra-agent-stack/logs/daemon.log\"; exit 1; fi; " +
             "tmux kill-session -t astra-daemon 2>/dev/null || true; " +
             "(termux-wake-lock && touch \"\$HOME/.astra-agent-stack/state/wakelock.active\") || true; " +
             "tmux new-session -d -s astra-daemon " +
-            "\"export ASTRA_HOME=\\\"\$HOME/.astra-agent-stack\\\" PYTHONPATH=\\\"\$HOME/astra-agent-stack/daemon\\\"; " +
+            "\"export ASTRA_HOME=\\\"\$HOME/.astra-agent-stack\\\" PYTHONPATH=\\\"\$ASTRA_DAEMON_DIR\\\"; " +
             "exec python -m astra_daemon >>\\\"\$HOME/.astra-agent-stack/logs/daemon.log\\\" 2>&1\""
 
     fun buildLlamaBuildCommand(): String =
-        "bash \"\$HOME/astra-agent-stack/termux/install-llama.sh\""
+        RESOLVE_REPO +
+            "bash \"\$ASTRA_REPO/termux/install-llama.sh\""
 
     fun githubLatestReleaseUrl(repo: String): String =
         "https://api.github.com/repos/$repo/releases/latest"
