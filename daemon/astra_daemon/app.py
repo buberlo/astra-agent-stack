@@ -9,6 +9,8 @@ import tempfile
 import os
 import json
 import logging
+import socket
+import threading
 import re
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from .android_sdk import android_sdk_status
 from .bots import BotError
 from .config import INFERENCE_KEYS, DaemonConfig, validate_inference
 from .db import TaskStore
+from .embeddings import MODEL_NAME, MODEL_SIZE, Embedder
 from .events import stream
 from .jobs import JobRunner
 from .llama import LlamaController
@@ -50,6 +53,12 @@ class AstraApp:
         self.llama = LlamaController(cfg)
         self.jobs = JobRunner(cfg, self.store)
         self.worker = AgentWorker(cfg, self.store, self.llama)
+        self.embedder = self.worker.memory.embedder = Embedder(cfg)
+        self._embed_job: asyncio.Task[None] | None = None
+        self._embed_cancel = threading.Event()
+        self._embed_progress: dict[str, Any] = {}
+        self._embed_error: str | None = None
+        self._embed_api_lock = asyncio.Lock()
         self._custom_downloads: set[str] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.workspace = Workspace(cfg)
@@ -102,6 +111,9 @@ class AstraApp:
             web.get("/api/memory", self.list_memories),
             web.post("/api/memory", self.save_memory),
             web.delete("/api/memory/{id}", self.delete_memory),
+            web.get("/api/semantic-memory", self.semantic_memory),
+            web.post("/api/semantic-memory", self.semantic_memory),
+            web.delete("/api/semantic-memory", self.semantic_memory),
             web.get("/api/bots", self.list_bots),
             web.post("/api/bots", self.create_bot),
             web.get("/api/bots/tool-profiles", self.tool_profiles),
@@ -306,10 +318,16 @@ class AstraApp:
             except Exception:  # never prevent the daemon from starting
                 logger.exception("llama-server re-attach failed")
             try:
+                await asyncio.to_thread(self.embedder.reap_orphans)
+            except Exception:  # never prevent the daemon from starting
+                logger.exception("orphan embedder cleanup failed")
+            try:
                 await self.jobs.reap_orphans()
             except Exception:  # never prevent the daemon from starting
                 logger.exception("orphan job cleanup failed")
             yield
+            await asyncio.to_thread(self.embedder.close)
+            await self._stop_embed_job()
             tasks = [*self._bg_tasks, *self.worker.active.values()]
             for task in tasks:
                 task.cancel()
@@ -570,6 +588,95 @@ class AstraApp:
     async def delete_memory(self, request):
         result = await asyncio.to_thread(self.worker.memory.forget, request.match_info["id"])
         return web.json_response(result, status=200 if result["deleted"] else 404)
+
+    def _start_embed_job(self):
+        if self._embed_job is not None and not self._embed_job.done():
+            return
+        self._embed_cancel = threading.Event()
+        self._embed_progress = {}
+        self._embed_error = None
+        cancel = self._embed_cancel
+
+        async def run():
+            try:
+                if not self.embedder.installed:
+                    await asyncio.to_thread(self.embedder.download, cancel, self._embed_progress)
+                if cancel.is_set():
+                    return
+                self.embedder.set_enabled(True)
+                try:
+                    await asyncio.to_thread(self.worker.memory.index_all)
+                except Exception:  # noqa: BLE001 - embedder.last_error reports this until recovery
+                    logger.info("Semantic memory indexing stopped early")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - surfaced through the status endpoint
+                if not cancel.is_set():
+                    self._embed_error = str(exc) or type(exc).__name__
+                    logger.warning("Semantic memory setup failed: %s", self._embed_error)
+
+        self._embed_job = asyncio.create_task(run())
+
+    def _cancel_embed_job(self):
+        self._embed_cancel.set()
+        response = self._embed_progress.get("response")
+        sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    async def _stop_embed_job(self):
+        self._cancel_embed_job()
+        job, self._embed_job = self._embed_job, None
+        if job is not None:
+            await asyncio.gather(job, return_exceptions=True)
+
+    async def semantic_memory(self, request):
+        embedder = self.embedder
+        if request.method == "POST":
+            body = await body_json(request)
+            enabled = body.get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean")
+            async with self._embed_api_lock:
+                if enabled:
+                    if embedder.binary() is None:
+                        return web.json_response({"error": "Install llama-server in Setup first"}, status=409)
+                    if embedder.installed:
+                        await asyncio.to_thread(embedder.set_enabled, True)
+                    self._start_embed_job()
+                else:
+                    self._cancel_embed_job()
+                    await asyncio.to_thread(embedder.set_enabled, False)
+                    await self._stop_embed_job()
+                    await asyncio.to_thread(embedder.set_enabled, False)
+                    self._embed_error = None
+        elif request.method == "DELETE":
+            async with self._embed_api_lock:
+                self._cancel_embed_job()
+                await asyncio.to_thread(embedder.set_enabled, False)
+                await self._stop_embed_job()
+                await asyncio.to_thread(embedder.set_enabled, False)
+                await asyncio.to_thread(embedder.model_path.unlink, missing_ok=True)
+                await asyncio.to_thread(self.worker.memory.clear_embeddings)
+                self._embed_error = None
+        busy = self._embed_job is not None and not self._embed_job.done()
+        indexed, total = await asyncio.to_thread(self.worker.memory.embedding_counts)
+        if busy and not self._embed_cancel.is_set():
+            state = "indexing" if embedder.installed else "downloading"
+        elif embedder.enabled:
+            state = "ready"
+        else:
+            state = "off"
+        return web.json_response({
+            "state": state, "enabled": embedder.enabled, "installed": embedder.installed,
+            "model": MODEL_NAME, "quantization": "q8_0", "size_bytes": MODEL_SIZE,
+            "downloaded_bytes": self._embed_progress.get("downloaded", 0) if state == "downloading" else 0,
+            "indexed": indexed, "total": total,
+            "error": self._embed_error or embedder.last_error,
+        })
 
     async def list_bots(self, request):
         return web.json_response({"bots": self.store.bots.list(archived=request.query.get("archived") == "1")})

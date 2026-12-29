@@ -24,6 +24,24 @@ class MemoryTest {
         assertTrue(AstraJsonParser.parseMemories(JSONObject("""{"items":[],"total":0}""")).items.isEmpty())
     }
 
+    @Test fun semanticMemoryStatus() {
+        assertFalse(AstraJsonParser.parseMemories(JSONObject("""{"items":[],"total":0}""")).semantic)
+        assertTrue(AstraJsonParser.parseMemories(JSONObject("""{"items":[],"total":0,"semantic":true}""")).semantic)
+        val json = JSONObject("""{"state":"off","enabled":false,"installed":false,"model":"multilingual-e5-small",
+            "size_bytes":132439008,"downloaded_bytes":0,"indexed":0,"total":3,"error":null}""")
+        val off = AstraJsonParser.parseSemanticMemory(json)
+        assertNull(off.error)
+        assertFalse(off.busy)
+        assertEquals("Off · downloads multilingual-e5-small (132 MB)", off.label)
+        val loading = AstraJsonParser.parseSemanticMemory(
+            json.put("state", "downloading").put("downloaded_bytes", 66219504L))
+        assertTrue(loading.busy)
+        assertEquals("Downloading embedding model · 50 %", loading.label)
+        val failed = AstraJsonParser.parseSemanticMemory(
+            json.put("state", "ready").put("enabled", true).put("installed", true).put("error", "timeout"))
+        assertEquals("Keyword search only for now: timeout", failed.label)
+    }
+
     @Test fun taskPayloadAndHistoryPreserveMode() {
         assertEquals(false, taskPayload("Hello").get("incognito"))
         val payload = taskPayload("Hello", "New chat", true)

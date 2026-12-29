@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.rememberCoroutineScope
 import com.buberlo.astraagent.data.MemoryPage
+import com.buberlo.astraagent.data.SemanticMemory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -632,6 +633,73 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
 }
 
 @Composable
+private fun SemanticMemoryRow(vm: AstraViewModel, onChange: () -> Unit) {
+    var status by remember { mutableStateOf<SemanticMemory?>(null) }
+    var pending by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    var generation by remember { mutableStateOf(0) }
+    val scope = rememberCoroutineScope()
+
+    fun apply(next: SemanticMemory) {
+        val before = status
+        status = next
+        if (before != null && (before.enabled != next.enabled || (before.busy && !next.busy))) onChange()
+    }
+
+    fun update(block: suspend () -> SemanticMemory) {
+        pending = true
+        generation++
+        failure = null
+        scope.launch {
+            try {
+                apply(block())
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                failure = e.message ?: "Could not change semantic search"
+            } finally {
+                pending = false
+            }
+        }
+    }
+
+    val busy = status?.busy == true
+    LaunchedEffect(busy, pending) {
+        if (pending) return@LaunchedEffect
+        var attempts = 0
+        while (true) {
+            val seen = generation
+            try {
+                val next = vm.semanticMemory()
+                attempts = 0
+                if (seen == generation) apply(next)
+                if (!next.busy) return@LaunchedEffect
+                delay(1_000L)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                // Give up quietly when the daemon is unreachable or predates this feature.
+                                if (++attempts >= 4 && !busy) return@LaunchedEffect
+                delay(2_000L)
+            }
+        }
+    }
+
+    val current = status ?: return
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Semantic search")
+            Text(failure ?: current.label, color = AstraPalette.Secondary, style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(checked = current.enabled || current.state == "downloading", enabled = !pending,
+            onCheckedChange = { on -> update { vm.setSemanticMemory(on) } })
+    }
+    if (current.installed && !current.enabled && !current.busy) {
+        TextButton(enabled = !pending, onClick = { update { vm.removeSemanticMemory() } }) {
+            Text("Remove embedding model")
+        }
+    }
+}
+
+@Composable
 private fun MemoryManager(vm: AstraViewModel, modifier: Modifier) {
     var expanded by rememberSaveable { mutableStateOf(true) }
     var adding by remember { mutableStateOf(false) }
@@ -670,6 +738,7 @@ private fun MemoryManager(vm: AstraViewModel, modifier: Modifier) {
                 Text("Default to Incognito", Modifier.weight(1f))
                 Switch(checked = defaultIncognito, onCheckedChange = vm::setDefaultIncognito)
             }
+            SemanticMemoryRow(vm) { refresh++ }
             if (expanded) {
                 LaunchedEffect(query, refresh, limit) {
                     page = null

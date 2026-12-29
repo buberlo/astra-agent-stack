@@ -36,6 +36,17 @@ Choose **Incognito** before starting a chat, or send `"incognito": true` to
 entire task, including follow-ups. Chat messages and tool events still appear
 in task history. Deleting a memory leaves earlier chat history intact.
 
+Turn on **Semantic search** in the same section to find memories by meaning,
+including across languages. The daemon downloads the 132 MB 8-bit (Q8_0)
+`multilingual-e5-small` GGUF once, verifies its SHA-256, and keeps it in
+`$ASTRA_HOME/embeddings`. A second llama-server instance with the process name
+`astra-embedder` starts on demand on a loopback port and exits after 60 seconds
+idle. Each memory's vector is stored as INT8 in `memory.db`, and keyword and
+semantic rankings are fused. If the embedder is unavailable, search falls back
+to keywords alone. Incognito tasks never invoke it. Use `GET /api/semantic-memory`
+for status, `POST /api/semantic-memory` with `{"enabled": true|false}` to toggle,
+and `DELETE /api/semantic-memory` to remove the model and stored vectors.
+
 ## Android action proposals
 
 The `device_action` tool takes an `action` and a `params` object. For example,
