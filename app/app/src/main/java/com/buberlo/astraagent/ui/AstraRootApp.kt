@@ -102,7 +102,7 @@ fun AstraRootApp(vm: AstraViewModel = viewModel()) {
     val checklist = rememberProtectionChecklist(dashboard)
     val health = deriveAstraHealthState(dashboard, checklist.unmet.isNotEmpty(), streaming)
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val wide = maxWidth >= 840.dp && maxWidth > maxHeight
+        val wide = splitCanvas(maxWidth.value, maxHeight.value)
         Scaffold(
             bottomBar = {
                 if (!wide) {

@@ -2,6 +2,14 @@
 
 Local HTTP/SSE control plane and background agent worker for Astra Agent Stack.
 
+## Canvas snapshots (v2.6.0)
+
+Successful `write_file` and `edit_file` events include `result.path` and `result.mtime` (Unix seconds) in the existing `tool_result` stream. Fetch the latest contents with `GET /api/workspace/artifact?path=src%2Fdemo.html`. The response follows the workspace file JSON format. `content` holds UTF-8 text or base64 for PNG, JPEG and WebP when `is_binary` is true.
+
+Pass the chat’s `task_id` to include optional `previous_content` when the current text matches that chat’s latest tool write. The daemon retains the last two distinct writes in memory for up to four recent chat and file pairs.
+
+Only regular workspace files up to 512 KiB are eligible. Hidden paths, secret filenames, symlinks and traversal are forbidden (403). Missing files return 404. Unsupported data and oversized files return 400.
+
 ## Run (Termux)
 
 ```bash

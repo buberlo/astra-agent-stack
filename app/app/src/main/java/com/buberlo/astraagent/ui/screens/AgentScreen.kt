@@ -73,6 +73,23 @@ fun AgentScreen(vm: AstraViewModel) {
         attaching = attach
         vm.openCompanionPane(CompanionPane.Workspace)
     }
+    val artifacts = remember(state.timeline) {
+        state.timeline.asReversed().mapNotNull { (it as? TimelineItem.ToolCallCard)?.artifact }
+            .distinctBy { it.path }
+    }
+    val history = remember(state.activeTaskId) { CanvasHistory() }
+    var canvasPreference by rememberSaveable(wide, state.chatSession) { mutableStateOf<Boolean?>(null) }
+    val canvas = pane == CompanionPane.None && (canvasPreference ?: (wide && artifacts.isNotEmpty()))
+    val canvasPanel: @Composable () -> Unit = {
+        key(state.activeTaskId) {
+            CanvasPanel(vm, state.activeTaskId, artifacts, history, close = { canvasPreference = false }) { path ->
+                if (!wide) canvasPreference = false
+                workspace()
+                vm.loadWorkspaceFiles(path.substringBeforeLast('/', "."))
+                vm.openWorkspaceFile(path)
+            }
+        }
+    }
     LaunchedEffect(dashboard.daemonReachable, state.isStreaming) {
         if (dashboard.daemonReachable && !state.isStreaming) vm.loadWorkspaceFiles(state.workspaceListing?.path ?: ".")
     }
@@ -85,7 +102,7 @@ fun AgentScreen(vm: AstraViewModel) {
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize().background(AstraPalette.Background)) {
-        val auto = shouldAutoCollapseBotSidebar((maxWidth + 84.dp).value.toInt(), pane != CompanionPane.None, ime)
+        val auto = shouldAutoCollapseBotSidebar((maxWidth + 84.dp).value.toInt(), pane != CompanionPane.None || canvas, ime)
         val sidebar = wide && expanded && !auto
         LaunchedEffect(sidebar) {
             if (sidebar) sheetPage = null
@@ -109,7 +126,10 @@ fun AgentScreen(vm: AstraViewModel) {
                 }
             }
             Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
-                ChatTopBar(vm, state, bot, sidebar, ::openSidebar, { workspace() })
+                ChatTopBar(vm, state, bot, sidebar, ::openSidebar, { workspace() }, canvas) {
+                    vm.closeCompanionPane()
+                    canvasPreference = !canvas
+                }
                 Column(Modifier.widthIn(max = 800.dp).fillMaxSize()) {
                     if (!sidebar && sheetPage == null && bot.isArchived && bot.isBuiltin && state.activeTaskId != null) {
                         BotErrorMessage(vm)
@@ -126,6 +146,10 @@ fun AgentScreen(vm: AstraViewModel) {
                     }
                 }
             }
+            if (wide && canvas) {
+                VerticalDivider(color = AstraPalette.Hairline)
+                Surface(Modifier.weight(.88f).fillMaxHeight(), color = AstraPalette.Surface) { canvasPanel() }
+            }
             if (wide) {
                 val width = if (pane is CompanionPane.BotEditor) 440.dp else 420.dp
                 AnimatedVisibility(pane != CompanionPane.None, enter = expandHorizontally(expandFrom = Alignment.End) +
@@ -134,6 +158,16 @@ fun AgentScreen(vm: AstraViewModel) {
                         VerticalDivider(color = AstraPalette.Hairline)
                         panel()
                     }
+                }
+            }
+        }
+        if (!wide && canvas) {
+            androidx.compose.ui.window.Dialog(
+                onDismissRequest = { canvasPreference = false },
+                properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
+            ) {
+                Surface(Modifier.fillMaxSize(), color = AstraPalette.Surface) {
+                    Box(Modifier.fillMaxSize().safeDrawingPadding()) { canvasPanel() }
                 }
             }
         }
@@ -177,12 +211,12 @@ internal fun AgentUiState.chatTopBarTitle(bot: Bot): String {
 
 @Composable
 private fun ChatTopBar(vm: AstraViewModel, state: AgentUiState, bot: Bot, sidebar: Boolean,
-    openSidebar: (SidebarPage) -> Unit, workspace: () -> Unit) {
+    openSidebar: (SidebarPage) -> Unit, workspace: () -> Unit, canvas: Boolean, toggleCanvas: () -> Unit) {
     val unseen by vm.unseenWorkspaceCount.collectAsState()
     var menu by remember(bot.id, bot.isArchived) { mutableStateOf(false) }
     var confirm by remember(bot.id, bot.isArchived) { mutableStateOf<String?>(null) }
     BoxWithConstraints(Modifier.fillMaxWidth().height(56.dp)) {
-        val compact = maxWidth < 350.dp || (maxWidth < 390.dp && state.incognito)
+        val compact = maxWidth < 398.dp || (maxWidth < 438.dp && state.incognito)
         val showControls = showTopBarBotControls(sidebar)
         val canRestart = !state.isStreaming && !bot.isArchived
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
@@ -206,14 +240,18 @@ private fun ChatTopBar(vm: AstraViewModel, state: AgentUiState, bot: Bot, sideba
                     color = if (state.activeTaskId == null) AstraPalette.Secondary else AstraPalette.Primary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (state.incognito) {
+            IconButton(onClick = toggleCanvas) {
+                Icon(Icons.Default.VerticalSplit, if (canvas) "Hide canvas" else "Open canvas",
+                    tint = if (canvas) AstraPalette.Accent else AstraPalette.Secondary)
+            }
+            if (state.incognito && !compact) {
                 Surface(onClick = { confirm = "mode" }, enabled = canRestart,
                     color = AstraPalette.Incognito.copy(alpha = .16f), shape = CircleShape) {
                     Text("Incognito", Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         style = MaterialTheme.typography.labelMedium, color = AstraPalette.Incognito)
                 }
             } else IconButton(onClick = { confirm = "mode" }, enabled = canRestart) {
-                Icon(Icons.Default.VisibilityOff, "Incognito", tint = AstraPalette.Secondary)
+                Icon(Icons.Default.VisibilityOff, "Incognito", tint = if (state.incognito) AstraPalette.Incognito else AstraPalette.Secondary)
             }
             IconButton(onClick = workspace) {
                 Box {

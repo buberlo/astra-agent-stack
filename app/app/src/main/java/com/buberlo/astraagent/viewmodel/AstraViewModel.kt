@@ -154,6 +154,7 @@ sealed interface TimelineItem {
         val inProgress: Boolean = true,
         val turn: Int = 0,
     ) : TimelineItem {
+        internal val artifact = com.buberlo.astraagent.ui.artifactFromResult(name, ok, resultJson, itemId)
         val builtApkPath: String?
             get() = extractBuiltApkPath(name, ok == true, resultJson.orEmpty())
     }
@@ -192,7 +193,13 @@ data class AgentUiState(
     val selectedWorkspaceFile: WorkspaceFileContent? = null,
     val workspaceFileLoading: Boolean = false,
     val workspaceError: String? = null,
-)
+    // A draft keeps its session when its first message receives a task ID.
+    val chatSession: Long = 0,
+) {
+    internal fun switchChat(taskId: String?) =
+        if (taskId != null && taskId == activeTaskId) this
+        else copy(activeTaskId = taskId, chatSession = chatSession + 1)
+}
 
 // --- Setup & Models State ---
 
@@ -957,9 +964,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         activeTaskStreamJob?.cancel()
         activeTaskStreamJob = null
         _agent.update {
-            it.copy(
+            it.switchChat(null).copy(
                 incognito = incognito,
-                activeTaskId = null,
                 activeTaskTitle = "New chat",
                 activeTaskStatus = "idle",
                 timeline = emptyList(),
@@ -981,8 +987,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         _agent.update { state ->
             val summary = state.tasks.find { it.id == taskId && it.botId == selectedBotId.value }
             val busy = summary?.status == "running"
-            state.copy(
-                activeTaskId = taskId, activeTaskTitle = summary?.title.orEmpty(), timeline = emptyList(),
+            state.switchChat(taskId).copy(
+                activeTaskTitle = summary?.title.orEmpty(), timeline = emptyList(),
                 lastSeq = 0, error = null, activeTaskStatus = "loading", isStreaming = busy,
                 activity = if (busy) LiveActivity(phase = "loading") else null,
             )
@@ -991,7 +997,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { withContext(Dispatchers.IO) { api.getTask(taskId) } }
                 .onSuccess { detail ->
                     if (detail.botId != selectedBotId.value) {
-                        _agent.update { it.copy(activeTaskId = null, activeTaskStatus = "idle", isStreaming = false,
+                        _agent.update { it.switchChat(null).copy(activeTaskStatus = "idle", isStreaming = false,
                             activity = null, error = "This chat belongs to another bot.") }
                         return@launch
                     }
@@ -1025,7 +1031,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }.onFailure { err ->
                     ensureActive()
-                    _agent.update { it.copy(activeTaskId = null, activeTaskStatus = "failed",
+                    _agent.update { it.switchChat(null).copy(activeTaskStatus = "failed",
                         isStreaming = false, activity = null, error = "Failed to load task: ${err.message}") }
                 }
         }
@@ -1343,6 +1349,8 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private var previewJob: Job? = null
+
+    internal suspend fun readArtifact(path: String, taskId: String) = withContext(Dispatchers.IO) { api.readArtifact(path, taskId) }
 
     fun openWorkspaceFile(relPath: String) {
         previewJob?.cancel()

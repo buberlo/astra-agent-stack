@@ -350,6 +350,7 @@ data class WorkspaceFileContent(
     val isBinary: Boolean,
     val truncated: Boolean,
     val content: String,
+    val previousContent: String? = null,
 )
 
 // --- SSE Wire & Typed Event Models ---
@@ -911,6 +912,7 @@ object AstraJsonParser {
             isBinary = obj.optBoolean("is_binary", false),
             truncated = obj.optBoolean("truncated", false),
             content = obj.optString("content", ""),
+            previousContent = obj.opt("previous_content") as? String,
         )
 
     fun parseTaskEventFrame(frame: SseFrame): AstraTaskEvent? {
@@ -1510,6 +1512,11 @@ class AstraApi(private val prefs: AstraPreferences) {
             }
         val json = executeJson(baseRequest("/api/workspace/files", query).get().build())
         return AstraJsonParser.parseWorkspaceListing(json)
+    }
+
+    internal fun readArtifact(path: String, taskId: String): WorkspaceFileContent {
+        val request = baseRequest("/api/workspace/artifact", mapOf("path" to path, "task_id" to taskId)).get().build()
+        return AstraJsonParser.parseWorkspaceFile(executeJson(request))
     }
 
     fun readWorkspaceFile(path: String, maxBytes: Int = 262144): WorkspaceFileContent {

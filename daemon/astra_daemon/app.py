@@ -19,7 +19,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.helpers import content_disposition_header
 
-from . import __version__, remote
+from . import __version__, artifacts, remote
 from .android_sdk import android_sdk_status
 from .bots import BotError
 from .config import INFERENCE_KEYS, DaemonConfig, validate_inference
@@ -104,6 +104,7 @@ class AstraApp:
             web.get("/api/workspace/download", self.handle_download),
             web.get("/api/workspace/files", self.handle_files),
             web.get("/api/workspace/file", self.handle_file),
+            web.get("/api/workspace/artifact", self.handle_artifact),
             web.post("/api/benchmarks/run", self.handle_benchmark),
             web.get("/api/benchmarks", self.handle_benchmarks),
             web.get("/api/jobs", self.handle_jobs_list),
@@ -847,6 +848,11 @@ class AstraApp:
             q.get("max_entries", 200),
         )
         return web.json_response(dict(root=str(self.workspace.root), **result))
+
+    async def handle_artifact(self, request):
+        data = await asyncio.to_thread(artifacts.snapshot, self.workspace, request.query.get("path", ""))
+        self.worker.artifact_history.attach(request.query.get("task_id"), data)
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
 
     async def handle_file(self, request):
         q = request.query
