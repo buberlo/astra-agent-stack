@@ -6,6 +6,7 @@ ASTRA_HOME="${ASTRA_HOME:-$HOME/.astra-agent-stack}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-$ASTRA_HOME}"
 BUILD_DIR="${BUILD_DIR:-$ASTRA_HOME/build/llama.cpp}"
 PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+# Qwen4 SSD/MoE offload requires llama.cpp b13758 or newer.
 LLAMA_TAG="${LLAMA_TAG:-master}"
 cores=$(nproc 2>/dev/null || echo 4)
 JOBS="${JOBS:-$((cores < 4 ? cores : 4))}"
@@ -17,7 +18,11 @@ mkdir -p "$INSTALL_PREFIX/bin" "$ASTRA_HOME/state" "$(dirname "$BUILD_DIR")"
 if [[ ! -d "$BUILD_DIR/.git" ]]; then
   git clone --depth 1 --branch "$LLAMA_TAG" https://github.com/ggml-org/llama.cpp.git "$BUILD_DIR"
 else
-  git -C "$BUILD_DIR" pull --ff-only || progress 5 "Using existing checkout"
+  if git -C "$BUILD_DIR" fetch --depth 1 origin "$LLAMA_TAG"; then
+    git -C "$BUILD_DIR" checkout --detach FETCH_HEAD
+  else
+    progress 5 "Could not fetch $LLAMA_TAG, using existing checkout"
+  fi
 fi
 
 hexagon_available() {
@@ -74,9 +79,26 @@ for tier in "${tiers[@]}"; do
     backend=${tier%-portable}
     progress 90 "Installing verified $backend build"
     install -m 755 "$dir/bin/llama-server" "$stage/llama-server"
-    jq -n --arg backend "$backend" --arg commit "$(git -C "$BUILD_DIR" rev-parse --short HEAD)" \
+    if ! help_text=$(timeout 5 "$stage/llama-server" --help 2>&1) || [[ ! "$help_text" =~ [^[:space:]] ]]; then
+      progress 90 "Help probe failed for $tier"
+      rm -rf "$dir"
+      continue
+    fi
+    mtime=$(python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_mtime_ns)' "$stage/llama-server")
+    jq -n --arg help "$help_text" --arg mtime "$mtime" --argjson size "$(stat -c %s "$stage/llama-server")" \
+      --arg backend "$backend" --arg commit "$(git -C "$BUILD_DIR" rev-parse --short HEAD)" \
       --arg devices "$devices" --arg binary "$binary" \
-      '{backend:$backend,tier_built:$backend,tier_requested:"auto",commit:$commit,binary:$binary,
+      'def supports($flag): $help | test("(^|[[:space:],])--" + $flag + "([[:space:],=]|$)");
+       def override: supports("override-tensor") or ($help | test("(^|[[:space:],])-ot([[:space:],=]|$)"));
+       {binary_mtime_ns:$mtime,binary_size:$size,capabilities:{
+          supports_override_tensor:override,
+          supports_moe_cache_fit:supports("moe-cache-fit"),
+          supports_moe_cache_host_mib:supports("moe-cache-host-mib"),
+          supports_lazy_mode:supports("lazy-mode"),
+          supports_load_mode:supports("load-mode"),
+          supports_ple:supports("ple"),
+          supports_qwen4:(supports("load-mode") and supports("lazy-mode") and supports("moe-cache-fit") and override)
+        },backend:$backend,tier_built:$backend,tier_requested:"auto",commit:$commit,binary:$binary,
         built_at:(now|floor),backends_detected:($devices|split("\n"))}' > "$manifest"
     mv -f "$stage/llama-server" "$binary"
     mv -f "$manifest" "$ASTRA_HOME/state/backend.json"

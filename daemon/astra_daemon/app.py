@@ -4,6 +4,8 @@ import asyncio
 import errno
 import secrets
 import signal
+import shutil
+import tempfile
 import os
 import json
 import logging
@@ -18,13 +20,16 @@ from aiohttp.helpers import content_disposition_header
 from . import __version__, remote
 from .android_sdk import android_sdk_status
 from .bots import BotError
-from .config import DaemonConfig
+from .config import INFERENCE_KEYS, DaemonConfig, validate_inference
 from .db import TaskStore
 from .events import stream
 from .jobs import JobRunner
 from .llama import LlamaController
 from .lock import DaemonAlreadyRunning, acquire_singleton_lock
 from .logs import stream_logs
+from .model_storage import (
+    catalog_files, check_disk_space, model_files, remaining_bytes, remove_file, scan_models,
+)
 from .models_catalog import CATALOG, CATALOG_INFO
 from .tasks import AgentWorker
 from .termux_props import allow_external_apps_enabled
@@ -45,6 +50,7 @@ class AstraApp:
         self.llama = LlamaController(cfg)
         self.jobs = JobRunner(cfg, self.store)
         self.worker = AgentWorker(cfg, self.store, self.llama)
+        self._custom_downloads: set[str] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self.workspace = Workspace(cfg)
         self.benchmark_lock = asyncio.Lock()
@@ -76,6 +82,8 @@ class AstraApp:
             web.post("/api/server/stop", self.handle_server_stop),
             web.post("/api/daemon/stop-all", self.handle_stop_all),
             web.post("/api/server/restart", self.handle_server_start),
+            web.get("/api/settings", self.handle_settings),
+            web.post("/api/settings", self.handle_settings),
             web.get("/api/models", self.handle_models_list),
             web.post("/api/models/download", self.handle_models_download),
             web.delete("/api/models/{id}", self.handle_models_delete),
@@ -352,6 +360,14 @@ class AstraApp:
             }
         )
 
+    async def handle_settings(self, request):
+        if request.method == "POST":
+            updates = await body_json(request)
+            async with self.remote_lock:
+                validate_inference(self.cfg.inference_settings() | updates)
+                self.cfg.save_inference_settings(**updates)
+        return web.json_response(self.cfg.inference_settings())
+
     async def handle_server_start(self, request):
         body = await body_json(request)
         async with self.server_lock:
@@ -364,11 +380,18 @@ class AstraApp:
                 raise ValueError("Invalid backend or cache type")
             if self.stop_all_requested:
                 raise web.HTTPConflict(text="Daemon is stopping (stop-all)")
+            overrides = validate_inference({key: body[key] for key in INFERENCE_KEYS if key in body})
+            # Explicit null clears a persisted value for this launch only.
+            if "moe_cache_host_mib" in overrides and overrides["moe_cache_host_mib"] is None:
+                overrides["moe_cache_host_mib"] = 0
+            if "ple_path" in overrides and overrides["ple_path"] is None:
+                overrides["ple_path"] = ""
             state = await self.llama.start(
                 model=model,
                 backend=backend,
                 ctx_size=limit(body.get("ctx_size", self.cfg.default_ctx_size), 131072),
                 kv_cache=kv,
+                **overrides,
             )
             return web.json_response({"ok": True, "state": vars(state)})
 
@@ -404,52 +427,29 @@ class AstraApp:
                 self._exit_handle = asyncio.get_running_loop().call_later(0.2, self.request_daemon_exit)
         return web.json_response({"ok": True, "llama_stopped": True, "daemon_stopping": True})
 
-    def installed(self):
-        names = {Path(url).name: mid for mid, url in CATALOG.items()}
-        for path in sorted(self.cfg.models_dir.glob("*.gguf")):
-            if not path.is_symlink() and path.is_file():
-                yield names.get(path.name, path.stem.split("__", 1)[0]), path
-
     def _scan_models(self):
-        models = {
-            mid: {
-                "id": mid,
-                "display_name": mid,
-                "url": url,
-                "catalog_url": url,
-                "quant": "Q4_K_M",
-                "installed": False,
-                "active": False,
-                "path": None,
-                "size_bytes": 0,
-            }
-            for mid, url in CATALOG.items()
-        }
-        for mid, path in self.installed():
-            model = models.setdefault(mid, {"id": mid, "display_name": mid})
-            if not model.get("active"):
-                model.update(
-                    path=str(path),
-                    installed=True,
-                    size_bytes=path.stat().st_size,
-                    active=self.llama.state.running and self.llama.state.model == str(path),
-                )
-        return list(models.values())
+        active = self.llama.state.model if self.llama.state.running else None
+        return scan_models(self.cfg.models_dir, active)
 
     async def handle_models_list(self, request):
-        return web.json_response(
-            {"models": self._scan_models(), "catalog": CATALOG, "catalog_info": CATALOG_INFO}
-        )
+        capabilities = await asyncio.to_thread(self.llama.get_capabilities)
+        return web.json_response({
+            "models": self._scan_models(), "catalog": CATALOG, "catalog_info": CATALOG_INFO,
+            "llama_capabilities": capabilities,
+            "models_dir_free_bytes": shutil.disk_usage(self.cfg.models_dir).free,
+        })
 
     async def handle_models_delete(self, request):
         mid = request.match_info["id"]
-        paths = [p for key, p in self.installed() if key == mid]
+        if self.store.running_job("download-model", mid):
+            raise web.HTTPConflict(text="Cancel the download first")
+        paths = list(model_files(self.cfg.models_dir, deleting=mid))
         if not paths:
             raise web.HTTPNotFound()
         if self.llama.state.running and any(str(p) == self.llama.state.model for p in paths):
             raise web.HTTPConflict(text="Stop the active model first")
         for path in paths:
-            path.unlink()
+            remove_file(path)
         return web.json_response({"ok": True, "removed": list(map(str, paths))})
 
     def launch(self, kind, args=None, target=None):
@@ -466,12 +466,20 @@ class AstraApp:
         task = asyncio.create_task(self.jobs.run_script(job_id, script, args))
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        if kind == "download-model" and args:
+            if args[0] == "download-multi":
+                task.add_done_callback(lambda _: Path(args[2]).unlink(missing_ok=True))
+            elif args[2] != CATALOG.get(target):
+                self._custom_downloads.add(job_id)
+                task.add_done_callback(lambda _: self._custom_downloads.discard(job_id))
         return web.json_response({"job_id": job_id})
 
     async def handle_models_download(self, request):
         body = await body_json(request)
         mid = body["id"]
-        url = body.get("url") or CATALOG.get(mid)
+        entry = CATALOG_INFO.get(mid, {})
+        files = entry.get("files")
+        url = entry["url"] if files else body.get("url") or CATALOG.get(mid)
         if (
             not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", mid)
             or "__" in mid
@@ -490,6 +498,31 @@ class AstraApp:
             if pinned and sha256 and sha256.lower() != pinned:
                 raise ValueError("sha256 does not match the catalog digest")
             sha256 = pinned or sha256
+        existing = self.store.running_job("download-model", mid)
+        if existing:
+            return web.json_response({"job_id": existing, "existing": True})
+        # No await between this snapshot and launch registering the new job.
+        running = [None if job["id"] in self._custom_downloads else job["target"]
+                   for job in self.store.list_jobs(status="running", limit=-1)
+                   if job["kind"] == "download-model"]
+        needed = 0
+        for target in [*running, mid]:
+            info = CATALOG_INFO.get(target)
+            if not info or not info["size_bytes"] or (target == mid and url != info["url"]):
+                if running:
+                    raise ValueError("Downloads with unknown sizes must run separately")
+                continue
+            needed += remaining_bytes(self.cfg.models_dir, target, catalog_files(info))
+        check_disk_space(self.cfg.models_dir, needed)
+        if files:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.cfg.astra_home / "state",
+                                             prefix="download-", suffix=".json", delete=False) as manifest:
+                json.dump(files, manifest)
+            try:
+                return self.launch("download-model", ["download-multi", mid, manifest.name], target=mid)
+            except Exception:
+                Path(manifest.name).unlink(missing_ok=True)
+                raise
         args = ["download", mid, url]
         if sha256:
             args.append(sha256.lower())

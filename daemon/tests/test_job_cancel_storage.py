@@ -77,16 +77,14 @@ def test_download_refuses_when_storage_is_short(tmp_path):
     (bin_dir / "curl").write_text(
         '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == -fsI ]] && { echo "content-length: 4294967296"; exit 0; }; done\nexit 99\n'
     )
-    (bin_dir / "df").write_text(
-        '#!/usr/bin/env bash\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "/dev/x 100 0 1048576 1% /"\n'
-    )
     for f in bin_dir.iterdir():
         f.chmod(0o755)
-    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", MODELS_DIR=str(tmp_path / "models"))
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", MODELS_DIR=str(tmp_path / "models"),
+               ASTRA_DOWNLOAD_MIN_FREE_BYTES=str(2**60))
     res = subprocess.run(
         ["bash", str(REPO / "termux" / "download-model.sh"), "download", "m1", "https://example.com/m.gguf"],
         capture_output=True, text=True, env=env, timeout=30,
     )
     assert res.returncode == 3, res.stdout + res.stderr
-    assert "Not enough free storage: need 4608 MiB" in res.stdout
-    assert "1024 MiB free" in res.stdout
+    assert "Not enough free storage: need" in res.stdout
+    assert f"{2**60:,} bytes headroom" in res.stdout

@@ -58,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import com.buberlo.astraagent.data.InferenceOffloadSettings
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -117,9 +118,22 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
     var selectedPreset by remember {
         mutableStateOf(InferencePreset.fromId(vm.prefs.inferencePreset))
     }
+    val savedOffload by vm.offloadSettings.collectAsState()
+    val offloadNotice by vm.offloadNotice.collectAsState()
+    // A non-null draft owns the form until save, even if a settings GET finishes mid-edit.
+    var draft by remember { mutableStateOf<InferenceOffloadSettings?>(null) }
+    var cacheDraft by remember { mutableStateOf<String?>(null) }
+    val offload = draft ?: savedOffload
+    val cacheText = if (offload.moeCacheFit) cacheDraft ?: offload.moeCacheHostMib?.toString().orEmpty() else ""
+    val cacheMib = cacheText.toIntOrNull()?.takeIf { it > 0 }
+    val currentOffload = offload.copy(moeCacheHostMib = cacheMib, plePath = savedOffload.plePath)
+    val validCache = (cacheText.isBlank() || cacheMib != null) && currentOffload.hostCacheValid
+    LaunchedEffect(dashboard.daemonReachable) {
+        if (dashboard.daemonReachable) vm.refreshOffloadSettings()
+    }
     var savedBanner by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(backend, modelPath, ctxSizeText, kvCache, selectedPreset, baseUrl, bearerToken) {
+    LaunchedEffect(backend, modelPath, ctxSizeText, kvCache, selectedPreset, baseUrl, bearerToken, currentOffload, cacheText) {
         savedBanner = null
     }
     val category by vm.activeSettingsCategory.collectAsState()
@@ -139,7 +153,7 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
         if (liveBackend != null && liveBackend == editedBackend) editedBackend = null
         if (editedBackend == null) savedBackend = initialHardwareSelection(liveBackend, vm.prefs.defaultBackend)
     }
-    val dirty = backend != savedBackend || selectedPreset.id != vm.prefs.inferencePreset ||
+    val dirty = currentOffload != savedOffload || backend != savedBackend || selectedPreset.id != vm.prefs.inferencePreset ||
         ctxSizeText != vm.prefs.ctxSize.toString() || kvCache != vm.prefs.kvCache || modelPath != vm.prefs.defaultModelPath
 
     val filteredLines =
@@ -284,7 +298,9 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
     fun save(restart: Boolean) {
         val ctx = (ctxSizeText.toIntOrNull() ?: 8192).coerceIn(512, 131072)
         ctxSizeText = ctx.toString()
-        vm.saveSettingsAndRestart(baseUrl, bearerToken, backend, modelPath, ctx, kvCache, selectedPreset, restart)
+        vm.saveSettingsAndRestart(baseUrl, bearerToken, backend, modelPath, ctx, kvCache, selectedPreset, restart, currentOffload)
+        draft = null
+        cacheDraft = null
         savedBackend = backend
         savedBanner = if (restart) "Settings saved. Restart requested." else "Saved without restarting."
     }
@@ -353,10 +369,50 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
                     Text("Selected ${backendDisplayLabel(backend)}. Tap Apply & Restart to switch.",
                         style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
                 }
-                Button(onClick = { confirmInterruption("Apply & Restart") { save(true) } }, enabled = dirty && !dashboard.busy && dashboard.daemonReachable,
+                SectionTitle("SSD / MoE Offload")
+                Text("Auto uses the model’s recommended offload mode.", style = MaterialTheme.typography.bodySmall,
+                    color = AstraPalette.Secondary)
+                WrapRow {
+                    listOf("Auto", "On", "Off").forEach { label ->
+                        FilterChip(
+                            selected = offload.ssdOffloadMode == label.lowercase(),
+                            onClick = { draft = offload.copy(ssdOffloadMode = label.lowercase()) },
+                            label = { Text(label) },
+                        )
+                    }
+                }
+                OffloadToggle("MoE Cache Fit", "--moe-cache-fit", offload.moeCacheFit) {
+                    draft = currentOffload.copy(moeCacheFit = it)
+                    if (!it) cacheDraft = ""
+                }
+                OffloadToggle("Lazy Loading", "--lazy-mode", offload.lazyMode) {
+                    draft = offload.copy(lazyMode = it)
+                }
+                OutlinedTextField(
+                    value = cacheText,
+                    onValueChange = { draft = offload; cacheDraft = it },
+                    enabled = offload.moeCacheFit,
+                    label = { Text("Host Expert Cache (MiB)") },
+                    placeholder = { Text("Auto") },
+                    supportingText = {
+                        Text(when {
+                            !offload.moeCacheFit -> "Requires MoE Cache Fit"
+                            validCache -> "Leave blank for Auto · --moe-cache-host-mib"
+                            else -> "Enter a positive whole number or clear for Auto."
+                        })
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    isError = !validCache,
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                offloadNotice?.let { Text(it, color = AstraPalette.Amber) }
+                OutlinedButton(onClick = { save(false) }, enabled = validCache && dirty && !dashboard.busy,
+                    modifier = Modifier.fillMaxWidth()) { Text("Save without restarting") }
+                Button(onClick = { confirmInterruption("Apply & Restart") { save(true) } }, enabled = validCache && dirty && !dashboard.busy && dashboard.daemonReachable,
                     modifier = Modifier.fillMaxWidth()) { Text("Apply & Restart") }
                 if (!dashboard.daemonReachable) {
-                    Text("Engine offline. Save without restarting in Advanced.", color = AstraPalette.Secondary)
+                    Text("Engine offline. Settings can be saved locally.", color = AstraPalette.Secondary)
                 }
                 savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
             }
@@ -510,7 +566,7 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
                         )
                     }
                 }
-                OutlinedButton(onClick = { save(false) }) { Text("Save without restarting") }
+                OutlinedButton(onClick = { save(false) }, enabled = validCache) { Text("Save without restarting") }
                 savedBanner?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
                 DaemonSyncCard(vm, manual = true)
             }
@@ -796,4 +852,15 @@ internal fun BackgroundServiceControls(state: DashboardUiState, vm: AstraViewMod
         confirmButton = { TextButton({ confirmStop = false; vm.stopAll() }) { Text("Stop all") } },
         dismissButton = { TextButton({ confirmStop = false }) { Text("Cancel") } },
     )
+}
+
+@Composable
+private fun OffloadToggle(label: String, flag: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.titleSmall)
+            Text(flag, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
+        }
+        Switch(checked = checked, onCheckedChange = onChange)
+    }
 }

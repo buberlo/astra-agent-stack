@@ -20,10 +20,11 @@ function chat() {
     if (!nodes.has(key)) nodes.set(key, element());
     return nodes.get(key);
   };
+  const actions = ["start", "restart"].map(action => Object.assign($("#" + action), {dataset: {action}}));
   const page = vm.createContext({
     window: {addEventListener() {}}, AbortSignal,
-    document: {querySelector: $, querySelectorAll: () => [], createElement: element, addEventListener() {}},
-    setInterval() {}, clearInterval() {}, matchMedia: () => ({matches: false}),
+    document: {querySelector: $, querySelectorAll: selector => selector === "[data-action]" ? actions : [], createElement: element, addEventListener() {}},
+    setInterval() {}, clearInterval() {}, setTimeout() {}, clearTimeout() {}, matchMedia: () => ({matches: false}),
     fetch: async path => {
       if (path === "/api/health") return new Promise(() => {});
       if (path === "/api/tasks/error") throw new Error("offline");
@@ -102,4 +103,43 @@ test("replaying a previous terminal event after a failed load keeps the new turn
   assert.equal($("#stop").hidden, false);
   stream.dispatchEvent(new MessageEvent("done", {data: '{"turn":2}'}));
   assert.equal($("#stop").hidden, true);
+});
+
+test("legacy daemon can start and restart without offload settings or storage metadata", async () => {
+  const {page, $} = chat();
+  const calls = [];
+  page.statusPage = async () => {};
+  page.api = async (path, body) => {
+    if (path === "settings") throw new Error("Not Found");
+    if (path === "jobs") return {jobs: []};
+    if (path === "models") return {models: []};
+    calls.push([path, body.model]);
+  };
+  $("#model").value = "local.gguf";
+  await page.loadSettings();
+  assert.equal($("#offload button").disabled, true);
+  await $("#offload").onsubmit({preventDefault() {}});
+  assert.match($("#notice").textContent, /Could not save/);
+  await $("#start").onclick();
+  await $("#restart").onclick();
+  assert.deepEqual(calls, [["server/start", "local.gguf"], ["server/restart", "local.gguf"]]);
+  await page.renderModels();
+  assert.equal($("#models-space").hidden, true);
+  assert.equal($("#offload-warning").hidden, true);
+});
+
+test("host cache validation and storage visibility", async () => {
+  const {page, $} = chat();
+  let requests = 0;
+  page.api = async () => { requests++; };
+  $("#host-mib").value = "128";
+  $("#moe-fit").checked = false;
+  await $("#offload").onsubmit({preventDefault() {}});
+  assert.equal(requests, 0);
+  assert.match($("#notice").textContent, /cache fit/);
+  for (const free of [null, NaN, 0, 2 ** 30]) {
+    page.api = async () => ({models: [], jobs: [], models_dir_free_bytes: free});
+    await page.renderModels();
+    assert.equal($("#models-space").hidden, !Number.isFinite(free));
+  }
 });

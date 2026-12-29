@@ -93,6 +93,7 @@ function selectTab(name) {
   if (tab === "logs") startLogs();
   if (tab === "workspace") workspace();
   if (tab === "status") statusPage();
+  if (tab === "settings") loadSettings();
   if (tab === "chat") historyList();
 }
 for (const item of all("[data-tab]")) item.onclick = () => selectTab(item.dataset.tab);
@@ -586,6 +587,40 @@ $("#stop").onclick = () => {
   if (live.data.phase !== "sending") cancelTurn(live, taskId);
 };
 
+async function loadSettings() {
+  $("#offload button").disabled = true;
+  const settings = await api("settings").catch(() => null);
+  if (!settings) {
+    notify("Offload settings are unavailable on this daemon.");
+    return;
+  }
+  $("#ssd-mode").value = settings.ssd_offload_mode;
+  $("#moe-fit").checked = settings.moe_cache_fit;
+  $("#lazy-mode").checked = settings.lazy_mode;
+  $("#host-mib").value = settings.moe_cache_host_mib ?? "";
+  $("#offload button").disabled = false;
+}
+
+$("#offload").onsubmit = async event => {
+  event.preventDefault();
+  const host = Number($("#host-mib").value) || null;
+  if (host > 0 && !$("#moe-fit").checked) {
+    notify("Enable MoE cache fit to set a host cache size.");
+    return;
+  }
+  try {
+    await api("settings", {
+      ssd_offload_mode: $("#ssd-mode").value,
+      moe_cache_fit: $("#moe-fit").checked,
+      lazy_mode: $("#lazy-mode").checked,
+      moe_cache_host_mib: host
+    });
+    notify("Offload settings saved.");
+  } catch (error) {
+    notify("Could not save offload settings. " + error.message);
+  }
+};
+
 async function statusPage() {
   const [status, remote] = await Promise.all([api("status"), api("remote/info")]);
   const {meminfo, thermal, battery} = status.system;
@@ -604,6 +639,7 @@ async function statusPage() {
     card.append(el("b", value));
     return card;
   }));
+  $("#offload-active").hidden = !server.ssd_offload_active;
   $("#engine").textContent = server.status + " · " + (server.model?.split("/").pop() || "No active model");
   $("#connection").textContent = server.running ? "Model running" : "Daemon online";
   const models = status.models.filter(model => model.installed);
@@ -659,18 +695,67 @@ async function browse(path = ".") {
 }
 async function workspace() {
   browse();
-  const [{apks}, {models}] = await Promise.all([api("workspace/apks"), api("models")]);
+  const [{apks}] = await Promise.all([api("workspace/apks"), renderModels()]);
   $("#apks").replaceChildren(...apks.map(file => entry(el("span", file.path), download(file.path))));
   if (!apks.length) $("#apks").append(el("p", "No APKs built yet."));
-  $("#models").replaceChildren(...models.sort((a, b) => b.installed - a.installed).map(model => {
-    const action = button("Download", async () => {
-      await api("models/download", {id: model.id});
-      action.disabled = true;
-      action.textContent = "Queued";
-    });
-    return entry(el("span", model.display_name), model.installed ? el("small", model.active ? "Active" : "Installed") : action);
-  }));
 }
+
+let modelTimer;
+async function renderModels() {
+  clearTimeout(modelTimer);
+  const [data, {jobs}] = await Promise.all([api("models"), api("jobs")]);
+  const {models, catalog_info = {}, models_dir_free_bytes} = data;
+  const space = $("#models-space");
+  space.hidden = !Number.isFinite(models_dir_free_bytes);
+  space.textContent = space.hidden ? "" : (models_dir_free_bytes / 2**30).toFixed(1) + " GiB free";
+  $("#offload-warning").hidden = data.llama_capabilities?.supports_qwen4 !== false;
+  const build = jobs.find(job => job.kind === "install-llama");
+  const rebuilding = build?.status === "running";
+  $("#rebuild").disabled = rebuilding;
+  $("#rebuild").textContent = rebuilding ? "Building · " + build.progress + "%" : "Rebuild llama-server";
+  let running = rebuilding;
+  $("#models").replaceChildren(...models.sort((a, b) => b.installed - a.installed).map(model => {
+    const info = catalog_info[model.id];
+    const label = el("div", model.display_name);
+    if (model.offload_profile) label.append(el("span", "SSD/UFS Offload", "offload-chip"));
+    if (info) label.append(el("small", info.ram_hint));
+    if (model.shard_count > 1) label.append(el("small", model.shards_present + "/" + model.shard_count + " shards installed"));
+    const job = jobs.find(job => job.kind === "download-model" && job.target === model.id);
+    if (job?.status === "running") {
+      running = true;
+      const progress = el("progress", "");
+      progress.max = 100;
+      progress.value = job.progress;
+      label.append(progress, el("small", job.message || "Queued"));
+      return entry(label, el("span", Math.floor(job.progress) + "%"));
+    }
+    if (model.installed) return entry(label, el("small", model.active ? "Active" : "Installed"));
+    if (!info) return entry(label, el("small", "Incomplete"));
+    if (job?.status === "failed") label.append(el("small", "Download failed. Retry to resume."));
+    const action = button((model.partial ?? model.shards_present) ? "Resume" : "Download", async () => {
+      action.disabled = true;
+      try {
+        await api("models/download", {id: model.id});
+        await renderModels();
+      } finally {
+        action.disabled = false;
+      }
+    });
+    return entry(label, action);
+  }));
+  if (running && tab === "workspace") modelTimer = setTimeout(renderModels, 2000);
+}
+
+$("#rebuild").onclick = async () => {
+  $("#rebuild").disabled = true;
+  try {
+    await api("setup/install-llama", {});
+    await renderModels();
+  } catch (error) {
+    $("#rebuild").disabled = false;
+    throw error;
+  }
+};
 
 let logs = [], source = "all", paused = false, logFrame;
 function displayLogs() {
