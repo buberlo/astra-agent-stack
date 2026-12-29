@@ -939,6 +939,13 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun deleteMemory(id: String) = withContext(Dispatchers.IO) { api.deleteMemory(id) }
 
+    suspend fun semanticMemory() = withContext(Dispatchers.IO) { api.semanticMemory() }
+
+    suspend fun setSemanticMemory(enabled: Boolean) =
+        withContext(Dispatchers.IO) { api.setSemanticMemory(enabled) }
+
+    suspend fun removeSemanticMemory() = withContext(Dispatchers.IO) { api.removeSemanticMemory() }
+
     fun startNewTask(incognito: Boolean = defaultIncognito.value) {
         stopHandsFree()
         stopSpeaking()

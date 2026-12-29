@@ -35,7 +35,7 @@ def is_llama_server(cmdline: list[str]) -> bool:
     names = [os.path.basename(cmdline[0])]
     if names[0] in ("bash", "sh", "env") and len(cmdline) > 1:
         names.append(os.path.basename(cmdline[1]))
-    return "llama-server" in names
+    return "llama-server" in names and "--embedding" not in cmdline
 
 
 def _arg_value(cmdline: list[str], names: tuple[str, ...]) -> str | None:

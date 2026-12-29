@@ -275,7 +275,23 @@ data class Memory(
     val createdAt: String, val updatedAt: String,
 )
 
-data class MemoryPage(val items: List<Memory>, val total: Int)
+data class MemoryPage(val items: List<Memory>, val total: Int, val semantic: Boolean = false)
+
+data class SemanticMemory(
+    val state: String, val enabled: Boolean, val installed: Boolean, val model: String,
+    val sizeBytes: Long, val downloadedBytes: Long, val indexed: Int, val total: Int, val error: String?,
+) {
+    val busy: Boolean get() = state == "downloading" || state == "indexing"
+    val label: String get() = when {
+        state == "downloading" -> "Downloading embedding model · ${downloadedBytes * 100 / sizeBytes.coerceAtLeast(1)} %"
+        state == "indexing" -> "Indexing memories · $indexed of $total"
+        enabled && error != null -> "Keyword search only for now: $error"
+        enabled -> "On · multilingual search by meaning ($model)"
+        error != null -> error
+        installed -> "Off · $model is downloaded"
+        else -> "Off · downloads $model (${sizeBytes / 1_000_000} MB)"
+    }
+}
 
 internal fun taskPayload(prompt: String, title: String? = null, incognito: Boolean = false, botId: String? = null) =
     JSONObject().apply {
@@ -499,8 +515,14 @@ object AstraJsonParser {
 
     fun parseMemories(obj: JSONObject): MemoryPage {
         val items = obj.getJSONArray("items")
-        return MemoryPage(List(items.length()) { parseMemory(items.getJSONObject(it)) }, obj.getInt("total"))
+        return MemoryPage(List(items.length()) { parseMemory(items.getJSONObject(it)) }, obj.getInt("total"), obj.optBoolean("semantic", false))
     }
+
+    fun parseSemanticMemory(obj: JSONObject) = SemanticMemory(
+        obj.getString("state"), obj.getBoolean("enabled"), obj.getBoolean("installed"), obj.getString("model"),
+        obj.getLong("size_bytes"), obj.optLong("downloaded_bytes", 0L), obj.optInt("indexed", 0),
+        obj.optInt("total", 0), if (obj.isNull("error")) null else obj.optString("error").ifBlank { null },
+    )
 
     fun parseRemoteInfo(json: JSONObject): RemoteAccessInfo {
         fun urls(key: String): List<String> {
@@ -1393,6 +1415,17 @@ class AstraApi(private val prefs: AstraPreferences) {
         val request = baseRequest("/api/memory", mapOf("q" to query, "limit" to limit.toString()))
         return AstraJsonParser.parseMemories(executeJson(request.build()))
     }
+
+    fun semanticMemory(): SemanticMemory =
+        AstraJsonParser.parseSemanticMemory(executeJson(baseRequest("/api/semantic-memory").build()))
+
+    fun setSemanticMemory(enabled: Boolean): SemanticMemory {
+        val body = JSONObject().put("enabled", enabled).toString().toRequestBody(jsonType)
+        return AstraJsonParser.parseSemanticMemory(executeJson(baseRequest("/api/semantic-memory").post(body).build()))
+    }
+
+    fun removeSemanticMemory(): SemanticMemory =
+        AstraJsonParser.parseSemanticMemory(executeJson(baseRequest("/api/semantic-memory").delete().build()))
 
     fun saveMemory(content: String, category: String, tags: String): Memory {
         val body = JSONObject().put("content", content).put("category", category).put("tags", tags)

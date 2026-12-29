@@ -1,19 +1,58 @@
 """Local personal memories with an optional SQLite full-text index."""
 
+import hashlib
+import logging
 import re
 import sqlite3
+import threading
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+
+from .embeddings import dequantize, passage_text, query_text, similarity
+
+logger = logging.getLogger(__name__)
 
 CATEGORIES = ("preference", "fact", "project", "note")
 _MISSING = object()
 _FIELDS = "id, category, content, tags, created_at, updated_at"
 
 
+# E5 cosine scores sit in a narrow, high band, so candidates must be close to
+# the best hit as well as above an absolute floor.
+SEMANTIC_FLOOR = 0.78
+SEMANTIC_MARGIN = 0.05
+SEMANTIC_CANDIDATES = 20
+INDEX_BATCH = 32
+RRF_K = 60
+# Common words that make OR-style keyword matching noisy during fusion.
+STOPWORDS = frozenset("""
+a an and are as at be but by can could do does for from have how i in is it me my of on or
+our should so that the this to was we what when where which who why will with would you your
+about bitte das der den dem des die ein eine einen er es für ich im ist ja mein meine meinen
+mir mich mit nicht sie und was wann wie wir wo zu auf aus bei von
+""".split())
+
+
+def fuse(keyword: list[str], semantic: list[str]) -> list[str]:
+    """Reciprocal rank fusion of keyword and semantic rankings."""
+    scores: dict[str, float] = {}
+    for ranking in (keyword, semantic):
+        for rank, key in enumerate(ranking):
+            scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank + 1)
+    return sorted(scores, key=lambda key: -scores[key])
+
+
+def _fingerprint(model_id: str, text: str) -> str:
+    return hashlib.sha256(f"{model_id}\0{text}".encode()).hexdigest()[:32]
+
+
 class MemoryStore:
-    def __init__(self, path: Path, *, force_fallback=False):
+    def __init__(self, path: Path, *, force_fallback=False, embedder=None):
+        self.embedder = embedder
+        self._index_lock = threading.Lock()
+        self._generation = 0
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fts = False
@@ -24,6 +63,10 @@ class MemoryStore:
                 category TEXT NOT NULL CHECK(category IN ('preference','fact','project','note')),
                 content TEXT NOT NULL, tags TEXT NOT NULL,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS memory_embeddings (
+                id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, vector BLOB NOT NULL)""")
+            # Older daemons delete memories without removing their vectors.
+            db.execute("DELETE FROM memory_embeddings WHERE id NOT IN (SELECT id FROM memories)")
             if force_fallback:
                 return
             try:
@@ -89,9 +132,110 @@ class MemoryStore:
             row = db.execute("DELETE FROM memories WHERE id=? RETURNING rowid", (memory_id,)).fetchone()
             if row:
                 self._index(db, row[0])
+                db.execute("DELETE FROM memory_embeddings WHERE id=?", (memory_id,))
             return {"deleted": bool(row), "id": memory_id}
 
+    def clear_embeddings(self):
+        with self._index_lock, closing(self.connect()) as db, db:
+            self._generation += 1
+            db.execute("DELETE FROM memory_embeddings")
+
+    def embedding_counts(self):
+        with closing(self.connect()) as db:
+            total = db.execute("SELECT count(*) FROM memories").fetchone()[0]
+            if self.embedder is None or not self.embedder.enabled:
+                return 0, total
+            rows = db.execute("""SELECT content, tags, fingerprint FROM memories
+                                 JOIN memory_embeddings ON memory_embeddings.id=memories.id""").fetchall()
+        model_id = self.embedder.model_id
+        indexed = sum(1 for row in rows if row["fingerprint"] == _fingerprint(
+            model_id, passage_text(row["content"], row["tags"])))
+        return indexed, total
+
+    _VECTORS = """SELECT memories.id, content, tags, fingerprint, vector FROM memories
+                  LEFT JOIN memory_embeddings ON memory_embeddings.id=memories.id
+                  ORDER BY updated_at DESC"""
+
+    def _vectors(self, embedder, *, index_limit=INDEX_BATCH):
+        with closing(self.connect()) as db:
+            rows = db.execute(self._VECTORS).fetchall()
+        vectors, pending = {}, []
+        for row in rows:
+            text = passage_text(row["content"], row["tags"])
+            fingerprint = _fingerprint(embedder.model_id, text)
+            if row["fingerprint"] == fingerprint:
+                vectors[row["id"]] = dequantize(row["vector"])
+            elif len(pending) < index_limit:
+                pending.append((row["id"], fingerprint, text))
+        return vectors, pending
+
+    def _store_vectors(self, entries, generation):
+        with self._index_lock, closing(self.connect()) as db, db:
+            if generation != self._generation:
+                return False
+            for key, fingerprint, blob in entries:
+                db.execute("""INSERT OR REPLACE INTO memory_embeddings(id,fingerprint,vector)
+                              SELECT ?,?,? WHERE EXISTS (SELECT 1 FROM memories WHERE id=?)""",
+                           (key, fingerprint, blob, key))
+        return True
+
+    def index_all(self):
+        embedder = self.embedder
+        while embedder is not None and embedder.available:
+            generation = self._generation
+            _, pending = self._vectors(embedder)
+            if not pending:
+                return
+            blobs = embedder.embed([text for _, _, text in pending])
+            if not self._store_vectors(((k, fp, b) for (k, fp, _), b in zip(pending, blobs)), generation):
+                return
+
+    def _semantic(self, query):
+        embedder = self.embedder
+        if embedder is None or not embedder.available:
+            return None
+        try:
+            generation = self._generation
+            vectors, pending = self._vectors(embedder)
+            if not vectors and not pending:
+                return None
+            blobs = embedder.embed([query_text(query)] + [text for _, _, text in pending])
+            entries = [(key, fp, blob) for (key, fp, _), blob in zip(pending, blobs[1:])]
+            if entries:
+                if not self._store_vectors(entries, generation):
+                    return None
+                vectors.update((key, dequantize(blob)) for key, _, blob in entries)
+            target = dequantize(blobs[0])
+            scored = sorted(((similarity(target, vector), key) for key, vector in vectors.items()), reverse=True)
+        except Exception as exc:  # noqa: BLE001 - keyword search must keep working
+            logger.info("Semantic memory search skipped: %s", exc)
+            return None
+        cutoff = max(SEMANTIC_FLOOR, scored[0][0] - SEMANTIC_MARGIN)
+        return [key for score, key in scored[:SEMANTIC_CANDIDATES] if score >= cutoff]
+
     def search(self, query, limit=5):
+        page = self._keyword_search(query, limit)
+        if self.embedder is None or not self.embedder.available or not re.search(r"[^\W_]", query[:16000]):
+            return page
+        semantic = self._semantic(query)
+        if semantic is None:
+            return page
+        tokens = re.findall(r"[^\W_]+", query[:16000])
+        words = [w for w in tokens if len(tokens) == 1 or
+                 (w.casefold() not in STOPWORDS and (len(w) > 1 or w.isdigit() or not w.isascii()))]
+        keyword = self._keyword_search(" ".join(words), 500) if words else {"items": [], "total": 0}
+        rows = {item["id"]: item for item in keyword["items"]}
+        missing = [key for key in semantic if key not in rows]
+        if missing:
+            with closing(self.connect()) as db:
+                marks = ",".join("?" * len(missing))
+                for row in db.execute(f"SELECT {_FIELDS} FROM memories WHERE id IN ({marks})", missing):
+                    rows[row["id"]] = dict(row)
+        order = fuse([item["id"] for item in keyword["items"]], [key for key in semantic if key in rows])
+        total = keyword["total"] + sum(1 for key in missing if key in rows)
+        return {"items": [rows[key] for key in order[:limit]], "total": total, "semantic": True}
+
+    def _keyword_search(self, query, limit=5):
         if not isinstance(query, str) or type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("query must be text and limit an integer from 1 to 500")
         # Only quoted literal words reach MATCH. Bound expression complexity for long prompts.
