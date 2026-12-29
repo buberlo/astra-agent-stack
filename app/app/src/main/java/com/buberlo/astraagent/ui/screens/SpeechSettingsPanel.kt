@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AstraViewModel
+import com.buberlo.astraagent.voice.VoiceInputState
 import com.buberlo.astraagent.voice.KokoroSpeaker
 import com.buberlo.astraagent.voice.SpeechModel
 import com.buberlo.astraagent.voice.SpeechSettings
@@ -50,6 +51,8 @@ internal fun SpeechSettingsPanel(vm: AstraViewModel, settings: SpeechSettings) {
             }
         }
     }
+    HandsFreeSettings(vm)
+    VoiceModelCard(vm)
     SpeechModelCards(vm)
 }
 
@@ -90,6 +93,41 @@ internal fun SpeechModelCards(vm: AstraViewModel) {
                     },
                     dismissButton = { TextButton({ confirm = false }) { Text("Cancel") } },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HandsFreeSettings(vm: AstraViewModel) {
+    val enabled by vm.handsFree.collectAsState()
+    val voice by vm.voiceState.collectAsState()
+    val vad by vm.vadDownload.state.collectAsState()
+    val available = vad.installed && (voice == VoiceInputState.Idle || voice is VoiceInputState.HandsFree)
+    AstraCard {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth().toggleable(enabled, enabled = enabled || available, role = Role.Switch,
+                onValueChange = vm::setHandsFree), verticalAlignment = Alignment.CenterVertically) {
+                Text("Hands-free", Modifier.weight(1f))
+                Switch(enabled, onCheckedChange = null, enabled = enabled || available)
+            }
+            Text(if (available) "Listen in open chats and send speech automatically. Use headphones to avoid echo."
+                else "Install Parakeet and Silero VAD to use hands-free voice.",
+                style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
+            SectionTitle("Silero VAD · 644 KB")
+            vad.error?.let { Text(it, color = AstraPalette.Crimson) }
+            val progress = vad.progress
+            when {
+                vad.deleting -> Text("Removing…")
+                progress != null -> {
+                    LinearProgressIndicator({ progress.bytesDownloaded.toFloat() / progress.totalBytes }, Modifier.fillMaxWidth())
+                    TextButton(vm.vadDownload::cancel) { Text("Cancel") }
+                }
+                vad.installed -> {
+                    StatusPill("Installed", AstraPalette.Emerald)
+                    OutlinedButton(vm::removeVad) { Text("Remove Silero VAD") }
+                }
+                else -> Button(vm.vadDownload::download) { Text("Download Silero VAD") }
             }
         }
     }

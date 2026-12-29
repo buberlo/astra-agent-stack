@@ -6,6 +6,7 @@ sealed interface VoiceInputState {
         val progress get() = (bytesDownloaded.toFloat() / totalBytes.coerceAtLeast(1)).coerceIn(0f, 1f)
     }
     data object Idle : VoiceInputState
+    data class HandsFree(val stage: HandsFreeLoop.Stage) : VoiceInputState
     data class Recording(val level: Float, val durationMs: Long) : VoiceInputState
     data object Transcribing : VoiceInputState
     data class Error(

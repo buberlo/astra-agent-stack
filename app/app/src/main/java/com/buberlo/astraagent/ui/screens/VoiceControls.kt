@@ -31,9 +31,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.currentStateAsState
 import com.buberlo.astraagent.ui.theme.AstraPalette
 import com.buberlo.astraagent.viewmodel.AgentUiState
 import com.buberlo.astraagent.viewmodel.AstraViewModel
+import com.buberlo.astraagent.voice.HandsFreeLoop
 import com.buberlo.astraagent.voice.VoiceInputState
 import kotlin.math.roundToInt
 
@@ -43,6 +45,13 @@ private enum class ComposerMode { Draft, Recording, Transcribing }
 internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: String, onAttach: () -> Unit) {
     val voice by vm.voiceState.collectAsState()
     val speech by vm.speechState.collectAsState()
+    val handsFree by vm.handsFree.collectAsState()
+    val vad by vm.vadDownload.state.collectAsState()
+    val automatic = handsFree && vad.installed && voice !is VoiceInputState.ModelMissing
+    val voiceTurnInProgress = when ((voice as? VoiceInputState.HandsFree)?.stage) {
+        HandsFreeLoop.Stage.Capturing, HandsFreeLoop.Stage.Transcribing, HandsFreeLoop.Stage.Sending -> true
+        else -> false
+    }
     val draft = vm.getDraft()
     val mode = when (voice) {
         is VoiceInputState.Recording -> ComposerMode.Recording
@@ -52,18 +61,37 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, vm) {
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) vm.stopHandsFree()
             if (event == Lifecycle.Event.ON_STOP) vm.cancelVoiceRecording()
         }
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
+            vm.stopHandsFree()
             vm.cancelVoiceRecording()
         }
     }
     var showDialog by rememberSaveable { mutableStateOf(false) }
     val context = LocalContext.current
+    val lifecycleState by lifecycle.currentStateAsState()
+    var requestingHandsFree by rememberSaveable { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) vm.startVoiceRecording() else vm.voicePermissionDenied()
+        val auto = requestingHandsFree
+        requestingHandsFree = false
+        if (!granted) {
+            if (auto) vm.setHandsFree(false)
+            vm.voicePermissionDenied()
+        } else if (!auto) vm.startVoiceRecording()
+    }
+    LaunchedEffect(automatic, lifecycleState, voice == VoiceInputState.Idle, requestingHandsFree, state.activeTaskId) {
+        if (automatic && lifecycle.currentState == Lifecycle.State.RESUMED && voice == VoiceInputState.Idle && !requestingHandsFree) {
+            if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                vm.startHandsFree()
+            } else {
+                requestingHandsFree = true
+                permission.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
     }
     fun activateMic() {
         vm.dismissVoiceError()
@@ -76,12 +104,20 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
     }
     LaunchedEffect(voice is VoiceInputState.Error, voice == VoiceInputState.Idle) {
         if (voice is VoiceInputState.Error || voice == VoiceInputState.Idle) showDialog = false
+        if (automatic && voice is VoiceInputState.Error) vm.setHandsFree(false)
     }
     Column(Modifier.fillMaxWidth().padding(10.dp)) {
         if (state.isStreaming) {
             LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 24.dp).height(2.dp),
                 color = AstraPalette.Accent, trackColor = AstraPalette.Hairline)
             Spacer(Modifier.height(6.dp))
+        }
+        (voice as? VoiceInputState.HandsFree)?.let { active ->
+            AssistChip(
+                onClick = { vm.setHandsFree(false) },
+                label = { Text("Hands-free · ${active.stage.name} · Stop") },
+                leadingIcon = { Icon(Icons.Default.StopCircle, contentDescription = null) },
+            )
         }
         if (speech.speaking) {
             OutlinedButton({ vm.stopSpeaking(mute = true) }, Modifier.align(Alignment.End).heightIn(min = 48.dp)) {
@@ -96,7 +132,7 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
                 TextButton({ vm.stopSpeaking() }) { Text("Dismiss") }
             }
         }
-        (voice as? VoiceInputState.Error)?.let { VoiceError(it, vm, if (state.isStreaming) null else ::activateMic) }
+        (voice as? VoiceInputState.Error)?.let { VoiceError(it, vm, if (automatic || state.isStreaming) null else ::activateMic) }
         Surface(color = AstraPalette.SurfaceElevated, shape = RoundedCornerShape(32.dp), modifier = Modifier.fillMaxWidth()) {
             Crossfade(mode, label = "Voice input") { stage ->
                 Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 6.dp),
@@ -117,7 +153,7 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
                                     focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
                                 ),
                             )
-                            IconButton(onClick = ::activateMic, enabled = !state.isStreaming && voice !is VoiceInputState.Error) {
+                            IconButton(onClick = ::activateMic, enabled = !automatic && !state.isStreaming && voice !is VoiceInputState.Error) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(Icons.Rounded.Mic, "Voice input")
                                     (voice as? VoiceInputState.Downloading)?.let {
@@ -128,7 +164,7 @@ internal fun ChatComposer(vm: AstraViewModel, state: AgentUiState, botName: Stri
                             FilledIconButton(
                                 modifier = Modifier.size(48.dp),
                                 enabled = if (state.isStreaming) state.activity?.stopping == false
-                                    else draft.isNotBlank() && state.activeTaskStatus != "loading",
+                                    else draft.isNotBlank() && state.activeTaskStatus != "loading" && !voiceTurnInProgress,
                                 onClick = { if (state.isStreaming) vm.cancelActiveTask() else vm.sendAgentPrompt(draft) },
                             ) {
                                 if (state.isStreaming) Icon(Icons.Default.StopCircle, "Stop")
@@ -256,6 +292,7 @@ internal fun VoiceModelCard(vm: AstraViewModel) {
                             confirmButton = {
                                 TextButton(enabled = enabled, onClick = {
                                     pending = null
+                                    vm.setHandsFree(false)
                                     when (action) {
                                         ModelAction.Remove -> vm.deleteVoiceModel()
                                         ModelAction.Reinstall -> vm.downloadVoiceModel()

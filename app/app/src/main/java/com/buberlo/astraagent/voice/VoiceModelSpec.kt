@@ -18,3 +18,17 @@ object ParakeetV3ModelSpec {
     )
     val totalBytes = files.sumOf { it.size }
 }
+
+object SileroVadModelSpec : DownloadableModel {
+    const val directoryName = "silero-vad"
+    const val fileName = "silero_vad.onnx"
+    val files = listOf(VoiceModelFile(
+        fileName, 643_854L, "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/$fileName",
+    ))
+    override val totalBytes = files.single().size
+}
+
+interface DownloadableModel {
+    val totalBytes: Long
+}

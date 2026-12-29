@@ -8,7 +8,7 @@ private fun modelFiles(directory: String, commit: String, vararg files: Triple<S
         VoiceModelFile(name, bytes, hash, "https://huggingface.co/csukuangfj/$directory/resolve/$commit/$name")
     }
 
-enum class SpeechModel(val id: String, val label: String, val directoryName: String, val files: List<VoiceModelFile>) {
+enum class SpeechModel(val id: String, val label: String, val directoryName: String, val files: List<VoiceModelFile>) : DownloadableModel {
     THORSTEN("de", "Piper Thorsten (German)", PIPER,
         modelFiles(PIPER, "da8bed7888b27d17e1aa8fbd53e6703ab939583a",
             Triple("de_DE-thorsten-medium.onnx", 63_201_421L, "1c305abe13dda2f50a9783da3e7645396833cdf2d09f24fa9a823c91293d65a6"),
@@ -25,7 +25,7 @@ enum class SpeechModel(val id: String, val label: String, val directoryName: Str
         ),
     );
 
-    val totalBytes = files.sumOf { it.size }
+    override val totalBytes = files.sumOf { it.size }
 }
 
 enum class KokoroSpeaker(val sid: Int, val label: String) {

@@ -19,7 +19,7 @@ internal data class SpeechModelState(
 
 internal class SpeechModelDownload(
     private val scope: CoroutineScope,
-    private val model: SpeechModel,
+    private val model: DownloadableModel,
     private val store: VoiceModelStore,
 ) {
     private val current = MutableStateFlow(SpeechModelState(installed = store.isInstalled()))
@@ -30,11 +30,16 @@ internal class SpeechModelDownload(
         store.downloadModel { current.value = SpeechModelState(progress = it) }
     }
 
+    fun refresh() {
+        if (operation?.isCompleted == false) return
+        current.value = current.value.copy(installed = store.isInstalled())
+    }
+
     fun cancel() {
         if (current.value.progress != null) operation?.cancel()
     }
 
-    fun remove(beforeDelete: () -> Unit) = runOperation(deleting = true) {
+    fun remove(beforeDelete: suspend () -> Unit) = runOperation(deleting = true) {
         withContext(Dispatchers.IO) {
             beforeDelete()
             store.deleteModel()
