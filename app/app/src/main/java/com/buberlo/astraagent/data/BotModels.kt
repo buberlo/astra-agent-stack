@@ -78,7 +78,7 @@ fun defaultBotAstra() = Bot(
 
 internal fun defaultToolProfiles(): List<ToolProfileInfo> {
     val coding = listOf(
-        "read_file", "write_file", "edit_file", "list_dir", "search_files",
+        "read_file", "write_file", "edit_file", "list_dir", "search_files", "workspace_search",
         "shell_exec", "command", "build_android_apk", "device_status", "http_get",
     )
     val memory = listOf("memory_save", "memory_search", "memory_forget")

@@ -34,6 +34,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.runtime.rememberCoroutineScope
 import com.buberlo.astraagent.data.MemoryPage
+import com.buberlo.astraagent.data.HttpError
+import com.buberlo.astraagent.data.WorkspaceIndexStatus
 import com.buberlo.astraagent.data.SemanticMemory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -633,6 +635,73 @@ private fun SettingsContent(vm: AstraViewModel, checklist: BackgroundSurvivalChe
 }
 
 @Composable
+private fun WorkspaceIndexRow(vm: AstraViewModel) {
+    var status by remember { mutableStateOf<WorkspaceIndexStatus?>(null) }
+    var pending by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+
+    fun change(enabled: Boolean? = null) {
+        pending = true
+        scope.launch {
+            try {
+                status = vm.workspaceIndex(enabled, reindex = enabled == null)
+                failure = null
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                failure = e.message ?: "Could not update workspace index"
+            } finally {
+                pending = false
+            }
+        }
+    }
+
+    LaunchedEffect(pending) {
+        if (pending) return@LaunchedEffect
+        if (failure != null) delay(3_000L)
+        while (true) {
+            try {
+                status = vm.workspaceIndex()
+                failure = null
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (e is HttpError && e.code == 404) {
+                    status = null
+                    return@LaunchedEffect
+                }
+                delay(5_000L)
+                continue
+            }
+            delay(if (status?.state == "indexing") 1_000L else 15_000L)
+        }
+    }
+
+    val current = status ?: return
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Workspace index")
+            val last = current.lastIndexed?.let {
+                java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it * 1000L))
+            } ?: "Never"
+            val details = if (current.enabled) {
+                "${current.files} files · ${current.chunks} chunks · ${current.embedded} embedded\n" +
+                    "Last indexed: $last"
+            } else "Index workspace text for agent search"
+            Text(details, color = AstraPalette.Secondary, style = MaterialTheme.typography.bodySmall)
+            (failure ?: current.error)?.let {
+                Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Switch(checked = current.enabled, enabled = !pending, onCheckedChange = { change(it) })
+    }
+    if (current.enabled) {
+        TextButton(enabled = !pending && current.state != "indexing", onClick = { change() }) {
+            Text(if (current.state == "indexing") "Indexing…" else "Reindex")
+        }
+    }
+}
+
+@Composable
 private fun SemanticMemoryRow(vm: AstraViewModel, onChange: () -> Unit) {
     var status by remember { mutableStateOf<SemanticMemory?>(null) }
     var pending by remember { mutableStateOf(false) }
@@ -738,6 +807,7 @@ private fun MemoryManager(vm: AstraViewModel, modifier: Modifier) {
                 Text("Default to Incognito", Modifier.weight(1f))
                 Switch(checked = defaultIncognito, onCheckedChange = vm::setDefaultIncognito)
             }
+            WorkspaceIndexRow(vm)
             SemanticMemoryRow(vm) { refresh++ }
             if (expanded) {
                 LaunchedEffect(query, refresh, limit) {

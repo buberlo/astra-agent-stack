@@ -132,6 +132,7 @@ class Conversation(list):
 class AgentWorker:
     def __init__(self, cfg, store, llama):
         self.cfg, self.store, self.llama = cfg, store, llama
+        self.workspace_index = None
         self.memory = MemoryStore(cfg.memory_db_path)
         self.broker = Broker()
         self.active = {}
@@ -183,6 +184,8 @@ class AgentWorker:
         bot = bot or self.store.bots.get(task["bot_id"], for_turn=True)
         memory_enabled = self.memory is not None and not task["incognito"] and bot["memory_mode"] != "off"
         allowed = resolve_tools(bot["tool_profile"], bot["allowed_tools"], memory_enabled)
+        if not self.workspace_index or not self.workspace_index.enabled:
+            allowed = allowed - {"workspace_search"}
         system = bot["system_prompt"] or "You are Astra, an on-device assistant. Use tools when needed. Be concise."
         if task["system_prompt"]:
             system += "\n" + task["system_prompt"]
@@ -254,7 +257,8 @@ class AgentWorker:
                         result = {"error": reason}
                     else:
                         result = await run_tool(
-                            name, args, self.cfg, self.llama, memory=self.memory, incognito=incognito, emit=emit
+                            name, args, self.cfg, self.llama, memory=self.memory,
+                            workspace_index=self.workspace_index, incognito=incognito, emit=emit
                         )
                     emit(
                         "tool_result",

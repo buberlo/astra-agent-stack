@@ -277,6 +277,11 @@ data class Memory(
 
 data class MemoryPage(val items: List<Memory>, val total: Int, val semantic: Boolean = false)
 
+data class WorkspaceIndexStatus(
+    val enabled: Boolean, val state: String, val files: Int, val chunks: Int,
+    val embedded: Int, val lastIndexed: Long?, val error: String?,
+)
+
 data class SemanticMemory(
     val state: String, val enabled: Boolean, val installed: Boolean, val model: String,
     val sizeBytes: Long, val downloadedBytes: Long, val indexed: Int, val total: Int, val error: String?,
@@ -517,6 +522,12 @@ object AstraJsonParser {
         val items = obj.getJSONArray("items")
         return MemoryPage(List(items.length()) { parseMemory(items.getJSONObject(it)) }, obj.getInt("total"), obj.optBoolean("semantic", false))
     }
+
+    fun parseWorkspaceIndex(obj: JSONObject) = WorkspaceIndexStatus(
+        obj.getBoolean("enabled"), obj.getString("state"), obj.getInt("files"), obj.getInt("chunks"),
+        obj.getInt("embedded_chunks"), if (obj.isNull("last_indexed")) null else obj.getLong("last_indexed"),
+        if (obj.isNull("error")) null else obj.getString("error"),
+    )
 
     fun parseSemanticMemory(obj: JSONObject) = SemanticMemory(
         obj.getString("state"), obj.getBoolean("enabled"), obj.getBoolean("installed"), obj.getString("model"),
@@ -1414,6 +1425,16 @@ class AstraApi(private val prefs: AstraPreferences) {
     fun listMemories(query: String = "", limit: Int = 50): MemoryPage {
         val request = baseRequest("/api/memory", mapOf("q" to query, "limit" to limit.toString()))
         return AstraJsonParser.parseMemories(executeJson(request.build()))
+    }
+
+    fun workspaceIndex(enabled: Boolean? = null, reindex: Boolean = false): WorkspaceIndexStatus {
+        val path = "/api/workspace/index" + if (reindex) "/reindex" else ""
+        val request = baseRequest(path)
+        if (enabled != null || reindex) {
+            val body = JSONObject().apply { if (enabled != null) put("enabled", enabled) }
+            request.post(body.toString().toRequestBody(jsonType))
+        }
+        return AstraJsonParser.parseWorkspaceIndex(executeJson(request.build()))
     }
 
     fun semanticMemory(): SemanticMemory =

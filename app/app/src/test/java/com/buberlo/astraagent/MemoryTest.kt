@@ -24,6 +24,19 @@ class MemoryTest {
         assertTrue(AstraJsonParser.parseMemories(JSONObject("""{"items":[],"total":0}""")).items.isEmpty())
     }
 
+    @Test fun workspaceIndexStatus() {
+        val json = JSONObject("""{"enabled":true,"state":"indexing","files":2,"chunks":7,
+            "embedded_chunks":3,"last_indexed":null,"error":null}""")
+        val busy = AstraJsonParser.parseWorkspaceIndex(json)
+        assertTrue(busy.enabled)
+        assertEquals(3, busy.embedded)
+        assertNull(busy.lastIndexed)
+        assertNull(busy.error)
+        val ready = AstraJsonParser.parseWorkspaceIndex(json.put("state", "idle").put("last_indexed", 1800000000L))
+        assertEquals(1800000000L, ready.lastIndexed)
+        assertEquals("idle", ready.state)
+    }
+
     @Test fun semanticMemoryStatus() {
         assertFalse(AstraJsonParser.parseMemories(JSONObject("""{"items":[],"total":0}""")).semantic)
         assertTrue(AstraJsonParser.parseMemories(JSONObject("""{"items":[],"total":0,"semantic":true}""")).semantic)

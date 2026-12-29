@@ -210,7 +210,7 @@ async def test_live_turn_policy(astra_client, payloads, cfg):
     client = astra_client
     await request(client, "POST", "/api/memory", {"content": "Coffee preference"}, 201)
     bot = await create(client, "Tutor", system_prompt="Teach", tool_profile="custom",
-                       allowed_tools=["memory_search", "list_dir"], temperature=.8, max_tokens=512)
+                       allowed_tools=["memory_search", "list_dir", "workspace_search"], temperature=.8, max_tokens=512)
     body = {"prompt": "coffee", "system_prompt": "Be brief", "bot_id": bot["id"]}
     task = await request(client, "POST", TASKS, body, 201)
     key = task["task_id"]
@@ -220,6 +220,7 @@ async def test_live_turn_policy(astra_client, payloads, cfg):
     assert "Coffee preference" in first["messages"][0]["content"]
     assert names(first) == {"memory_search", "list_dir"}
     assert first["temperature"] == .8 and first["max_tokens"] == 512
+    await request(client, "POST", "/api/workspace/index", {"enabled": True})
     path = BOTS + "/" + bot["id"]
     await request(client, "PATCH", path, {"system_prompt": "New", "temperature": 0, "max_tokens": 256,
                                           "memory_mode": "off"})
@@ -240,6 +241,7 @@ async def test_live_turn_policy(astra_client, payloads, cfg):
     private = await request(client, "POST", TASKS, dict(body, incognito=True), 201)
     await finish(client, private["task_id"])
     assert "Coffee preference" not in payloads[-1]["messages"][0]["content"]
+    assert "workspace_search" not in names(payloads[-1])
     assert not any(n.startswith("memory_") for n in names(payloads[-1]))
     default = await request(client, "POST", TASKS, {"prompt": "Hi"}, 201)
     await finish(client, default["task_id"])
