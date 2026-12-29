@@ -38,6 +38,9 @@ import com.buberlo.astraagent.data.JobSummary
 import com.buberlo.astraagent.data.LlamaServerStatus
 import com.buberlo.astraagent.data.RemoteAccessInfo
 import com.buberlo.astraagent.data.ModelInfo
+import com.buberlo.astraagent.data.LlamaCapabilities
+import com.buberlo.astraagent.data.InferenceOffloadSettings
+import com.buberlo.astraagent.data.matchesQwen4Offload
 import com.buberlo.astraagent.data.SystemStatus
 import com.buberlo.astraagent.data.TaskDetail
 import com.buberlo.astraagent.data.TaskMetrics
@@ -215,11 +218,63 @@ data class FallbackBanner(
     val reason: String,
 )
 
+internal const val QWEN_REQUIREMENT = "Requires llama.cpp b13758+ for Qwen4 SSD/MoE offload"
+
+internal fun LlamaCapabilities.blocksOffload(mode: String, autoOffload: Boolean): Boolean =
+    probed && !supportsQwen4 && (mode == "on" || (mode == "auto" && autoOffload))
+
+internal fun ModelInfo.loadError(capabilities: LlamaCapabilities, mode: String = "auto"): String? = when {
+    isIncompleteDownload -> "Incomplete model. Resume the download in GGUF Models."
+    installed && (!complete || shardsPresent < shardCount) -> "Model files are missing. Check GGUF Models."
+    capabilities.blocksOffload(mode, isQwen4Offload) -> QWEN_REQUIREMENT
+    else -> null
+}
+
+internal fun mergeStatusModels(previous: List<ModelInfo>, status: List<ModelInfo>): List<ModelInfo> {
+    val catalog = previous.associateBy { it.id }
+    val ids = status.mapTo(mutableSetOf()) { it.id }
+    return status.map { model ->
+        val entry = catalog[model.id]
+        if (entry == null || (model.url != null && entry.url != model.url)) return@map model
+        val fields = model.reportedShardFields
+        val count = if ("shard_count" in fields) model.shardCount else entry.shardCount
+        val present = when {
+            "shards_present" in fields -> model.shardsPresent
+            "complete" in fields && model.complete && model.installed -> count
+            entry.installed && !model.installed -> 0
+            else -> entry.shardsPresent
+        }
+        model.copy(
+            url = model.url ?: entry.url,
+            displayName = entry.displayName,
+            checksumPinned = entry.checksumPinned && (entry.files.isNotEmpty() || model.files.isEmpty()),
+            sizeBytes = if (model.installed && model.sizeBytes > 0) model.sizeBytes else entry.sizeBytes,
+            quant = if (model.quant == "Unknown") entry.quant else model.quant,
+            tags = model.tags.ifEmpty { entry.tags },
+            offloadProfile = model.offloadProfile ?: entry.offloadProfile,
+            ramHint = entry.ramHint,
+            // Keep the file list paired with the catalog's checksum decision.
+            files = entry.files.ifEmpty { model.files },
+            shardCount = count,
+            shardsPresent = present,
+            partial = if ("partial" in fields || entry.installed != model.installed) model.partial else entry.partial,
+            partialBytes = if ("partial_bytes" in fields || entry.installed != model.installed) model.partialBytes else entry.partialBytes,
+            complete = when {
+                "shards_present" in fields && present < count -> false
+                "complete" in fields -> model.complete
+                else -> entry.complete
+            },
+        )
+    } + previous.filter { it.id !in ids && !it.installed && it.url != null }
+}
+
 data class SetupUiState(
     val termuxStatus: TermuxPackageStatus = TermuxPackageStatus(),
     val apkDownload: ApkDownloadUiState? = null,
     val pendingApkFile: File? = null,
     val models: List<ModelInfo> = emptyList(),
+    val llamaCapabilities: LlamaCapabilities = LlamaCapabilities(),
+    val modelsDirFreeBytes: Long? = null,
     val modelsLoading: Boolean = false,
     val deletingModelId: String? = null,
     val activeJobs: Map<String, JobUiState> = emptyMap(),
@@ -345,6 +400,39 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     val termuxBridge = TermuxBridge(app)
     private val api = AstraApi(prefs)
+    private val _offloadSettings = MutableStateFlow(prefs.offloadSettings)
+    val offloadSettings = _offloadSettings.asStateFlow()
+    private val _offloadNotice = MutableStateFlow<String?>(null)
+    val offloadNotice = _offloadNotice.asStateFlow()
+    private var settingsJob: Job? = null
+
+    fun refreshOffloadSettings() {
+        if (settingsJob?.isActive == true) return
+        settingsJob = viewModelScope.launch { syncOffloadSettings() }
+    }
+
+    private suspend fun syncOffloadSettings() {
+        try {
+            // Read first so an offline edit preserves the daemon's PLE path.
+            val remote = withContext(Dispatchers.IO) { api.getSettings() }
+            val settings = if (prefs.offloadSyncPending) {
+                val local = _offloadSettings.value.copy(plePath = remote.plePath)
+                require(local.hostCacheValid) { "Host Expert Cache requires MoE Cache Fit." }
+                withContext(Dispatchers.IO) { api.updateSettings(local) }
+                prefs.offloadSyncPending = false
+                local
+            } else remote
+            prefs.offloadSettings = settings
+            _offloadSettings.value = settings
+            _offloadNotice.value = null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val unsupported = e is HttpError && e.code in listOf(404, 405, 501)
+            _offloadNotice.value = if (unsupported) "Update the daemon to apply SSD / MoE settings."
+                else "Could not sync offload settings: ${e.message}"
+        }
+    }
 
     private val _dashboard = MutableStateFlow(
         DashboardUiState(
@@ -534,6 +622,9 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             runCatching {
                 withContext(Dispatchers.IO) { api.status() }
             }.onSuccess { status ->
+                if (!_dashboard.value.daemonReachable) refreshOffloadSettings()
+                val capabilities = status.llamaServer.capabilities.takeUnless { it == LlamaCapabilities() }
+                    ?: _setup.value.llamaCapabilities
                 if (!_dashboard.value.daemonReachable || status.runningTasks != _dashboard.value.runningTasks) {
                     refreshBots()
                     if (historyJob?.isActive != true) refreshTasks()
@@ -543,10 +634,10 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         statusChecked = true,
                         runningTasks = status.runningTasks,
                         noModelInstalled = !status.llamaServer.healthy && status.models.isNotEmpty() &&
-                            status.models.none { it.installed },
+                            status.models.none { it.installed && it.complete },
                         daemonReachable = true,
                         daemonVersion = status.daemonVersion,
-                        llama = status.llamaServer,
+                        llama = status.llamaServer.copy(capabilities = capabilities),
                         androidSdkInstalled = status.androidSdk.installed,
                         system = status.system,
                         benchmarkRunning = benchmarkJob?.isActive == true || status.benchmarkRunning,
@@ -558,22 +649,16 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 updateRemote(false) { api.getRemoteInfo() }
                 refreshWorkspaceApks()
                 reattachRunningJobs()
-                if (status.models.isNotEmpty()) {
-                    // Status omits catalog metadata. Preserve it only for matching downloads.
-                    _setup.update { setup ->
-                        val catalog = setup.models.associateBy { it.id }
-                        setup.copy(models = status.models.map { model ->
-                            val entry = catalog[model.id]
-                            if (entry == null || model.url == null || entry.url != model.url) model
-                            else model.copy(displayName = entry.displayName, checksumPinned = entry.checksumPinned,
-                                sizeBytes = if (model.installed) model.sizeBytes else entry.sizeBytes)
-                        })
-                    }
-                    if (prefs.defaultModelPath.isBlank()) {
-                        status.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path?.let {
-                            prefs.defaultModelPath = it
-                        }
-                    }
+                _setup.update { setup ->
+                    setup.copy(
+                        llamaCapabilities = capabilities,
+                        models = if (status.models.isEmpty()) setup.models else mergeStatusModels(setup.models, status.models),
+                    )
+                }
+                if (prefs.defaultModelPath.isBlank()) {
+                    _setup.value.models.firstOrNull {
+                        it.installed && !it.path.isNullOrBlank() && it.loadError(capabilities, _offloadSettings.value.ssdOffloadMode) == null
+                    }?.path?.let { prefs.defaultModelPath = it }
                 }
             }.onFailure { err ->
                 _dashboard.update {
@@ -621,23 +706,44 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         updateRemote(true) { info.copy(token = api.rotateRemoteToken()) }
     }
 
-    fun startServer() =
-        serverAction {
-            val targetModel =
-                prefs.defaultModelPath.ifBlank {
-                    _setup.value.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path.orEmpty()
-                }
-            if (targetModel.isBlank()) {
-                error("No installed GGUF model selected. Download or pick a model in Setup first.")
-            }
-            prefs.defaultModelPath = targetModel
-            api.startServer(
-                modelPath = targetModel,
-                backend = prefs.defaultBackend,
-                ctxSize = prefs.ctxSize,
-                kvCache = prefs.kvCache,
-            )
+    fun startServer() = launchServer(restart = false)
+
+    fun restartServer() = launchServer(restart = true)
+
+    private fun launchServer(restart: Boolean) = serverAction {
+        val setup = _setup.value
+        // The web UI may have changed the mode since the last settings refresh.
+        val settings = try {
+            api.getSettings()
+        } catch (e: HttpError) {
+            if (e.code !in listOf(404, 405, 501)) throw e
+            // Older daemons have no offload settings endpoint.
+            InferenceOffloadSettings(ssdOffloadMode = "off")
         }
+        require(settings.hostCacheValid) { "Host Expert Cache requires MoE Cache Fit." }
+        val mode = settings.ssdOffloadMode
+        val available = setup.models.filter { it.installed && !it.path.isNullOrBlank() }
+        val target = prefs.defaultModelPath.ifBlank {
+            if (restart) _dashboard.value.llama.model.orEmpty() else ""
+        }.ifBlank {
+            available.firstOrNull { it.loadError(setup.llamaCapabilities, mode) == null }?.path.orEmpty()
+        }
+        val model = setup.models.find { it.path == target || it.id == target }
+        val reason = when {
+            target.isBlank() -> available.firstNotNullOfOrNull { it.loadError(setup.llamaCapabilities, mode) }
+                ?: "No installed GGUF model selected. Download or pick a model in Setup first."
+            model != null -> model.loadError(setup.llamaCapabilities, mode)
+            setup.llamaCapabilities.blocksOffload(mode, matchesQwen4Offload(target)) -> QWEN_REQUIREMENT
+            else -> null
+        }
+        if (reason != null) {
+            _setup.update { it.copy(error = reason) }
+            error(reason)
+        }
+        prefs.defaultModelPath = target
+        // The daemon owns persisted settings, including changes made through the web UI.
+        if (restart) api.restartServer(modelPath = target) else api.startServer(modelPath = target)
+    }
 
     fun stopAll() = serverAction {
         try {
@@ -651,26 +757,6 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stopServer() = serverAction { api.stopServer() }
 
-    fun restartServer() =
-        serverAction {
-            val targetModel =
-                prefs.defaultModelPath.ifBlank {
-                    _dashboard.value.llama.model.orEmpty()
-                }.ifBlank {
-                    _setup.value.models.firstOrNull { it.installed && !it.path.isNullOrBlank() }?.path.orEmpty()
-                }
-            if (targetModel.isBlank()) {
-                error("No model selected to restart.")
-            }
-            prefs.defaultModelPath = targetModel
-            api.restartServer(
-                modelPath = targetModel,
-                backend = prefs.defaultBackend,
-                ctxSize = prefs.ctxSize,
-                kvCache = prefs.kvCache,
-            )
-        }
-
     private fun serverAction(block: () -> Unit) {
         viewModelScope.launch {
             _dashboard.update { it.copy(busy = true, error = null) }
@@ -678,7 +764,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure { err ->
                     _dashboard.update { it.copy(error = err.message ?: "Server action failed") }
                 }
-            refreshStatus()
+                .onSuccess { refreshStatus() }
             _dashboard.update { it.copy(busy = false) }
         }
     }
@@ -1403,15 +1489,25 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         _setup.update { it.copy(fallbackBanner = null) }
     }
 
+    fun rebuildLlamaServer() {
+        triggerStackAction(TermuxAction.BUILD_LLAMA)
+    }
+
     fun refreshModels(useAfterDownload: String? = null) {
+        refreshOffloadSettings()
         viewModelScope.launch {
             _setup.update { it.copy(modelsLoading = true, error = null) }
-            runCatching { withContext(Dispatchers.IO) { api.listModels() } }
-                .onSuccess { list ->
-                    _setup.update { it.copy(models = list, modelsLoading = false) }
+            runCatching { withContext(Dispatchers.IO) { api.modelsResponse() } }
+                .onSuccess { response ->
+                    val list = response.models
+                    _setup.update { it.copy(models = list, modelsLoading = false,
+                        llamaCapabilities = response.llamaCapabilities ?: it.llamaCapabilities,
+                        modelsDirFreeBytes = response.modelsDirFreeBytes ?: it.modelsDirFreeBytes) }
                     if (useAfterDownload != null) {
                         val installed = list.find { it.id == useAfterDownload && it.installed && !it.path.isNullOrBlank() }
-                        if (installed != null && !engineWorking()) loadModel(installed)
+                        val reason = list.find { it.id == useAfterDownload }?.loadError(_setup.value.llamaCapabilities, _offloadSettings.value.ssdOffloadMode)
+                        if (reason != null) _setup.update { it.copy(error = reason) }
+                        else if (installed != null && !engineWorking()) loadModel(installed)
                         else _setup.update { it.copy(statusMessage = "Select Use in GGUF Models when the engine is idle.") }
                     }
                 }.onFailure { err ->
@@ -1434,7 +1530,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
             modelId = model.id,
             useAfterDownload = useAfterDownload,
         ) {
-            api.startModelDownload(model.id, model.url)
+            api.startModelDownload(model.id, model.url.takeIf { model.files.isEmpty() })
         }
     }
 
@@ -1466,6 +1562,10 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadModel(model: ModelInfo) {
+        model.loadError(_setup.value.llamaCapabilities, _offloadSettings.value.ssdOffloadMode)?.let { reason ->
+            _setup.update { it.copy(error = reason) }
+            return
+        }
         val path = model.path ?: return
         prefs.defaultModelPath = path
         _setup.update { it.copy(statusMessage = "Starting llama-server with ${model.displayName}…") }
@@ -1623,6 +1723,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
                         val completed = _setup.value.activeJobs[jobId]?.status == "completed"
                         refreshModels(modelId.takeIf { completed && useAfterDownload })
                     }
+                    if (_setup.value.activeJobs[jobId]?.kind == "install-llama") refreshModels()
                     refreshStatus()
                     jobStreamJobs.remove(jobId)
                 }
@@ -1870,7 +1971,13 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         kvCache: String,
         preset: InferencePreset,
         restart: Boolean,
+        offload: InferenceOffloadSettings = _offloadSettings.value,
     ) {
+        if (!offload.hostCacheValid) {
+            _offloadNotice.value = "Host Expert Cache requires MoE Cache Fit."
+            return
+        }
+        val endpointChanged = baseUrl != prefs.baseUrl || bearerToken != prefs.bearerToken
         prefs.baseUrl = baseUrl
         prefs.bearerToken = bearerToken
         prefs.defaultBackend = backend
@@ -1878,10 +1985,19 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         prefs.ctxSize = ctxSize
         prefs.kvCache = kvCache
         prefs.inferencePreset = preset.id
-        if (restart) {
-            restartServer()
-        } else {
-            refreshStatus()
+        settingsJob?.cancel()
+        if (endpointChanged) {
+            prefs.offloadSyncPending = false
+            _setup.update { it.copy(models = emptyList(), modelsDirFreeBytes = null, llamaCapabilities = LlamaCapabilities()) }
+        }
+        if (offload != _offloadSettings.value) {
+            prefs.offloadSettings = offload
+            prefs.offloadSyncPending = true
+            _offloadSettings.value = offload
+        }
+        settingsJob = viewModelScope.launch {
+            if (dashboard.value.daemonReachable || endpointChanged) syncOffloadSettings()
+            if (restart && !prefs.offloadSyncPending) restartServer() else refreshStatus()
         }
     }
 

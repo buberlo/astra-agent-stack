@@ -31,6 +31,7 @@
     <button data-tab="chat" class="active">Chat</button>
     <button data-tab="status">Status</button>
     <button data-tab="workspace">Workspace &amp; Models</button>
+    <button data-tab="settings">Settings</button>
     <button data-tab="logs">Logs</button>
   </nav>
   <div class="row"><small id="connection">Connecting…</small><button hidden id="logout">Sign Out</button></div>
@@ -78,7 +79,7 @@
   <section id="status" hidden>
     <h1>Device status</h1>
     <div id="metrics"></div>
-    <article><h2>llama-server</h2><p id="engine"></p>
+    <article><h2>llama-server <span class="offload-chip" id="offload-active" hidden>SSD/MoE Offload</span></h2><p id="engine"></p>
       <div class="row"><select id="model" aria-label="Model"></select>
         <button data-action="start" class="primary">Start</button>
         <button data-action="stop">Stop</button><button data-action="restart">Restart</button>
@@ -86,11 +87,37 @@
     </article>
     <article><h2>Remote access</h2><pre id="addresses"></pre></article>
   </section>
+  <section id="settings" hidden>
+    <h1>Settings</h1>
+    <article>
+      <h2>SSD / MoE Offload</h2>
+      <form id="offload">
+        <label>Offload mode
+          <select id="ssd-mode">
+            <option value="auto">Auto · Qwen4-35B-A3B</option>
+            <option value="on">On</option><option value="off">Off</option>
+          </select>
+        </label>
+        <label><input id="moe-fit" type="checkbox"> Fit MoE cache to available memory</label>
+        <label><input id="lazy-mode" type="checkbox"> Load weights lazily</label>
+        <label>Host cache (MiB)
+          <input id="host-mib" type="number" min="0" max="2147483647" placeholder="Auto">
+        </label>
+        <small>Leave blank for Auto. Changes apply on the next start or restart.</small>
+        <button class="primary" disabled>Save settings</button>
+      </form>
+    </article>
+  </section>
   <section id="workspace" hidden>
     <h1>Workspace &amp; Models</h1>
     <article><h2>Built APKs</h2><div id="apks"></div></article>
     <article><h2>Files</h2><div id="crumbs" class="row"></div><div id="files"></div></article>
-    <article><h2>GGUF models</h2><div id="models"></div></article>
+    <article><h2>GGUF models</h2>
+      <p id="models-space"></p>
+      <div id="offload-warning" hidden>
+        Qwen4 SSD offload requires llama.cpp b13758 or newer.
+        <button id="rebuild">Rebuild llama-server</button>
+      </div><div id="models"></div></article>
   </section>
   <section id="logs" hidden>
     <h1>Live logs</h1>

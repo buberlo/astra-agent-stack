@@ -177,6 +177,9 @@ private fun EngineCard(state: DashboardUiState, vm: AstraViewModel) {
                 Spacer(Modifier.weight(1f))
                 StatusPill(backendDisplayLabel(llama.backend), AstraPalette.Accent)
             }
+            if (llama.ssdOffloadActive) {
+                StatusPill("SSD/MoE Offload · ${llama.ssdOffloadMode.uppercase()}", AstraPalette.Cyan)
+            }
             // Keep the model slot read-only until the switcher is available.
             Text(friendlyModelName(llama.model.orEmpty().ifBlank { vm.prefs.defaultModelPath }),
                 style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -204,6 +207,17 @@ private fun EngineDetails(state: DashboardUiState, working: Boolean, vm: AstraVi
             Text("Backend ${backendDisplayLabel(llama.backend)} · Context ${llama.ctxSize} · KV cache ${llama.kvCache.uppercase()}")
             Text(llama.model ?: vm.prefs.defaultModelPath.ifBlank { "No model selected" },
                 fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+            if (llama.capabilities.probed) {
+                val features = buildList {
+                    if (llama.capabilities.supportsQwen4) add("Qwen4")
+                    if (llama.capabilities.supportsMoeCacheFit) add("Cache fit")
+                    if (llama.capabilities.supportsLazyMode) add("Lazy loading")
+                    if (llama.capabilities.supportsMoeCacheHostMib) add("Host cache")
+                }
+                Text("SSD/MoE mode ${llama.ssdOffloadMode} · " +
+                    features.joinToString(" · ").ifEmpty { "No offload features detected" },
+                    style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary)
+            }
             if (state.daemonReachable) llamaAttachmentLabel(llama)?.let { Text(it, color = AstraPalette.Secondary) }
             state.error?.let { Text(it, color = AstraPalette.Secondary) }
             BenchmarkCard(state.benchmarkRunning, state.daemonReachable && llama.healthy && !working && !state.busy,

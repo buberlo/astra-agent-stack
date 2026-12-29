@@ -46,6 +46,34 @@ data class HealthResponse(
     val pid: Long = 0,
 )
 
+data class LlamaCapabilities(
+    val supportsMoeCacheFit: Boolean = false,
+    val supportsMoeCacheHostMib: Boolean = false,
+    val supportsLazyMode: Boolean = false,
+    val supportsLoadMode: Boolean = false,
+    val supportsPle: Boolean = false,
+    val supportsQwen4: Boolean = false,
+    val probed: Boolean = false,
+    val source: String = "",
+)
+
+data class InferenceOffloadSettings(
+    val ssdOffloadMode: String = "auto",
+    val moeCacheFit: Boolean = true,
+    val lazyMode: Boolean = true,
+    val moeCacheHostMib: Int? = null,
+    val plePath: String? = null,
+) {
+    val hostCacheValid: Boolean get() = moeCacheFit || (moeCacheHostMib ?: 0) <= 0
+
+    fun toJson(): JSONObject = JSONObject()
+        .put("ssd_offload_mode", ssdOffloadMode)
+        .put("moe_cache_fit", moeCacheFit)
+        .put("lazy_mode", lazyMode)
+        .put("moe_cache_host_mib", moeCacheHostMib ?: JSONObject.NULL)
+        .put("ple_path", plePath ?: JSONObject.NULL)
+}
+
 data class LlamaServerStatus(
     val running: Boolean = false,
     val healthy: Boolean = false,
@@ -63,6 +91,13 @@ data class LlamaServerStatus(
     val adopted: Boolean = false,
     val binaryInstalled: Boolean? = null,
     val isProcessing: Boolean = false,
+    val capabilities: LlamaCapabilities = LlamaCapabilities(),
+    val ssdOffloadActive: Boolean = false,
+    val ssdOffloadMode: String = "auto",
+    val moeCacheFit: Boolean = true,
+    val lazyMode: Boolean = true,
+    val moeCacheHostMib: Int? = null,
+    val plePath: String? = null,
 )
 
 /**
@@ -111,6 +146,22 @@ data class SystemStatus(
     val memUsedMb: Long get() = ((memTotalKb - memAvailableKb).coerceAtLeast(0L)) / 1024L
 }
 
+data class ModelFileSpec(
+    val url: String,
+    val sha256: String? = null,
+    val sizeBytes: Long? = null,
+    val role: String = "",
+)
+
+data class ModelsResponse(
+    val models: List<ModelInfo>,
+    val llamaCapabilities: LlamaCapabilities? = null,
+    val modelsDirFreeBytes: Long? = null,
+)
+
+internal fun matchesQwen4Offload(value: String?): Boolean =
+    value?.substringBefore('?')?.substringAfterLast('/')?.contains("qwen4-35b-a3b", ignoreCase = true) == true
+
 data class ModelInfo(
     val id: String,
     val displayName: String,
@@ -121,7 +172,24 @@ data class ModelInfo(
     val path: String?,
     val sizeBytes: Long,
     val checksumPinned: Boolean = false,
-)
+    val offloadProfile: String? = null,
+    val tags: List<String> = emptyList(),
+    val shardCount: Int = 1,
+    val shardsPresent: Int = if (installed) shardCount else 0,
+    val complete: Boolean = true,
+    val files: List<ModelFileSpec> = emptyList(),
+    val ramHint: String? = null,
+    val partial: Boolean = false,
+    val partialBytes: Long = 0L,
+    internal val reportedShardFields: Set<String> = emptySet(),
+) {
+    val isIncompleteDownload: Boolean get() = !installed && (partial || shardsPresent > 0 || partialBytes > 0L)
+    val isQwen4Offload: Boolean get() = offloadProfile == "qwen4_ssd_moe" ||
+        matchesQwen4Offload(id) || matchesQwen4Offload(path) || matchesQwen4Offload(url)
+    val checksumVerified get() = checksumPinned
+    val isQwen4 get() = listOfNotNull(id, displayName, path, offloadProfile).plus(tags)
+        .any { it.contains("qwen4", ignoreCase = true) }
+}
 
 data class BenchmarkResult(
     val id: String,
@@ -454,6 +522,7 @@ object AstraJsonParser {
     fun parseStatus(json: JSONObject): DaemonStatus {
         val daemonObj = json.optJSONObject("daemon")
         val llamaObj = json.optJSONObject("llama_server") ?: JSONObject()
+        val offload = parseSettings(llamaObj)
         val sysObj = json.optJSONObject("system") ?: JSONObject()
         val memObj = sysObj.optJSONObject("meminfo_kb") ?: sysObj.optJSONObject("meminfo") ?: JSONObject()
 
@@ -483,6 +552,13 @@ object AstraJsonParser {
             daemonVersion = daemonObj?.optString("version", "") ?: "",
             llamaServer =
                 LlamaServerStatus(
+                    capabilities = llamaObj.optJSONObject("capabilities")?.let(::parseCapabilities) ?: LlamaCapabilities(),
+                    ssdOffloadActive = llamaObj.optBoolean("ssd_offload_active"),
+                    ssdOffloadMode = offload.ssdOffloadMode,
+                    moeCacheFit = offload.moeCacheFit,
+                    lazyMode = offload.lazyMode,
+                    moeCacheHostMib = offload.moeCacheHostMib,
+                    plePath = offload.plePath,
                     running = llamaObj.optBoolean("running", false),
                     healthy = llamaObj.optBoolean("healthy", false),
                     status = llamaObj.optString("status", if (llamaObj.optBoolean("healthy", false)) "ready" else "stopped"),
@@ -560,27 +636,82 @@ object AstraJsonParser {
         )
     }
 
+    fun parseSettings(obj: JSONObject) = InferenceOffloadSettings(
+        ssdOffloadMode = obj.optString("ssd_offload_mode").takeIf { it in setOf("auto", "on", "off") } ?: "auto",
+        moeCacheFit = obj.optBoolean("moe_cache_fit", true),
+        lazyMode = obj.optBoolean("lazy_mode", true),
+        moeCacheHostMib = obj.optNullableInt("moe_cache_host_mib"),
+        plePath = obj.optNullableString("ple_path"),
+    )
+
+    private fun parseCapabilities(obj: JSONObject) = LlamaCapabilities(
+        supportsMoeCacheFit = obj.optBoolean("supports_moe_cache_fit"),
+        supportsMoeCacheHostMib = obj.optBoolean("supports_moe_cache_host_mib"),
+        supportsLazyMode = obj.optBoolean("supports_lazy_mode"),
+        supportsLoadMode = obj.optBoolean("supports_load_mode"),
+        supportsPle = obj.optBoolean("supports_ple"),
+        supportsQwen4 = obj.optBoolean("supports_qwen4"),
+        probed = obj.optBoolean("probed"),
+        source = obj.optString("source", ""),
+    )
+
+    fun parseModels(json: JSONObject) = ModelsResponse(
+        models = parseModelsArray(json.optJSONArray("models") ?: JSONArray(), json.optJSONObject("catalog_info")),
+        llamaCapabilities = json.optJSONObject("llama_capabilities")?.let(::parseCapabilities),
+        modelsDirFreeBytes = json.optLong("models_dir_free_bytes", -1).takeIf { it >= 0 },
+    )
+
+    private val digest = Regex("[a-fA-F0-9]{64}")
+
     fun parseModelsArray(arr: JSONArray, catalog: JSONObject? = null): List<ModelInfo> =
         buildList {
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val id = obj.optString("id", "")
+            val rows = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.associateBy { it.optString("id") }
+            for (id in rows.keys + catalog?.keys()?.asSequence().orEmpty().toList()) {
                 if (id.isBlank()) continue
+                val obj = rows[id] ?: JSONObject()
+                val metadata = catalog?.optJSONObject(id)
                 val url = obj.optNullableString("url") ?: obj.optNullableString("catalog_url")
-                val entry = catalog?.optJSONObject(id)?.takeIf { url != null && it.optString("url") == url }
-                add(
-                    ModelInfo(
-                        id = id,
-                        displayName = entry?.optNullableString("label") ?: obj.optString("display_name", id),
-                        url = url,
-                        checksumPinned = entry?.optString("sha256")?.matches(Regex("[a-fA-F0-9]{64}")) == true,
-                        quant = obj.optNullableString("quant") ?: "Unknown",
-                        installed = obj.optBoolean("installed", false),
-                        active = obj.optBoolean("active", false),
-                        path = obj.optNullableString("path"),
-                        sizeBytes = obj.optLong("size_bytes").takeIf { it > 0 } ?: entry?.optLong("size_bytes") ?: 0L,
-                    ),
-                )
+                    ?: metadata?.optNullableString("url")
+                val entry = metadata?.takeIf { url != null && it.optString("url") == url }
+                val specs = entry?.optJSONArray("files") ?: obj.optJSONArray("files") ?: JSONArray()
+                val files = (0 until specs.length()).map { index ->
+                    val file = specs.optJSONObject(index) ?: JSONObject()
+                    ModelFileSpec(file.optString("url", ""), file.optNullableString("sha256"),
+                        file.optLong("size_bytes").takeIf { it > 0 }, file.optString("role", ""))
+                }
+                val tags = obj.optJSONArray("tags") ?: entry?.optJSONArray("tags") ?: JSONArray()
+                val installed = obj.optBoolean("installed")
+                val count = obj.optInt("shard_count", files.count { !it.role.equals("ple", true) }).coerceAtLeast(1)
+                val present = obj.optInt("shards_present", if (installed) count else 0)
+                val size = obj.optLong("size_bytes")
+                val total = entry?.optLong("size_bytes")?.takeIf { it > 0 }
+                    ?: files.takeIf { it.isNotEmpty() && it.all { file -> file.sizeBytes != null } }
+                        ?.sumOf { it.sizeBytes ?: 0L }
+                add(ModelInfo(
+                    id = id,
+                    displayName = entry?.optNullableString("label") ?: obj.optString("display_name", id),
+                    url = url,
+                    checksumPinned = entry != null && if (files.isNotEmpty()) {
+                        files.all { it.sha256?.matches(digest) == true }
+                    } else entry.optString("sha256").matches(digest),
+                    quant = obj.optNullableString("quant") ?: entry?.optNullableString("quant") ?: "Unknown",
+                    installed = installed,
+                    active = obj.optBoolean("active"),
+                    path = obj.optNullableString("path"),
+                    sizeBytes = if (installed && size > 0) size else total?.takeIf { it > 0 } ?: size,
+                    offloadProfile = obj.optNullableString("offload_profile") ?: entry?.optNullableString("offload_profile"),
+                    tags = (0 until tags.length()).mapNotNull { tags.opt(it) as? String },
+                    files = files,
+                    ramHint = entry?.optNullableString("ram_hint"),
+                    shardCount = count,
+                    shardsPresent = present,
+                    complete = obj.optBoolean("complete", true) && (obj.isNull("shards_present") || present >= count),
+                    partial = obj.optBoolean("partial", false),
+                    partialBytes = obj.optLong("partial_bytes", 0L),
+                    reportedShardFields = setOf("shard_count", "shards_present", "complete", "partial", "partial_bytes").filterTo(mutableSetOf()) {
+                        !obj.isNull(it)
+                    },
+                ))
             }
         }
 
@@ -1046,6 +1177,13 @@ class AstraApi(private val prefs: AstraPreferences) {
         }
     }
 
+    fun getSettings(): InferenceOffloadSettings =
+        AstraJsonParser.parseSettings(executeJson(baseRequest("/api/settings").get().build()))
+
+    fun updateSettings(settings: InferenceOffloadSettings) {
+        executeJson(baseRequest("/api/settings").post(settings.toJson().toString().toRequestBody(jsonType)).build())
+    }
+
     // --- Server Lifecycle ---
 
     fun startServer(
@@ -1053,6 +1191,39 @@ class AstraApi(private val prefs: AstraPreferences) {
         backend: String? = null,
         ctxSize: Int? = null,
         kvCache: String? = null,
+        ssdOffloadMode: String? = null,
+        moeCacheFit: Boolean? = null,
+        lazyMode: Boolean? = null,
+        moeCacheHostMib: Int? = null,
+    ) = launchServer(
+        "/api/server/start", modelPath, backend, ctxSize, kvCache,
+        ssdOffloadMode, moeCacheFit, lazyMode, moeCacheHostMib,
+    )
+
+    fun restartServer(
+        modelPath: String? = null,
+        backend: String? = null,
+        ctxSize: Int? = null,
+        kvCache: String? = null,
+        ssdOffloadMode: String? = null,
+        moeCacheFit: Boolean? = null,
+        lazyMode: Boolean? = null,
+        moeCacheHostMib: Int? = null,
+    ) = launchServer(
+        "/api/server/restart", modelPath, backend, ctxSize, kvCache,
+        ssdOffloadMode, moeCacheFit, lazyMode, moeCacheHostMib,
+    )
+
+    private fun launchServer(
+        endpoint: String,
+        modelPath: String?,
+        backend: String?,
+        ctxSize: Int?,
+        kvCache: String?,
+        ssdOffloadMode: String?,
+        moeCacheFit: Boolean?,
+        lazyMode: Boolean?,
+        moeCacheHostMib: Int?,
     ) {
         val resolvedModel = modelPath ?: prefs.defaultModelPath
         val payload =
@@ -1061,9 +1232,15 @@ class AstraApi(private val prefs: AstraPreferences) {
                 put("backend", backend ?: prefs.defaultBackend)
                 put("ctx_size", ctxSize ?: prefs.ctxSize)
                 put("kv_cache", kvCache ?: prefs.kvCache)
+                ssdOffloadMode?.let { put("ssd_offload_mode", it) }
+                moeCacheFit?.let { put("moe_cache_fit", it) }
+                lazyMode?.let { put("lazy_mode", it) }
+                if (ssdOffloadMode != null || moeCacheHostMib != null) {
+                    put("moe_cache_host_mib", moeCacheHostMib ?: JSONObject.NULL)
+                }
             }
         executeJson(
-            baseRequest("/api/server/start")
+            baseRequest(endpoint)
                 .post(payload.toString().toRequestBody(jsonType))
                 .build(),
         )
@@ -1081,34 +1258,12 @@ class AstraApi(private val prefs: AstraPreferences) {
         )
     }
 
-    fun restartServer(
-        modelPath: String? = null,
-        backend: String? = null,
-        ctxSize: Int? = null,
-        kvCache: String? = null,
-    ) {
-        val resolvedModel = modelPath ?: prefs.defaultModelPath
-        val payload =
-            JSONObject().apply {
-                if (resolvedModel.isNotBlank()) put("model", resolvedModel)
-                put("backend", backend ?: prefs.defaultBackend)
-                put("ctx_size", ctxSize ?: prefs.ctxSize)
-                put("kv_cache", kvCache ?: prefs.kvCache)
-            }
-        executeJson(
-            baseRequest("/api/server/restart")
-                .post(payload.toString().toRequestBody(jsonType))
-                .build(),
-        )
-    }
-
     // --- Models & Setup Jobs ---
 
-    fun listModels(): List<ModelInfo> {
-        val json = executeJson(baseRequest("/api/models").get().build())
-        val arr = json.optJSONArray("models") ?: JSONArray()
-        return AstraJsonParser.parseModelsArray(arr, json.optJSONObject("catalog_info"))
-    }
+    fun modelsResponse(): ModelsResponse =
+        AstraJsonParser.parseModels(executeJson(baseRequest("/api/models").get().build()))
+
+    fun listModels(): List<ModelInfo> = modelsResponse().models
 
     fun deleteModel(modelId: String) {
         val encoded = URLEncoder.encode(modelId, "UTF-8").replace("+", "%20")

@@ -5,8 +5,11 @@ import json
 import logging
 import math
 import os
+import re
 import signal
+import stat
 import subprocess
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -17,13 +20,15 @@ from typing import Any
 
 import aiohttp
 
-from .config import DaemonConfig
+from .config import INFERENCE_KEYS, DaemonConfig, validate_inference
+from .model_storage import is_qwen4_offload_model, validate_model
 from .procfs import (
     ProcInfo,
     ProcTable,
     cmdline_fingerprint,
     cmdline_model,
     cmdline_port,
+    is_llama_server,
     port_of_url,
 )
 from .system import read_meminfo, read_thermal
@@ -42,12 +47,16 @@ def _is_sm8750() -> bool:
     return model.strip().upper().startswith(b"SM8750")
 
 
-def _supports_reasoning_budget(binary: Path) -> bool:
-    try:
-        help_text = subprocess.check_output([binary, "--help"], stderr=subprocess.STDOUT, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return b"--reasoning-budget" in help_text.split()
+OFFLOAD_FLAGS = ("moe_cache_fit", "moe_cache_host_mib", "lazy_mode", "load_mode", "ple")
+UNSUPPORTED = ("Installed llama-server does not support Qwen4 SSD/MoE offload "
+               "(requires llama.cpp b13758+). Rebuild llama-server in Setup.")
+
+
+def capabilities_from_help(flags: set[str]) -> dict:
+    caps = {f"supports_{key}": "--" + key.replace("_", "-") in flags for key in OFFLOAD_FLAGS}
+    caps["supports_override_tensor"] = bool(flags & {"-ot", "--override-tensor"})
+    caps["supports_qwen4"] = all(caps[f"supports_{key}"] for key in ("load_mode", "lazy_mode", "moe_cache_fit", "override_tensor"))
+    return caps
 
 
 @dataclass
@@ -68,12 +77,21 @@ class LlamaServerState:
     attachment: str | None = None
     attached: bool = False
     adopted: bool = False
+    capabilities: dict = field(default_factory=dict)
+    ssd_offload_active: bool = False
+    ssd_offload_mode: str = "auto"
+    moe_cache_fit: bool = True
+    lazy_mode: bool = True
+    moe_cache_host_mib: int | None = None
+    ple_path: str | None = None
 
 
 class LlamaController:
     def __init__(self, cfg: DaemonConfig) -> None:
         self.cfg = cfg
         self.session = None
+        self._help_cache = {}
+        self._probe_lock = threading.Lock()
         self._force_cpu = cfg.force_cpu_on_sm8750 and _is_sm8750()
         self.state = LlamaServerState(backend=self.backend(cfg.default_backend))
         self._proc: asyncio.subprocess.Process | None = None
@@ -94,6 +112,53 @@ class LlamaController:
             return Path(custom)
         return self.cfg.astra_home / "bin" / "llama-server"
 
+    def _help_flags(self, key, *, refresh=False) -> set[str] | None:
+        with self._probe_lock:
+            if not refresh and key in self._help_cache:
+                flags, expires = self._help_cache[key]
+                if time.monotonic() < expires:
+                    return flags
+            flags = None
+            try:
+                output = subprocess.check_output([key[0], "--help"], stderr=subprocess.STDOUT, timeout=1.5)
+                if output.strip() and key == self._binary_key():
+                    flags = set(re.findall(r"(?<![^\s,])(?:--[a-z0-9-]+|-ot)(?=[\s,=]|$)",
+                                           output.decode(errors="replace")))
+            except (OSError, subprocess.SubprocessError):
+                pass
+            expires = time.monotonic() + 15 if flags is None else math.inf
+            self._help_cache = {key: (flags, expires)}
+            return flags
+
+    def _binary_key(self):
+        path = self._server_bin()
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
+            raise PermissionError("llama-server is not executable")
+        return (str(path), info.st_mtime_ns, info.st_size)
+
+    def get_capabilities(self, *, probe=True) -> dict:
+        unknown = dict(capabilities_from_help(set()), probed=False, source="unknown")
+        try:
+            key = self._binary_key()
+        except OSError:
+            return unknown
+        try:
+            data = json.loads((self.cfg.astra_home / "state/backend.json").read_text())
+            caps = data["capabilities"]
+            if (isinstance(caps, dict)
+                    and all(isinstance(caps.get(k), bool) for k in unknown if k.startswith("supports_"))
+                    and data["binary"] == key[0]
+                    and str(data["binary_mtime_ns"]) == str(key[1])
+                    and data["binary_size"] == key[2]):
+                return dict(caps, probed=True, source="backend.json")
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        flags = self._help_flags(key) if probe else self._help_cache.get(key, (None,))[0]
+        if flags is None:
+            return unknown
+        return dict(capabilities_from_help(flags), probed=True, source="help")
+
     def _run_script(self) -> Path:
         repo_root = Path(__file__).resolve().parents[2]
         script = repo_root / "termux" / "run-llama-server.sh"
@@ -107,9 +172,19 @@ class LlamaController:
         backend: str | None = None,
         ctx_size: int | None = None,
         kv_cache: str | None = None,
+        *,
+        ssd_offload_mode: str | None = None,
+        moe_cache_fit: bool | None = None,
+        lazy_mode: bool | None = None,
+        moe_cache_host_mib: int | None = None,
+        ple_path: str | None = None,
     ) -> LlamaServerState:
+        overrides = dict(ssd_offload_mode=ssd_offload_mode, moe_cache_fit=moe_cache_fit,
+                         lazy_mode=lazy_mode, moe_cache_host_mib=moe_cache_host_mib, ple_path=ple_path)
         async with self._op_lock:
-            return await self._start_locked(model, backend, ctx_size, kv_cache)
+            settings = self.cfg.inference_settings()
+            settings.update({key: value for key, value in overrides.items() if value is not None})
+            return await self._start_locked(model, backend, ctx_size, kv_cache, settings=settings)
 
     async def _start_locked(
         self,
@@ -117,7 +192,9 @@ class LlamaController:
         backend: str | None = None,
         ctx_size: int | None = None,
         kv_cache: str | None = None,
+        *, settings: dict,
     ) -> LlamaServerState:
+        validate_inference(settings)
         requested = backend or self.cfg.default_backend
         backend = self.backend(requested)
         if backend != requested:
@@ -125,20 +202,47 @@ class LlamaController:
         ctx_size = ctx_size or self.cfg.default_ctx_size
         kv_cache = kv_cache or self.cfg.default_kv_cache_type
         model_path = Path(model)
-        if not model_path.is_file():
-            raise FileNotFoundError(f"Model not found: {model}")
+        validate_model(model_path)
+
+        mode = settings["ssd_offload_mode"]
+        qwen4 = is_qwen4_offload_model(model_path)
+        active = mode == "on" or (mode == "auto" and qwen4)
+        fit, lazy = settings["moe_cache_fit"], settings["lazy_mode"]
+        mib = settings["moe_cache_host_mib"] = settings["moe_cache_host_mib"] or None
+        ple = self.cfg.resolve_ple(settings["ple_path"]) if settings["ple_path"] else None
+        settings["ple_path"] = ple
+        try:
+            key = self._binary_key()
+        except OSError as exc:
+            raise ValueError("llama-server binary missing or not executable") from exc
+        flags = None
+        if active:
+            # Always check the executable itself before replacing a live server.
+            flags = await asyncio.to_thread(self._help_flags, key, refresh=True)
+            caps = dict(capabilities_from_help(flags or set()), probed=flags is not None, source="help")
+            required = {
+                "supports_override_tensor": qwen4, "supports_load_mode": True,
+                "supports_moe_cache_fit": fit, "supports_lazy_mode": True,
+                "supports_moe_cache_host_mib": bool(mib), "supports_ple": bool(ple),
+            }
+            if any(enabled and not caps.get(key) for key, enabled in required.items()):
+                raise ValueError(UNSUPPORTED)
+        else:
+            caps = self.get_capabilities(probe=False)
 
         script = self._run_script()
         env = os.environ.copy()
         env["ASTRA_HOME"] = str(self.cfg.astra_home)
+        env["MODELS_DIR"] = str(self.cfg.models_dir)
+        env["LLAMA_SERVER_BIN"] = key[0]
         env["ASTRA_LLAMA_FOREGROUND"] = "1"
         env.setdefault("LLAMA_DEVICE", self.cfg.llama_device)
-        for key, value in (
+        for env_key, value in (
             ("PARALLEL", self.cfg.llama_parallel),
             ("THREADS", self.cfg.llama_threads),
             ("THREADS_BATCH", self.cfg.llama_threads_batch),
         ):
-            env[key] = env.get(key) or str(value)
+            env[env_key] = env.get(env_key) or str(value)
         if self.cfg.enable_thinking and not env.get("LLAMA_REASONING_BUDGET"):
             env["LLAMA_REASONING_BUDGET"] = "off"
         cmd: list[str]
@@ -156,14 +260,17 @@ class LlamaController:
                 kv_cache,
                 "--port",
                 str(port_of_url(self.cfg.llama_server_url)),
+                "--ssd-offload-mode", mode,
+                "--moe-cache-fit", "on" if fit else "off",
+                "--lazy-mode", "on" if lazy else "off",
+                "--moe-cache-host-mib", str(mib or 0),
             ]
+            if ple:
+                cmd.extend(["--ple", ple])
         else:
-            bin_path = self._server_bin()
-            if not bin_path.is_file():
-                raise FileNotFoundError("llama-server binary missing")
             gpu_layers = "99" if backend in ("vulkan", "hexagon") else "0"
             cmd = [
-                str(bin_path),
+                key[0],
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -193,10 +300,28 @@ class LlamaController:
             if backend == "cpu" and env["LLAMA_DEVICE"] not in ("", "auto"):
                 cmd.extend(["--device", env["LLAMA_DEVICE"]])
             budget = env.get("LLAMA_REASONING_BUDGET") or "0"
-            if budget != "off" and await asyncio.to_thread(_supports_reasoning_budget, bin_path):
+            if active:
+                cmd.extend(["--load-mode", "mmap"])
+                cmd.extend(["--lazy-mode", "on" if lazy else "off"])
+                if qwen4:
+                    cmd.extend(["-ot" if "-ot" in flags else "--override-tensor", "per_layer_token_embd=CPU"])
+                if fit:
+                    cmd.append("--moe-cache-fit")
+                if mib:
+                    cmd.extend(["--moe-cache-host-mib", str(mib)])
+                if ple:
+                    cmd.extend(["--ple", ple])
+            if budget != "off" and flags is None:
+                flags = await asyncio.to_thread(self._help_flags, key)
+            if budget != "off" and "--reasoning-budget" in (flags or set()):
                 cmd.extend(["--reasoning-budget", budget])
 
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
+        if key != self._binary_key():
+            raise ValueError("llama-server changed during launch")
+        validate_model(model_path)
+        if ple:
+            self.cfg.resolve_ple(ple)
         await self._stop_locked()
         with self._log_path.open("a", encoding="utf-8") as logf:
             self._proc = await asyncio.create_subprocess_exec(
@@ -216,6 +341,9 @@ class LlamaController:
             model=str(model_path),
             ctx_size=ctx_size,
             kv_cache=kv_cache,
+            ssd_offload_active=active,
+            capabilities=caps,
+            **settings,
         )
         self._set_attachment("owned")
         await asyncio.to_thread(self._persist_state, self._proc.pid, port_of_url(self.cfg.llama_server_url))
@@ -246,6 +374,7 @@ class LlamaController:
         self.state.prompt_tok_per_sec = None
         self.state.slots = []
         self.state.status = "stopped"
+        self.state.ssd_offload_active = False
         self._proc = None
         self.state.running = False
         self.state.pid = None
@@ -338,6 +467,9 @@ class LlamaController:
             "backend": self.state.backend,
             "ctx_size": self.state.ctx_size,
             "kv_cache": self.state.kv_cache,
+            "capabilities": self.state.capabilities,
+            "ssd_offload_active": self.state.ssd_offload_active,
+            **{key: getattr(self.state, key) for key in INFERENCE_KEYS},
             "cmdline": cmdline,
             "cmdline_fingerprint": cmdline_fingerprint(cmdline) if cmdline else None,
             "proc_starttime": info.starttime if info else None,
@@ -411,7 +543,7 @@ class LlamaController:
         # A process that is exiting clears its cmdline before it is gone; keep
         # treating it as alive (start time checked below) so stop() waits for
         # the actual exit and the port to be released.
-        if info.cmdline and self.procs.alive_llama(pid) is None:
+        if info.cmdline and not is_llama_server(info.cmdline):
             return False
         if self._external_starttime and info.starttime and info.starttime != self._external_starttime:
             return False
@@ -432,6 +564,9 @@ class LlamaController:
                 setattr(self.state, key, saved[key])
         if isinstance(saved.get("ctx_size"), int):
             self.state.ctx_size = saved["ctx_size"]
+        defaults = LlamaServerState()
+        for key in (*INFERENCE_KEYS, "ssd_offload_active", "capabilities"):
+            setattr(self.state, key, saved.get(key, getattr(defaults, key)))
         self._set_attachment(kind)
         self._persist_state(info.pid, cmdline_port(info.cmdline) or port)
         logger.info("llama-server pid %s %s after daemon start", info.pid, kind)
@@ -539,7 +674,7 @@ class LlamaController:
     def backend(self, requested):
         try:
             built = json.loads((self.cfg.astra_home / "state/backend.json").read_text())["backend"]
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             built = None
         tiers = ["cpu", "vulkan", "hexagon"]
         backend = min(requested, built, key=tiers.index) if built in tiers else requested
@@ -641,7 +776,10 @@ class LlamaController:
         # A failed slot probe must not keep the phone awake on stale activity.
         self.state.slots = await self.fetch_metrics() if healthy else []
         if not self.state.running:
+            self.state.ssd_offload_active = False
             self.state.backend = self.backend(self.cfg.default_backend)
+            for key, value in self.cfg.inference_settings().items():
+                setattr(self.state, key, value)
         try:
             # Report the binary the build script installs (install-llama.sh writes
             # $ASTRA_HOME/bin/llama-server) as well as a configured override, so a
@@ -653,6 +791,7 @@ class LlamaController:
         except OSError:
             # An inaccessible override must not make the entire daemon appear offline.
             binary_installed = None
+        self.state.capabilities = self.get_capabilities(probe=False)
         return dict(asdict(self.state), healthy=healthy, binary_installed=binary_installed)
 
     async def benchmark(self, prompt_tokens=512, gen_tokens=128, runs=3, temperature=0.0):

@@ -44,7 +44,12 @@ if [[ ! -f "$CONFIG_DIR/daemon.json" ]]; then
   "llama_server_url": "http://127.0.0.1:8080",
   "default_backend": "cpu",
   "default_ctx_size": 8192,
-  "default_kv_cache_type": "q8_0"
+  "default_kv_cache_type": "q8_0",
+  "ssd_offload_mode": "auto",
+  "moe_cache_fit": true,
+  "lazy_mode": true,
+  "moe_cache_host_mib": null,
+  "ple_path": null
 }
 EOF
   progress "bootstrap" "18" "Wrote default daemon config"

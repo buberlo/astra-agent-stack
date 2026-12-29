@@ -70,6 +70,12 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.buberlo.astraagent.data.ModelInfo
+import com.buberlo.astraagent.ui.modelCardLabel
+import com.buberlo.astraagent.ui.modelOffloadBadge
+import com.buberlo.astraagent.ui.shardProgressLabel
+import com.buberlo.astraagent.viewmodel.QWEN_REQUIREMENT
+import com.buberlo.astraagent.viewmodel.loadError
+import com.buberlo.astraagent.viewmodel.blocksOffload
 import com.buberlo.astraagent.data.TermuxAction
 import com.buberlo.astraagent.data.TermuxAppTarget
 import com.buberlo.astraagent.data.TermuxCommandHelper
@@ -96,6 +102,7 @@ import kotlinx.coroutines.delay
 fun SetupModelsScreen(vm: AstraViewModel) {
     val confirmInterruption = rememberWorkConfirmation(vm)
     val setup by vm.setup.collectAsState()
+    val offload by vm.offloadSettings.collectAsState()
     val dash by vm.dashboard.collectAsState()
     var pendingAction by remember { mutableStateOf<TermuxAction?>(null) }
     var commandCopied by rememberSaveable { mutableStateOf(false) }
@@ -171,7 +178,7 @@ fun SetupModelsScreen(vm: AstraViewModel) {
         keepScreenAwake = dash.keepScreenAwake,
         fullScreenGranted = granted,
         builderInstalled = dash.androidSdkInstalled,
-        modelInstalled = setup.models.any { it.installed },
+        modelInstalled = setup.models.any { it.installed && it.complete },
         commandCopied = commandCopied,
     )
     fun enableCommands() {
@@ -359,8 +366,14 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                         color = AstraPalette.Secondary,
                     )
                 } else {
+                    setup.modelsDirFreeBytes?.let {
+                        Text("${formatByteSize(it)} free in model storage", color = AstraPalette.Secondary,
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    val caps = setup.llamaCapabilities
+                    val mode = offload.ssdOffloadMode
                     val sorted = setup.models.sortedByDescending { if (it.active) 2 else if (it.installed) 1 else 0 }
-                    val curated = sorted.filter { it.checksumPinned && it.sizeBytes > 0 }
+                    val curated = sorted.filter { (it.checksumPinned && it.sizeBytes > 0) || it.isQwen4 || it.isIncompleteDownload }
                     val choices = if (configured || curated.isEmpty()) sorted else curated
                     var selection by rememberSaveable { mutableStateOf<String?>(null) }
                     val selected = choices.find { it.id == selection } ?: choices.first()
@@ -370,8 +383,12 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                             val downloadJob = downloadJobId?.let { setup.activeJobs[it] }
                             ModelRowCard(
                                 model = model,
+                                canLoad = model.loadError(caps, mode) == null,
+                                requiresRebuild = caps.blocksOffload(mode, model.isQwen4Offload),
+                                rebuilding = running("install-llama") || !dash.daemonReachable,
+                                onRebuild = vm::rebuildLlamaServer,
                                 selected = model == selected,
-                                onSelect = if (configured) null else ({ selection = model.id }),
+                                onSelect = if (configured || model.isIncompleteDownload) null else ({ selection = model.id }),
                                 downloadJob = downloadJob,
                                 lastError = setup.modelErrors[model.id],
                                 deleting = setup.deletingModelId == model.id,
@@ -382,11 +399,11 @@ fun SetupModelsScreen(vm: AstraViewModel) {
                             )
                         }
                     }
-                    if (!configured) Button(
-                        onClick = { vm.downloadModel(selected, useAfterDownload = true) },
+                    if (!configured && !selected.isIncompleteDownload) Button(
+                        onClick = { vm.downloadModel(selected, useAfterDownload = selected.loadError(caps, mode) == null) },
                         enabled = !setup.modelsLoading && setup.downloadingModels.isEmpty(),
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Download & Use") }
+                    ) { Text(if (selected.loadError(caps, mode) == null) "Download & Use" else "Download") }
                 }
             }
         }
@@ -632,6 +649,10 @@ private fun JobProgressCard(job: JobUiState, onCancel: () -> Unit) {
 @Composable
 private fun ModelRowCard(
     model: ModelInfo,
+    canLoad: Boolean,
+    requiresRebuild: Boolean,
+    rebuilding: Boolean,
+    onRebuild: () -> Unit,
     selected: Boolean,
     onSelect: (() -> Unit)?,
     downloadJob: JobUiState?,
@@ -655,7 +676,7 @@ private fun ModelRowCard(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = model.displayName,
+                        text = modelCardLabel(model.displayName),
                         style = MaterialTheme.typography.titleSmall,
                         color = AstraPalette.Primary,
                     )
@@ -672,11 +693,15 @@ private fun ModelRowCard(
                     )
                 }
 
-                if (onSelect != null) RadioButton(selected = selected, onClick = null)
-                else if (model.active) StatusPill("Active", AstraPalette.Emerald)
+                if (onSelect != null && !model.isIncompleteDownload) RadioButton(selected = selected, onClick = null)
+                else if (model.installed && model.active && model.complete) StatusPill("Active", AstraPalette.Emerald)
                 else if (downloadJob == null) {
-                    if (model.installed) {
-                        FilledTonalButton(onClick = onLoad, enabled = !deleting) { Text("Use") }
+                    if (model.installed || model.isIncompleteDownload) {
+                        if (model.isIncompleteDownload) {
+                            FilledTonalButton(onClick = onDownload, enabled = !deleting) { Text("Resume") }
+                        } else {
+                            FilledTonalButton(onClick = onLoad, enabled = !deleting && canLoad) { Text("Use") }
+                        }
                         var confirm by remember { mutableStateOf(false) }
                         IconButton(onClick = { confirm = true }, enabled = !deleting) {
                             if (deleting) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -702,6 +727,15 @@ private fun ModelRowCard(
                 }
             }
 
+            modelOffloadBadge(model)?.let { StatusPill(it, AstraPalette.Cyan) }
+            model.ramHint?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Secondary) }
+            if (model.isIncompleteDownload && downloadJob == null) {
+                Text("Incomplete · ${model.shardsPresent}/${model.shardCount} shards present", color = AstraPalette.Amber)
+            }
+            if (requiresRebuild) {
+                Text(QWEN_REQUIREMENT, style = MaterialTheme.typography.bodySmall, color = AstraPalette.Amber)
+                FilledTonalButton(onClick = onRebuild, enabled = !rebuilding) { Text("Rebuild llama-server") }
+            }
             if (model.checksumPinned && !model.installed) {
                 StatusPill("SHA-256 verified on download", AstraPalette.Emerald)
             }
@@ -716,20 +750,21 @@ private fun ModelRowCard(
             }
 
             if (downloadJob != null) {
+                val shardLabel = shardProgressLabel(downloadJob.message)
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
                         Text(
-                            text = downloadJob.message,
+                            text = shardLabel ?: downloadJob.message,
                             style = MaterialTheme.typography.labelSmall,
                             color = AstraPalette.Secondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        Text(
+                        if (shardLabel == null) Text(
                             text = "${downloadJob.percent.toInt()}%",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = FontFamily.Monospace,

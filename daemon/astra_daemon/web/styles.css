@@ -175,3 +175,12 @@ dialog::backdrop { background: #030609dc }
 @media (prefers-reduced-motion: reduce) {
   .activity-header::before, #composer.busy::before { animation: none }
 }
+
+nav { flex-wrap: wrap }
+.offload-chip { display: inline-block; margin-left: .5rem; padding: .15rem .55rem; font-size: .75rem; border-radius: 1rem; color: var(--cyan); background: #152b33 }
+#offload { display: grid; justify-items: start; gap: 1rem }
+#offload input, #models progress { accent-color: var(--cyan) }
+#models small { display: block; margin-top: .25rem }
+#models progress { width: min(100%, 24rem); margin-top: .5rem }
+#offload-warning { padding: .8rem; margin-bottom: 1rem; color: #ffd38a; background: #302619; border-radius: 10px }
+#rebuild { margin: .25rem }

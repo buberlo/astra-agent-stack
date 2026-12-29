@@ -1,5 +1,6 @@
 """Offline smoke tests for the host provisioner and device build ladder."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -112,7 +113,7 @@ if [[ "$1" == --build ]]; then
   [[ "$*" == *-j4* ]]
   mkdir -p "$2/bin"
   if [[ "$2" == */build-cpu.* && -z "${FAIL_ALL:-}" ]]; then
-    printf '#!/bin/sh\necho CPU\n' >"$2/bin/llama-server"
+    printf '#!/bin/sh\necho CPU\nif [ "$1" = --help ]; then echo "-ot --load-mode --lazy-mode --moe-cache-fit"; exit "${HELP_EXIT:-0}"; fi\n' >"$2/bin/llama-server"
   else
     printf '#!/bin/sh\nexit 1\n' >"$2/bin/llama-server"
   fi
@@ -124,7 +125,17 @@ fi
     subprocess.run([script], check=True, timeout=10)
     builds = (commands / "builds").read_text()
     assert builds.index("build-hexagon.") < builds.index("build-vulkan.") < builds.index("build-cpu.")
-    assert '"backend": "cpu"' in (commands / "state/backend.json").read_text()
+    manifest = commands / "state/backend.json"
+    data = json.loads(manifest.read_text())
+    binary = commands / "bin/llama-server"
+    assert data["backend"] == "cpu" and data["binary"] == str(binary)
+    assert data["binary_size"] == binary.stat().st_size
+    assert int(data["binary_mtime_ns"]) == binary.stat().st_mtime_ns
+    assert data["capabilities"]["supports_override_tensor"] and data["capabilities"]["supports_qwen4"]
+    monkeypatch.setenv("HELP_EXIT", "1")
+    assert subprocess.run([script], check=False, timeout=10).returncode != 0
+    assert json.loads(manifest.read_text()) == data
+    assert int(data["binary_mtime_ns"]) == binary.stat().st_mtime_ns
     monkeypatch.setenv("FAIL_ALL", "1")
     assert subprocess.run([script], check=False, timeout=10).returncode != 0
     assert "echo CPU" in (commands / "bin/llama-server").read_text()

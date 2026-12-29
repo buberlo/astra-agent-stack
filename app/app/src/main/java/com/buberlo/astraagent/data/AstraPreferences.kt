@@ -35,6 +35,24 @@ enum class InferencePreset(
 class AstraPreferences(context: Context) {
     private val prefs = context.getSharedPreferences("astra_prefs", Context.MODE_PRIVATE)
 
+    var offloadSyncPending: Boolean
+        get() = prefs.getBoolean("offload_sync_pending", false)
+        set(value) = prefs.edit().putBoolean("offload_sync_pending", value).apply()
+
+    var offloadSettings: InferenceOffloadSettings
+        get() = InferenceOffloadSettings(
+            ssdOffloadMode = prefs.getString("ssd_offload_mode", "auto") ?: "auto",
+            moeCacheFit = prefs.getBoolean("moe_cache_fit", true),
+            lazyMode = prefs.getBoolean("lazy_mode", true),
+            moeCacheHostMib = prefs.getInt("moe_cache_host_mib", -1).takeIf { it >= 0 },
+        )
+        set(value) = prefs.edit()
+            .putString("ssd_offload_mode", value.ssdOffloadMode)
+            .putBoolean("moe_cache_fit", value.moeCacheFit)
+            .putBoolean("lazy_mode", value.lazyMode)
+            .putInt("moe_cache_host_mib", value.moeCacheHostMib ?: -1)
+            .apply()
+
     var speechSettings: SpeechSettings
         get() = SpeechSettings(
             enabled = prefs.getBoolean("read_replies", false),

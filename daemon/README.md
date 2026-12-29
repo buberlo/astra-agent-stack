@@ -43,3 +43,30 @@ The `device_action` tool takes an `action` and a `params` object. For example,
 Android validates proposals received from the stream or task history. Review
 the card and tap **Run** to open the alarm, calendar, web or share interface,
 or to copy text to the clipboard. **Dismiss** hides the card for this app session.
+
+## Qwen4 SSD / MoE offload
+
+Qwen4-35B-A3B offload requires llama.cpp b13758 or newer. The Termux
+installer defaults to `LLAMA_TAG=master`. Use **Workspace & Models** to
+rebuild an older server and download a quantization. Both shards must finish
+before the model appears in the **Status** picker. A retry resumes usable
+partial files and verifies each shard against its catalog SHA-256.
+Keep 2 GiB free in addition to the remaining download size, or set
+`ASTRA_DOWNLOAD_MIN_FREE_BYTES` to change this reserve. The daemon counts
+remaining bytes for running downloads. Downloads without a known size run separately.
+
+In **Settings**, Auto enables offload for filenames containing
+`Qwen4-35B-A3B` regardless of case. On enables it for any model. Off skips
+the offload flags. Cache fitting and lazy loading default to enabled.
+A positive host cache size requires cache fitting. Leave the host cache blank
+for automatic sizing. Start or restart the server
+to apply changes.
+
+`GET /api/settings` returns the inference defaults. Send a partial JSON
+object to `POST /api/settings` to persist changes, or include those fields
+in `POST /api/server/start` or `POST /api/server/restart` for one launch.
+The optional `ple_path` sets the server's `--ple` argument. Choose a readable regular
+file under the models directory or Astra home. Relative paths start in the
+models directory. Symlinks, commas, control characters and parent directory
+components are rejected. Use JSON
+`null` to clear the path or reset `moe_cache_host_mib` to Auto.

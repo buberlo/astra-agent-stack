@@ -7,7 +7,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from astra_daemon.app import ASTRA_KEY
 from astra_daemon.llama import LlamaController
-from astra_daemon.models_catalog import CATALOG
+from astra_daemon.models_catalog import CATALOG, CATALOG_INFO
 from astra_daemon.tools import run_tool, tool_specs
 
 
@@ -78,9 +78,10 @@ async def test_workspace_api(cfg, astra_client):
     assert (await astra_client.get("/api/workspace/file?path=missing")).status == 404
 
 
-async def test_models(cfg, astra_client):
+async def test_models(cfg, astra_client, monkeypatch):
     mid = next(iter(CATALOG))
-    file = cfg.models_dir / (mid + "__test.gguf")
+    monkeypatch.setitem(CATALOG_INFO[mid], "size_bytes", 4)
+    file = cfg.models_dir / (mid + "__" + CATALOG[mid].split("/")[-1])
     file.write_bytes(b"GGUF")
     link = cfg.models_dir / "link.gguf"
     link.symlink_to(cfg.db_path)
