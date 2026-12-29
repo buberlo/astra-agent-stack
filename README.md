@@ -58,6 +58,7 @@ The daemon maps Vulkan requests from older configs and the Android app to CPU on
 Open **Astra Agent**, grant notifications, and use the dashboard to Start/Stop/Restart the server. The foreground service keeps supervision active while the screen is locked.
 
 Optional [offline reply speech](docs/offline-tts.md) reads live replies in German or US English. Enable it in **Settings → Voice & Speech**.
+Optional [hands-free voice](docs/hands-free-voice.md) sends speech automatically in foreground chats and lets you interrupt spoken replies.
 
 Daemon API: `http://127.0.0.1:8765/api/health` · `llama-server`: `http://127.0.0.1:8080`
 

@@ -17,6 +17,7 @@ import com.buberlo.astraagent.ui.SettingsCategory
 import com.buberlo.astraagent.ui.extractBuiltApkPath
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -58,6 +59,8 @@ import com.buberlo.astraagent.data.WorkspaceFileContent
 import com.buberlo.astraagent.data.WorkspaceListing
 import com.buberlo.astraagent.service.AstraForegroundService
 import com.buberlo.astraagent.voice.appendTranscript
+import com.buberlo.astraagent.voice.HandsFreeSession
+import com.buberlo.astraagent.voice.SileroVadModelSpec
 import com.buberlo.astraagent.voice.AndroidAudioRecorder
 import com.buberlo.astraagent.voice.AndroidSpeechSink
 import com.buberlo.astraagent.voice.SherpaSpeechSynthesizer
@@ -373,6 +376,46 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     internal val speechDownloads = speechStores.mapValues { (model, store) ->
         SpeechModelDownload(viewModelScope, model, store)
     }
+    private val vadStore = VoiceModelManager(app.filesDir, files = SileroVadModelSpec.files,
+        directoryName = SileroVadModelSpec.directoryName)
+    internal val vadDownload = SpeechModelDownload(viewModelScope, SileroVadModelSpec, vadStore)
+    private val _handsFree = MutableStateFlow(prefs.handsFree)
+    val handsFree = _handsFree.asStateFlow()
+
+    fun setHandsFree(enabled: Boolean) {
+        if (!enabled) stopHandsFree()
+        prefs.handsFree = enabled
+        _handsFree.value = enabled
+    }
+
+    fun removeVad() {
+        setHandsFree(false)
+        // Wait for the detector to be released before deleting its model.
+        vadDownload.remove { withContext(Dispatchers.Main) { voice.stopHandsFreeAndJoin() } }
+    }
+
+    fun stopHandsFree() = voice.stopHandsFree()
+
+    fun startHandsFree() {
+        if (!handsFree.value || !vadDownload.state.value.installed) return
+        if (!vadStore.isInstalled() || !voiceModels.isInstalled()) {
+            setHandsFree(false)
+            vadDownload.refresh()
+            return
+        }
+        voice.startHandsFree(HandsFreeSession(
+            model = vadStore.modelDir.resolve(SileroVadModelSpec.fileName),
+            busy = { agent.value.isStreaming || agent.value.activeTaskStatus == "loading" },
+            speaking = { speechState.value.speaking },
+            stopReply = { stopSpeaking(mute = true) },
+            send = { text ->
+                // Barge-in can finish before the interrupted turn stops streaming.
+                agent.first { !it.isStreaming && it.activeTaskStatus != "loading" }
+                sendAgentPrompt(text, preserveDraft = true)
+            },
+        ))
+    }
+
     private var replySpeech: ReplySpeechDriver? = null
     // Keep progress across navigation. History is paged, so bound entries for tasks that disappear.
     private val speechTurns = object : LinkedHashMap<String, ReplySpeechDriver>() {
@@ -897,6 +940,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun deleteMemory(id: String) = withContext(Dispatchers.IO) { api.deleteMemory(id) }
 
     fun startNewTask(incognito: Boolean = defaultIncognito.value) {
+        stopHandsFree()
         stopSpeaking()
         historyJob?.cancel()
         chatRequestJob?.cancel()
@@ -919,6 +963,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun selectTask(taskId: String) {
         if (agent.value.activeTaskId == taskId && agent.value.isStreaming) return
+        stopHandsFree()
         stopSpeaking()
         chatRequestJob?.cancel()
         activeTaskStreamJob?.cancel()
@@ -976,7 +1021,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun sendAgentPrompt(input: String) {
+    fun sendAgentPrompt(input: String, preserveDraft: Boolean = false) {
         val text = input.trim()
         if (text.isEmpty() || _agent.value.isStreaming || _agent.value.activeTaskStatus == "loading") return
         stopSpeaking()
@@ -987,7 +1032,7 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
         val botId = selectedBotId.value
         val incognito = _agent.value.incognito
         val existingTaskId = _agent.value.activeTaskId
-        setDraft("")
+        if (!preserveDraft) setDraft("")
         val userBubble = TimelineItem.UserBubble(itemId = "user_${UUID.randomUUID()}", text = text)
         _agent.update {
             it.copy(

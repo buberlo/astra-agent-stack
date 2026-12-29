@@ -53,6 +53,10 @@ class AstraPreferences(context: Context) {
             .putInt("moe_cache_host_mib", value.moeCacheHostMib ?: -1)
             .apply()
 
+    var handsFree: Boolean
+        get() = prefs.getBoolean("hands_free", false)
+        set(value) = prefs.edit().putBoolean("hands_free", value).apply()
+
     var speechSettings: SpeechSettings
         get() = SpeechSettings(
             enabled = prefs.getBoolean("read_replies", false),

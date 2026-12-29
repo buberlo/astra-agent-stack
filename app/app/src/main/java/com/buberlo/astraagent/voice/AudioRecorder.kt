@@ -33,21 +33,11 @@ class AndroidAudioRecorder : VoiceAudioRecorder {
         }
     }
 
-    @SuppressLint("MissingPermission")
     private fun CoroutineScope.record(onLevel: (Float, Long) -> Unit) {
-        val channel = AudioFormat.CHANNEL_IN_MONO
-        val format = AudioFormat.ENCODING_PCM_16BIT
         val frame = ShortArray(rate / 25)
         samples = FloatArray(rate * 90)
         size = 0
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC, rate, channel, format,
-            maxOf(AudioRecord.getMinBufferSize(rate, channel, format), frame.size * 8),
-        )
-        try {
-            check(recorder.state == AudioRecord.STATE_INITIALIZED) { "Could not initialize the microphone." }
-            recorder.startRecording()
-            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone unavailable." }
+        withMicrophone(MediaRecorder.AudioSource.MIC) { recorder ->
             while (size < samples.size) {
                 ensureActive()
                 val count = recorder.read(frame, 0, minOf(frame.size, samples.size - size))
@@ -61,11 +51,6 @@ class AndroidAudioRecorder : VoiceAudioRecorder {
                 }
                 onLevel(sqrt(energy / count), size * 1000L / rate)
             }
-        } finally {
-            runCatching {
-                if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
-            }
-            recorder.release()
         }
     }
 
@@ -83,5 +68,31 @@ class AndroidAudioRecorder : VoiceAudioRecorder {
         capture = null
         samples = FloatArray(0)
         size = 0
+    }
+}
+
+@SuppressLint("MissingPermission")
+internal inline fun <T> withMicrophone(
+    source: Int,
+    bufferBytes: Int = AudioChunker.SAMPLE_RATE / 2,
+    block: (AudioRecord) -> T,
+): T {
+    val rate = AudioChunker.SAMPLE_RATE
+    val channel = AudioFormat.CHANNEL_IN_MONO
+    val format = AudioFormat.ENCODING_PCM_16BIT
+    val recorder = AudioRecord(
+        source, rate, channel, format,
+        maxOf(AudioRecord.getMinBufferSize(rate, channel, format), bufferBytes),
+    )
+    try {
+        check(recorder.state == AudioRecord.STATE_INITIALIZED) { "Could not initialize the microphone." }
+        recorder.startRecording()
+        check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) { "Microphone unavailable." }
+        return block(recorder)
+    } finally {
+        runCatching {
+            if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) recorder.stop()
+        }
+        recorder.release()
     }
 }

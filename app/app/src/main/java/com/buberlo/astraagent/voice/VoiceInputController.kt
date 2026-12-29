@@ -72,6 +72,24 @@ class VoiceInputController(
         }
     }
 
+    internal fun startHandsFree(session: HandsFreeSession) {
+        if (current.value != VoiceInputState.Idle) return
+        runOperation(VoiceInputState.HandsFree(HandsFreeLoop.Stage.Listening)) {
+            session.run(transcriber) { current.value = VoiceInputState.HandsFree(it) }
+        }
+    }
+
+    suspend fun stopHandsFreeAndJoin() {
+        val job = operation ?: return
+        if (current.value !is VoiceInputState.HandsFree) return
+        job.cancel()
+        job.join()
+    }
+
+    fun stopHandsFree() {
+        if (current.value is VoiceInputState.HandsFree) operation?.cancel()
+    }
+
     fun startRecording() {
         if (current.value != VoiceInputState.Idle) return
         runOperation(VoiceInputState.Recording(0f, 0)) {
