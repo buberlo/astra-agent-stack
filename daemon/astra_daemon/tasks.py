@@ -8,6 +8,7 @@ import time
 import aiohttp
 
 from .activity import TurnActivity
+from .artifacts import ArtifactHistory
 from .events import Broker
 from .memory import MemoryStore
 from .tools import resolve_tools, run_tool, tool_specs
@@ -133,6 +134,7 @@ class AgentWorker:
     def __init__(self, cfg, store, llama):
         self.cfg, self.store, self.llama = cfg, store, llama
         self.workspace_index = None
+        self.artifact_history = ArtifactHistory()
         self.memory = MemoryStore(cfg.memory_db_path)
         self.broker = Broker()
         self.active = {}
@@ -258,7 +260,8 @@ class AgentWorker:
                     else:
                         result = await run_tool(
                             name, args, self.cfg, self.llama, memory=self.memory,
-                            workspace_index=self.workspace_index, incognito=incognito, emit=emit
+                            workspace_index=self.workspace_index, incognito=incognito, emit=emit,
+                            artifact_history=self.artifact_history, task_id=task_id,
                         )
                     emit(
                         "tool_result",

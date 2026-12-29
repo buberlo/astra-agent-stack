@@ -108,6 +108,7 @@ def limit(value, cap):
 
 class Workspace:
     def __init__(self, cfg):
+        self.last_written = None
         self.root = cfg.workspace_dir.resolve()
         home = cfg.astra_home.resolve()
         if self.root.is_relative_to(home) or home.is_relative_to(self.root):
@@ -185,11 +186,14 @@ class Workspace:
         with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as tmp:
             try:
                 tmp.write(data)
+                tmp.flush()
+                mtime = os.fstat(tmp.fileno()).st_mtime
                 tmp.close()
                 os.replace(tmp.name, p)
+                self.last_written = content
             finally:
                 Path(tmp.name).unlink(missing_ok=True)
-        return {"path": self.rel(p), "bytes": len(data), "lines": len(content.splitlines())}
+        return {"path": self.rel(p), "mtime": mtime, "bytes": len(data), "lines": len(content.splitlines())}
 
     def edit_file(self, path, old_text, new_text, replace_all=False):
         p = self.resolve(path)
@@ -201,7 +205,7 @@ class Workspace:
         if not n or (n > 1 and not replace_all):
             raise ValueError(f"Expected unique match, found {n}")
         result = self.write_file(path, text.replace(old_text, new_text))
-        return {"path": self.rel(p), "replacements": n, "old_bytes": len(data), "new_bytes": result["bytes"]}
+        return {"path": self.rel(p), "mtime": result["mtime"], "replacements": n, "old_bytes": len(data), "new_bytes": result["bytes"]}
 
     def walk(self, p, recursive):
         if not p.is_dir():
@@ -420,7 +424,8 @@ async def device_status(cfg, llama, verbose: bool = False):
     }
 
 
-async def run_tool(name, arguments, cfg=None, llama=None, *, memory=None, workspace_index=None, incognito=False, emit=None):
+async def run_tool(name, arguments, cfg=None, llama=None, *, memory=None, workspace_index=None, incognito=False,
+                   emit=None, artifact_history=None, task_id=None):
     try:
         cfg = cfg or DaemonConfig.load()
         if name not in SPECS:
@@ -450,6 +455,9 @@ async def run_tool(name, arguments, cfg=None, llama=None, *, memory=None, worksp
             return await asyncio.to_thread(build_android_apk, workspace, **arguments)
         if name == "shell_exec":
             return await shell_exec(workspace, arguments)
-        return await asyncio.to_thread(getattr(workspace, name), **arguments)
+        result = await asyncio.to_thread(getattr(workspace, name), **arguments)
+        if artifact_history is not None and task_id and workspace.last_written is not None:
+            artifact_history.record(task_id, result["path"], workspace.last_written)
+        return result
     except Exception as exc:  # noqa: BLE001 - return tool failures to the model for recovery
         return {"error": str(exc) or type(exc).__name__}

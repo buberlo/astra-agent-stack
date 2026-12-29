@@ -525,4 +525,4 @@ def test_installed_backend_version():
     from astra_daemon import __version__
 
     project = Path(__file__).parents[1] / "pyproject.toml"
-    assert tomllib.loads(project.read_text())["project"]["version"] == __version__ == "2.5.0"
+    assert tomllib.loads(project.read_text())["project"]["version"] == __version__ == "2.6.0"

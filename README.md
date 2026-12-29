@@ -2,6 +2,12 @@
 
 On-device agentic AI runtime, background daemon, and Grok-Bot-style status & management app for the 1st-generation **RedMagic Astra Gaming Tablet** (Snapdragon 8 Elite / Hexagon v79 NPU, Adreno 830 GPU, 12 GB RAM, Android 16 / RedMagicOS 11).
 
+## Chat canvas (v2.6.0)
+
+In landscape windows at least 840 dp wide, the first successful file write or edit opens a canvas beside chat. Use the split icon to collapse or reopen it, or to open it full screen in portrait and smaller windows. Pick a file to see its current workspace contents, reload it, copy source, or open it in Files.
+
+Preview supports self-contained HTML, SVG, simple Markdown, PNG, JPEG and WebP up to 512 KiB. Only HTML runs JavaScript. External resources are blocked. Tapped web links open through the Android app chooser. Diff compares distinct text versions from the active chat. The daemon keeps the two latest distinct tool writes in memory for up to four recent chat and file pairs, so rapid edits can be compared even with Canvas closed. Otherwise Canvas uses its own recent snapshots.
+
 ## Quick start (tablet)
 
 ### 1. Host PC — lockscreen survival (optional but recommended)
