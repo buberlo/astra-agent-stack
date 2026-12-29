@@ -42,6 +42,7 @@ SPECS = {
     "write_file": ("Atomically write workspace text", "path content", "create_dirs"),
     "edit_file": ("Replace an exact string in a workspace file", "path old_text new_text", "replace_all"),
     "list_dir": ("List workspace entries", "", "path recursive max_entries"),
+    "workspace_search": ("Search indexed workspace passages by meaning or keywords. Optional path glob.", "query", "top_k glob"),
     "search_files": ("Find matching lines in workspace files", "query", "path glob regex max_matches"),
     "http_get": ("Fetch public HTTP(S) text", "url", "max_bytes"),
     "device_status": ("Read CPU caps, memory, thermal, battery and inference status", "", "verbose"),
@@ -50,7 +51,7 @@ SPECS = {
 
 PROFILES = ("all", "coding", "chat_only", "memory", "custom")
 CODING_TOOLS = {
-    "read_file", "write_file", "edit_file", "list_dir", "search_files", "shell_exec",
+    "read_file", "write_file", "edit_file", "list_dir", "search_files", "workspace_search", "shell_exec",
     "command", "build_android_apk", "device_status", "http_get",
 }
 MEMORY_TOOLS = {"memory_save", "memory_search", "memory_forget", "device_status"}
@@ -62,7 +63,7 @@ def resolve_tools(profile, custom=None, memory_enabled=True):
         "memory": MEMORY_TOOLS, "custom": custom or (),
     }[profile]
     return frozenset(name for name in SPECS if name in names and
-                     (memory_enabled or not name.startswith("memory_")))
+                     (memory_enabled or (name != "workspace_search" and not name.startswith("memory_"))))
 
 
 def tool_specs(allowed=None):
@@ -73,6 +74,7 @@ def tool_specs(allowed=None):
     types.update({k: "boolean" for k in ["create_dirs", "recursive", "replace_all", "regex", "verbose"]})
     schemas = {
         "limit": {"type": "integer"},
+        "top_k": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
         "category": {"type": "string", "enum": list(CATEGORIES)},
         "action": {"type": "string", "enum": list(FIELDS)},
         "params": {"type": "object", "properties": {
@@ -418,11 +420,16 @@ async def device_status(cfg, llama, verbose: bool = False):
     }
 
 
-async def run_tool(name, arguments, cfg=None, llama=None, *, memory=None, incognito=False, emit=None):
+async def run_tool(name, arguments, cfg=None, llama=None, *, memory=None, workspace_index=None, incognito=False, emit=None):
     try:
         cfg = cfg or DaemonConfig.load()
         if name not in SPECS:
             raise ValueError(f"Unknown tool: {name}")
+        if name == "workspace_search":
+            if incognito or workspace_index is None:
+                raise ValueError("Workspace search is disabled")
+            params = {k: v for k, v in arguments.items() if v is not None or k not in ("top_k", "glob")}
+            return await asyncio.to_thread(workspace_index.search, **params)
         if name.startswith("memory_"):
             if incognito:
                 raise ValueError("Personal memory is disabled in incognito mode")

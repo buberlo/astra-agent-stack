@@ -37,6 +37,7 @@ from .models_catalog import CATALOG, CATALOG_INFO
 from .tasks import AgentWorker
 from .termux_props import allow_external_apps_enabled
 from .tools import PROFILES, SPECS, Workspace, device_status, limit, resolve_tools
+from .workspace_index import WorkspaceIndex
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ class AstraApp:
         self.jobs = JobRunner(cfg, self.store)
         self.worker = AgentWorker(cfg, self.store, self.llama)
         self.embedder = self.worker.memory.embedder = Embedder(cfg)
+        self.workspace_index = self.worker.workspace_index = WorkspaceIndex(cfg, self.embedder)
         self._embed_job: asyncio.Task[None] | None = None
         self._embed_cancel = threading.Event()
         self._embed_progress: dict[str, Any] = {}
@@ -111,6 +113,10 @@ class AstraApp:
             web.get("/api/memory", self.list_memories),
             web.post("/api/memory", self.save_memory),
             web.delete("/api/memory/{id}", self.delete_memory),
+            web.get("/api/workspace/index", self.workspace_status),
+            web.post("/api/workspace/index", self.workspace_status),
+            web.post("/api/workspace/index/reindex", self.workspace_reindex),
+            web.get("/api/workspace/search", self.workspace_search),
             web.get("/api/semantic-memory", self.semantic_memory),
             web.post("/api/semantic-memory", self.semantic_memory),
             web.delete("/api/semantic-memory", self.semantic_memory),
@@ -325,9 +331,13 @@ class AstraApp:
                 await self.jobs.reap_orphans()
             except Exception:  # never prevent the daemon from starting
                 logger.exception("orphan job cleanup failed")
+            self.workspace_index.start()
             yield
+            self._cancel_embed_job()
+            self.workspace_index.cancel.set()
             await asyncio.to_thread(self.embedder.close)
             await self._stop_embed_job()
+            await asyncio.to_thread(self.workspace_index.close)
             tasks = [*self._bg_tasks, *self.worker.active.values()]
             for task in tasks:
                 task.cancel()
@@ -589,6 +599,26 @@ class AstraApp:
         result = await asyncio.to_thread(self.worker.memory.forget, request.match_info["id"])
         return web.json_response(result, status=200 if result["deleted"] else 404)
 
+    async def workspace_status(self, request):
+        if request.method == "POST":
+            enabled = (await body_json(request)).get("enabled")
+            if not isinstance(enabled, bool):
+                raise ValueError("enabled must be a boolean")
+            await asyncio.to_thread(self.workspace_index.toggle, enabled)
+        return web.json_response(self.workspace_index.status())
+
+    async def workspace_reindex(self, request):
+        if not self.workspace_index.enabled:
+            raise ValueError("Workspace indexing is disabled")
+        await asyncio.to_thread(self.workspace_index.start)
+        return web.json_response(self.workspace_index.status(), status=202)
+
+    async def workspace_search(self, request):
+        params = request.query
+        result = await asyncio.to_thread(self.workspace_index.search, params.get("q"),
+                                         int(params.get("top_k", 3)), params.get("glob", "*"))
+        return web.json_response(result)
+
     def _start_embed_job(self):
         if self._embed_job is not None and not self._embed_job.done():
             return
@@ -608,6 +638,8 @@ class AstraApp:
                     await asyncio.to_thread(self.worker.memory.index_all)
                 except Exception:  # noqa: BLE001 - embedder.last_error reports this until recovery
                     logger.info("Semantic memory indexing stopped early")
+                if not cancel.is_set():
+                    await asyncio.to_thread(self.workspace_index.start)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - surfaced through the status endpoint
@@ -652,6 +684,7 @@ class AstraApp:
                     await asyncio.to_thread(embedder.set_enabled, False)
                     await self._stop_embed_job()
                     await asyncio.to_thread(embedder.set_enabled, False)
+                    await asyncio.to_thread(self.workspace_index.clear_vectors)
                     self._embed_error = None
         elif request.method == "DELETE":
             async with self._embed_api_lock:
@@ -659,6 +692,7 @@ class AstraApp:
                 await asyncio.to_thread(embedder.set_enabled, False)
                 await self._stop_embed_job()
                 await asyncio.to_thread(embedder.set_enabled, False)
+                await asyncio.to_thread(self.workspace_index.clear_vectors)
                 await asyncio.to_thread(embedder.model_path.unlink, missing_ok=True)
                 await asyncio.to_thread(self.worker.memory.clear_embeddings)
                 self._embed_error = None

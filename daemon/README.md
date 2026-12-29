@@ -47,6 +47,33 @@ to keywords alone. Incognito tasks never invoke it. Use `GET /api/semantic-memor
 for status, `POST /api/semantic-memory` with `{"enabled": true|false}` to toggle,
 and `DELETE /api/semantic-memory` to remove the model and stored vectors.
 
+### Workspace search
+
+**Settings → Memory & Privacy → Workspace index** is off by default. Enabling
+it starts a background scan of `workspace_dir`. The daemon also scans on restart.
+Use **Reindex** after edits. Scans compare modification time and size and drop
+missing or excluded files. The index covers up to 2,000 UTF-8 files (256 KiB
+each) and 10,000 overlapping 700-character chunks. It skips symlinks, hidden
+paths, common secret filenames, binary files and build directories. These
+filters cannot detect every secret in ordinary text.
+
+`workspace_search(query, top_k=3, glob="*")` returns up to five relative paths,
+1-based line ranges and short excerpts. It is available to all-tools, coding
+and explicitly configured custom bots outside Incognito when memory is allowed.
+SQLite FTS5 works without a model. Semantic search shares the personal memory
+embedder and its idle timeout. Enabling semantic search or reindexing fills
+missing vectors. Disabling semantic search clears workspace vectors. Disabling
+the workspace index clears its derived data in `$ASTRA_HOME/data/workspace.db`
+and leaves workspace files and personal memory alone.
+
+- `GET /api/workspace/index` returns `enabled`, `state`, `files`, `chunks`,
+  `embedded_chunks`, `last_indexed` (Unix seconds), `duration_ms` and `error`.
+- `POST /api/workspace/index` takes `{"enabled": true}` or `{"enabled": false}`.
+- `POST /api/workspace/index/reindex` starts an incremental scan (202).
+- `GET /api/workspace/search?q=login&top_k=3&glob=*.kt` returns `items` with
+  `path`, `start_line`, `end_line` and `snippet`. The glob matches relative paths.
+
+
 ## Android action proposals
 
 The `device_action` tool takes an `action` and a `params` object. For example,

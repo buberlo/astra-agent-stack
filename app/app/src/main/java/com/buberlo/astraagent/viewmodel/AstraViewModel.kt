@@ -939,6 +939,9 @@ class AstraViewModel(app: Application) : AndroidViewModel(app) {
 
     suspend fun deleteMemory(id: String) = withContext(Dispatchers.IO) { api.deleteMemory(id) }
 
+    suspend fun workspaceIndex(enabled: Boolean? = null, reindex: Boolean = false) =
+        withContext(Dispatchers.IO) { api.workspaceIndex(enabled, reindex) }
+
     suspend fun semanticMemory() = withContext(Dispatchers.IO) { api.semanticMemory() }
 
     suspend fun setSemanticMemory(enabled: Boolean) =
